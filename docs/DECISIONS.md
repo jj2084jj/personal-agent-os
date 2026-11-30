@@ -140,7 +140,7 @@
 
 ## ADR-021 결과물 뷰어와 경계
 - 상태: Accepted
-- 결정: 결과물 목록은 이벤트에서 계산(Write/Edit/NotebookEdit의 file_path, 브라우저 스크린샷 경로). 내용은 `ReadArtifact`로 Host가 읽되, 심볼릭 링크 해석 후 세션 워크스페이스 안·데이터 폴더 밖만 허용, 텍스트 256KB·이미지 700KB 제한.
+- 결정: 결과물 목록은 이벤트에서 계산(Write/Edit/NotebookEdit의 file_path, 브라우저 스크린샷 경로). 삭제(`DeleteArtifact`)는 같은 경계 규칙 + 일반 파일만, 확인 한 번 더, `ArtifactDeleted` 이벤트로 감사·다른 기기 동기화. 자동 삭제 주기는 없음(작업 결과물은 사용자 소유). 내용은 `ReadArtifact`로 Host가 읽되, 심볼릭 링크 해석 후 세션 워크스페이스 안·데이터 폴더 밖만 허용, 텍스트 256KB·이미지 700KB 제한.
 
 ## ADR-022 세션 종료 = 브라우저 정리
 - 상태: Accepted

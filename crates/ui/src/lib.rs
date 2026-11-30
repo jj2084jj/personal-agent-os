@@ -165,6 +165,8 @@ pub struct ChatApp {
     image_requests: HashMap<uuid::Uuid, PathBuf>,
     requested: HashSet<PathBuf>,
     artifact: Option<PathBuf>,
+    /// Artifact waiting for the second "정말 삭제" click.
+    confirm_delete: Option<PathBuf>,
     account_form: Option<AccountForm>,
     onboarding_error: Option<String>,
 }
@@ -275,6 +277,7 @@ impl ChatApp {
             image_requests: HashMap::new(),
             requested: HashSet::new(),
             artifact: None,
+            confirm_delete: None,
             account_form: None,
             onboarding_error: None,
         };
@@ -334,6 +337,15 @@ impl ChatApp {
                 }
             }
             _ => {}
+        }
+        if let ClientEvent::Host(HostMsg::Event(Event { body: EventBody::ArtifactDeleted { requested, .. }, .. })) = &ev
+        {
+            self.images.remove(requested);
+            self.requested.remove(requested);
+            if self.artifact.as_ref() == Some(requested) {
+                self.artifact = None;
+                self.state.admin.artifact = None;
+            }
         }
         self.state.apply(&ev);
         if self.selected.is_none_or(|id| self.state.session(id).is_none()) {
@@ -1025,44 +1037,79 @@ impl ChatApp {
                 },
             },
         };
-        let list = session.artifacts.iter().rev().enumerate().map(|(i, p)| {
+        let mut list = vec![];
+        for (i, p) in session.artifacts.iter().rev().enumerate() {
             let path = p.clone();
             let active = shown.as_ref() == Some(p);
-            div()
-                .id(SharedString::from(format!("art{i}")))
+            let confirming = self.confirm_delete.as_ref() == Some(p);
+            let (del, ask) = (p.clone(), p.clone());
+            let row = div()
                 .flex()
+                .items_center()
                 .gap_2()
                 .px_2()
                 .py_1()
                 .rounded_md()
                 .text_sm()
-                .cursor_pointer()
                 .when(active, |d| d.bg(t.user_bubble))
-                .hover(|d| d.bg(t.user_bubble))
-                .child(div().flex_none().child(file_name(p)))
                 .child(
                     div()
+                        .id(SharedString::from(format!("art{i}")))
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
-                        .text_color(t.muted)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis_start()
-                        .child(p.display().to_string()),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.artifact = Some(path.clone());
-                    this.state.admin.artifact = None;
-                    this.state.admin.error = None;
-                    if image_format(&path).is_some() {
-                        this.request_image(sid, &path);
-                    } else {
-                        this.query(Query::ReadArtifact { session_id: sid, path: path.clone() });
-                    }
+                        .flex()
+                        .gap_2()
+                        .cursor_pointer()
+                        .child(div().flex_none().child(file_name(p)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(t.muted)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_start()
+                                .child(p.display().to_string()),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.artifact = Some(path.clone());
+                            this.confirm_delete = None;
+                            this.state.admin.artifact = None;
+                            this.state.admin.error = None;
+                            if image_format(&path).is_some() {
+                                this.request_image(sid, &path);
+                            } else {
+                                this.query(Query::ReadArtifact { session_id: sid, path: path.clone() });
+                            }
+                            cx.notify();
+                        })),
+                );
+            // Deleting removes the real file: ask once more before sending.
+            let row = if confirming {
+                row.child(self.button(format!("art-del-ok{i}"), "정말 삭제", t.danger, cx, move |this, _, cx| {
+                    this.send(Command::DeleteArtifact { session_id: sid, path: del.clone() });
+                    this.confirm_delete = None;
                     cx.notify();
                 }))
-        });
+                .child(self.button(
+                    format!("art-del-no{i}"),
+                    "취소",
+                    t.muted,
+                    cx,
+                    |this, _, cx| {
+                        this.confirm_delete = None;
+                        cx.notify();
+                    },
+                ))
+            } else {
+                row.child(self.chip(format!("art-del{i}"), "삭제", false, cx, move |this, _, cx| {
+                    this.confirm_delete = Some(ask.clone());
+                    cx.notify();
+                }))
+            };
+            list.push(row);
+        }
         div()
             .flex_1()
             .min_w_0()
@@ -1463,6 +1510,7 @@ fn event_label(b: &EventBody) -> String {
     match b {
         EventBody::SessionCreated { workspace, .. } => format!("세션 생성 {}", workspace.display()),
         EventBody::SessionClosed => "세션 종료".into(),
+        EventBody::ArtifactDeleted { path, .. } => format!("결과물 삭제 {}", path.display()),
         EventBody::AgentAttached { .. } => "에이전트 연결".into(),
         EventBody::AgentExited { code } => format!("에이전트 종료 {code:?}"),
         EventBody::TaskCreated { text } => format!("작업: {}", short(text)),

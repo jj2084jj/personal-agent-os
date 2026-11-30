@@ -500,6 +500,7 @@ impl State {
                 s.items.push(Item::Notice(format!("정책이 {tool} 실행을 차단했습니다: {reason}")))
             }
             EventBody::Usage { cost_usd: Some(c), .. } => s.cost_usd += c,
+            EventBody::ArtifactDeleted { requested, path } => s.artifacts.retain(|p| p != requested && p != path),
             _ => {}
         }
     }
@@ -639,5 +640,55 @@ mod admin_tests {
             result: QueryResult::Error { message: "no".into() },
         }));
         assert_eq!(st.admin.error.as_deref(), Some("no"));
+    }
+}
+
+#[cfg(test)]
+mod artifact_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn artifacts_follow_writes_screenshots_and_deletes() {
+        let (s, t) = (Uuid::now_v7(), Uuid::now_v7());
+        let ev = |seq, body| {
+            ClientEvent::Host(HostMsg::Event(Event {
+                seq,
+                id: Uuid::now_v7(),
+                at: 0,
+                session_id: s,
+                task_id: Some(t),
+                body,
+            }))
+        };
+        let mut st = State::default();
+        st.apply(&ev(1, EventBody::SessionCreated { agent: AgentKind::Mock, model: None, workspace: "/w".into() }));
+        st.apply(&ev(
+            2,
+            EventBody::ToolStarted {
+                call_id: "a".into(),
+                name: "Write".into(),
+                input: json!({"file_path": "/w/r.md"}),
+            },
+        ));
+        st.apply(&ev(
+            3,
+            EventBody::ToolStarted {
+                call_id: "b".into(),
+                name: "mcp__pao__browser_screenshot".into(),
+                input: json!({}),
+            },
+        ));
+        st.apply(&ev(
+            4,
+            EventBody::ToolFinished { call_id: "b".into(), ok: true, output: "/w/.pao-shots/1.png".into() },
+        ));
+        st.apply(&ev(
+            5,
+            EventBody::ToolStarted { call_id: "c".into(), name: "Edit".into(), input: json!({"file_path": "/w/r.md"}) },
+        ));
+        assert_eq!(st.session(s).unwrap().artifacts, [PathBuf::from("/w/.pao-shots/1.png"), PathBuf::from("/w/r.md")]);
+        st.apply(&ev(6, EventBody::ArtifactDeleted { requested: "/w/r.md".into(), path: "/private/w/r.md".into() }));
+        assert_eq!(st.session(s).unwrap().artifacts, [PathBuf::from("/w/.pao-shots/1.png")]);
     }
 }
