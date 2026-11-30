@@ -350,6 +350,23 @@ impl Engine {
                 self.emit(session_id, None, EventBody::SessionClosed).map_err(db)?;
                 Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
             }
+            Command::DeleteArtifact { session_id, path } => {
+                let s = self.sessions.get(&session_id).ok_or_else(|| err(ErrorCode::NotFound, "no such session"))?;
+                let full = if path.is_absolute() { path.clone() } else { s.workspace.join(&path) };
+                // Resolve symlinks and `..` first; then it must be a plain file inside the
+                // workspace and outside the host data dir (same rule as the artifact viewer).
+                let real =
+                    full.canonicalize().map_err(|e| err(ErrorCode::NotFound, format!("{}: {e}", full.display())))?;
+                if !real.starts_with(&s.workspace) || real.starts_with(&self.cfg.data_dir) {
+                    return Err(err(ErrorCode::BadRequest, "only files inside the session's workspace can be deleted"));
+                }
+                if !real.is_file() {
+                    return Err(err(ErrorCode::BadRequest, "not a file"));
+                }
+                std::fs::remove_file(&real).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                self.emit(session_id, None, EventBody::ArtifactDeleted { requested: path, path: real }).map_err(db)?;
+                Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
+            }
             Command::EmergencyStop => {
                 let live: Vec<(TaskId, SessionId)> =
                     self.tasks.iter().filter(|(_, (_, s))| !s.is_terminal()).map(|(t, (s, _))| (*t, *s)).collect();

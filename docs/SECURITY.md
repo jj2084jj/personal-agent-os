@@ -44,7 +44,7 @@
 | T18 | AI가 만든 실행 계획 | 검증(DAG·한도) 후 사용자 승인, 워크스페이스 고정, 단계마다 기존 승인 유지 | `workflow::ai_proposed_workflow_is_validated_and_needs_approval` | ✅ |
 
 | T19 | 도난 기기로 기기 추가·계정 변경 | ADR-019 소유자/기기 역할 | `ws::device_role_cannot_pair_or_revoke_but_can_read` | ✅ |
-| T20 | 결과물 뷰어로 워크스페이스 밖 파일 열람 | ADR-021 경로 정규화·경계 검사 | `ws::artifacts_are_confined_to_the_session_workspace` | ✅ |
+| T20 | 결과물 뷰어·삭제로 워크스페이스 밖 파일 열람·삭제 | ADR-021 경로 정규화(심볼릭 링크 포함)·경계 검사·일반 파일만 | `ws::artifacts_are_confined_to_the_session_workspace`, `engine::delete_artifact_only_inside_the_workspace` | ✅ |
 | T21 | 금고 파일 탈취·변조 | ADR-020 AEAD 암호화, 키는 Keychain, 변조 시 거부 | `pao-vault::vault_round_trip_and_import` | ✅ |
 | T22 | 한 작업의 비용 폭주 | 작업별 비용 상한 | `engine::task_budget_stops_a_runaway_task` | ✅ |
 
