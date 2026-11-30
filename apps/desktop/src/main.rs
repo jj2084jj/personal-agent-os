@@ -1,0 +1,72 @@
+//! Desktop app: connects to the local host (token) or a relay (PAO_INVITE) and
+//! opens the shared chat UI.
+
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use std::path::PathBuf;
+
+fn main() {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let pao_home = std::env::var_os("PAO_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".pao"));
+    let token = match std::fs::read_to_string(pao_home.join("token")) {
+        Ok(t) => t.trim().to_string(),
+        Err(_) if std::env::var_os("PAO_INVITE").is_some() => String::new(),
+        Err(e) => {
+            eprintln!("cannot read {}: {e}\nstart the host first: pao-host serve", pao_home.join("token").display());
+            std::process::exit(1);
+        }
+    };
+    let addr = std::env::var("PAO_ADDR").unwrap_or_else(|_| "127.0.0.1:7878".into());
+    let default_ws = std::env::var("PAO_WORKSPACE").unwrap_or_else(|_| home.join("Desktop/work").display().to_string());
+
+    // The network runs on Tokio; GPUI has its own executor. Channels bridge them.
+    // Leaked: it must outlive `run`'s closure, which GPUI drops right after launch.
+    let rt: &'static tokio::runtime::Runtime = Box::leak(Box::new(
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio"),
+    ));
+    // PAO_INVITE (the pairing QR's JSON) → connect through the relay, end-to-end encrypted.
+    let target = match std::env::var("PAO_INVITE") {
+        Ok(invite) => pao_client::target_from_invite(&invite, "Mac desktop").unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }),
+        Err(_) => pao_client::Target::Direct { url: format!("ws://{addr}/ws"), token },
+    };
+    let (conn, events) = pao_client::Connection::spawn_target(rt.handle(), target);
+
+    gpui_platform::application().run(move |cx: &mut App| {
+        // PAO_WINDOW_SIZE=WxH (e.g. 390x1800) — check phone-width layout on the Mac.
+        let (w, h) = std::env::var("PAO_WINDOW_SIZE")
+            .ok()
+            .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+            .unwrap_or((1100., 760.));
+        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("Personal Agent OS".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let window = pao_ui::open(cx, options, Some((conn, events)), None, default_ws);
+        let _ = &window; // used by the snapshot feature
+        #[cfg(feature = "snapshot")]
+        if let Some(path) = std::env::var_os("PAO_SNAPSHOT") {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                if let Some(view) = std::env::var("PAO_SNAPSHOT_VIEW").ok() {
+                    let _ = window.update(cx, |app, _, cx| app.show(&view, cx));
+                }
+                if let Some(draft) = std::env::var("PAO_SNAPSHOT_DRAFT").ok() {
+                    let _ = window.update(cx, |app, window, cx| app.set_draft(&draft, window, cx));
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                let _ = window.update(cx, |_, window, _| match window.render_to_image() {
+                    Ok(img) => println!("snapshot: {:?}", img.save(&path)),
+                    Err(e) => println!("snapshot failed: {e}"),
+                });
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        }
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        cx.activate(true);
+    });
+}

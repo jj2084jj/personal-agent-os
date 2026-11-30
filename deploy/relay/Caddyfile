@@ -1,0 +1,5 @@
+# /etc/caddy/Caddyfile — Caddy obtains and renews the TLS certificate automatically.
+# Replace the domain; its DNS A/AAAA record must point at this server, ports 80/443 open.
+relay.example.com {
+	reverse_proxy 127.0.0.1:8787
+}

@@ -1,0 +1,3 @@
+[advisories]
+# Same justification as deny.toml: AVX-512 backend only; stable + aarch64 + x25519-only.
+ignore = ["RUSTSEC-2026-0620"]

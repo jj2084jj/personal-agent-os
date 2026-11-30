@@ -1,0 +1,449 @@
+//! Client ↔ Host wire types. See docs/PROTOCOL.md.
+//! Rule: within a major version, only add fields (with `#[serde(default)]`) or variants.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
+pub use uuid::Uuid;
+
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const MIN_PROTOCOL_VERSION: u16 = 1;
+
+pub type SessionId = Uuid;
+pub type TaskId = Uuid;
+pub type ApprovalId = Uuid;
+pub type CommandId = Uuid;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {
+    Hello {
+        protocol: u16,
+        min_protocol: u16,
+        token: String,
+        resume_from: Option<u64>,
+    },
+    Command {
+        cmd_id: CommandId,
+        cmd: Command,
+    },
+    /// Read/admin requests that don't change the event log.
+    Query {
+        query_id: Uuid,
+        query: Query,
+    },
+    Ping,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Query {
+    Devices,
+    /// Owner only: a one-time pairing invite (JSON for the QR).
+    CreateInvite,
+    /// Owner only.
+    RevokeDevice {
+        id: String,
+    },
+    Skills,
+    Accounts,
+    Stats,
+    /// A file produced in a session (must be inside that session's workspace).
+    ReadArtifact {
+        session_id: SessionId,
+        path: PathBuf,
+    },
+    /// Owner only. Password `None` keeps the stored one. Secrets go to the encrypted vault.
+    SaveAccount {
+        account: AccountInfo,
+        username: String,
+        password: Option<String>,
+    },
+    /// Owner only.
+    DeleteAccount {
+        id: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum QueryResult {
+    Devices { devices: Vec<DeviceInfo> },
+    Invite { json: String },
+    Done,
+    Skills { skills: Vec<SkillInfo> },
+    Accounts { accounts: Vec<AccountInfo> },
+    Stats { stats: StatsInfo },
+    Artifact { artifact: ArtifactContent },
+    Error { message: String },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ArtifactContent {
+    pub path: PathBuf,
+    pub size: u64,
+    /// UTF-8 text (possibly truncated), or None for images/binary.
+    pub text: Option<String>,
+    /// PNG/JPEG/GIF bytes, base64, when small enough to send.
+    pub image_base64: Option<String>,
+    pub truncated: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub paired_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SkillInfo {
+    pub id: String,
+    pub version: String,
+    pub builtin: bool,
+    pub description: String,
+    pub allowed_tools: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AccountInfo {
+    pub id: String,
+    pub service: String,
+    pub alias: String,
+    pub purpose: String,
+    pub allowed_origins: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct StatsInfo {
+    pub tasks: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub interrupted: u64,
+    pub tool_calls: u64,
+    pub approvals_asked: u64,
+    pub approvals_rejected: u64,
+    pub policy_denials: u64,
+    pub cost_usd: f64,
+    pub mean_latency_ms: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostMsg {
+    Welcome {
+        protocol: u16,
+        latest_seq: u64,
+    },
+    Event(Event),
+    /// Live text stream. Not persisted, no seq; the finished text arrives as `AgentMessage`.
+    Delta {
+        session_id: SessionId,
+        task_id: TaskId,
+        text: String,
+    },
+    CommandResult {
+        cmd_id: CommandId,
+        outcome: Outcome,
+    },
+    QueryResult {
+        query_id: Uuid,
+        result: QueryResult,
+    },
+    Pong,
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Command {
+    CreateSession {
+        agent: AgentKind,
+        model: Option<String>,
+        workspace: PathBuf,
+    },
+    /// Starts a task. Respawns the agent with its resume token if the process is gone.
+    SendMessage {
+        session_id: SessionId,
+        text: String,
+    },
+    RespondApproval {
+        approval_id: ApprovalId,
+        action_hash: String,
+        response: ApprovalResponse,
+    },
+    /// Kills the agent process; the session resumes on the next message.
+    Cancel {
+        task_id: TaskId,
+    },
+    /// Stops the agent (closing the browser tabs it opened) and archives the session.
+    CloseSession {
+        session_id: SessionId,
+    },
+    EmergencyStop,
+    RunWorkflow {
+        workflow: WorkflowSpec,
+    },
+    CancelWorkflow {
+        workflow_id: WorkflowId,
+    },
+}
+
+pub type WorkflowId = Uuid;
+
+/// A DAG of agent tasks. Untrusted input (may come from an AI): the host validates
+/// it (pao_core::validate_workflow) and every step's tools still need approval.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct WorkflowSpec {
+    pub name: String,
+    pub workspace: PathBuf,
+    pub steps: Vec<StepSpec>,
+    #[serde(default = "default_parallel")]
+    pub max_parallel: u8,
+    /// Stop the workflow once summed agent cost exceeds this.
+    #[serde(default)]
+    pub budget_usd: Option<f64>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_agent")]
+    pub agent: AgentKind,
+}
+
+fn default_parallel() -> u8 {
+    2
+}
+
+fn default_agent() -> AgentKind {
+    AgentKind::Claude
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct StepSpec {
+    pub id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Run in its own git worktree (branch `pao/<workflow>/<step>`).
+    #[serde(default)]
+    pub isolate: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum StepState {
+    Pending,
+    Running {
+        session_id: SessionId,
+        task_id: TaskId,
+        workspace: PathBuf,
+    },
+    Done,
+    Failed {
+        reason: String,
+    },
+    /// Not run: a dependency failed, the workflow was cancelled, or the budget ran out.
+    Skipped {
+        reason: String,
+    },
+}
+
+impl StepState {
+    pub fn is_final(&self) -> bool {
+        matches!(self, Self::Done | Self::Failed { .. } | Self::Skipped { .. })
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ApprovalResponse {
+    ApproveOnce,
+    /// Allow this tool for the rest of the session.
+    ApproveForSession,
+    Reject {
+        reason: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    Claude,
+    /// Scripted fake agent for tests.
+    Mock,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Outcome {
+    Ok { session_id: Option<SessionId>, task_id: Option<TaskId> },
+    Err { code: ErrorCode, message: String },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Unauthorized,
+    UnsupportedProtocol,
+    BadRequest,
+    NotFound,
+    InvalidState,
+    ApprovalMismatch,
+    AgentFailed,
+    Internal,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Event {
+    /// Host-global, strictly increasing. Clients resume with the last seq they applied.
+    pub seq: u64,
+    pub id: Uuid,
+    /// Unix millis.
+    pub at: i64,
+    pub session_id: SessionId,
+    pub task_id: Option<TaskId>,
+    pub body: EventBody,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventBody {
+    SessionCreated {
+        agent: AgentKind,
+        model: Option<String>,
+        workspace: PathBuf,
+    },
+    /// Agent process started; `resume_token` is the CLI's own session id.
+    AgentAttached {
+        resume_token: Option<String>,
+    },
+    AgentExited {
+        code: Option<i32>,
+    },
+    TaskCreated {
+        text: String,
+    },
+    TaskStateChanged {
+        state: TaskState,
+    },
+    AgentMessage {
+        text: String,
+    },
+    ToolStarted {
+        call_id: String,
+        name: String,
+        input: Value,
+    },
+    ToolFinished {
+        call_id: String,
+        ok: bool,
+        output: String,
+    },
+    ApprovalRequested(ApprovalRequest),
+    ApprovalResolved {
+        approval_id: ApprovalId,
+        resolution: Resolution,
+    },
+    /// Decided by policy without asking the user (audit trail).
+    PolicyDecision {
+        tool: String,
+        allowed: bool,
+        reason: String,
+    },
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_usd: Option<f64>,
+    },
+    SessionClosed,
+    /// Workflow events use the workflow id as `session_id`.
+    WorkflowStarted {
+        spec: WorkflowSpec,
+    },
+    WorkflowStepChanged {
+        step_id: String,
+        state: StepState,
+    },
+    WorkflowFinished {
+        ok: bool,
+        reason: Option<String>,
+    },
+    /// The agent loaded a skill; its `allowed_tools` now bound this turn.
+    SkillActivated {
+        skill_id: String,
+        version: String,
+        allowed_tools: Vec<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TaskState {
+    Queued,
+    Planning,
+    Running,
+    WaitingForApproval {
+        approval_id: ApprovalId,
+    },
+    WaitingForInput,
+    Paused,
+    Retrying {
+        attempt: u32,
+    },
+    Recovering,
+    Completed,
+    Failed {
+        reason: String,
+    },
+    Cancelled,
+    /// Host restarted or agent died mid-task. Never auto-resumed.
+    Interrupted,
+}
+
+impl TaskState {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Failed { .. } | Self::Cancelled)
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ApprovalRequest {
+    pub approval_id: ApprovalId,
+    pub task_id: TaskId,
+    pub tool: String,
+    pub input: Value,
+    pub risk: Risk,
+    /// Hex SHA-256 over the canonical JSON of (approval_id, task_id, tool, input).
+    /// The response must echo it, so an approval can't be applied to a changed action.
+    pub action_hash: String,
+    /// Unix millis. Past this the host denies.
+    pub expires_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Risk {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Resolution {
+    Approved,
+    ApprovedForSession,
+    Rejected {
+        reason: Option<String>,
+    },
+    Expired,
+    /// Task was cancelled/interrupted while waiting.
+    Abandoned,
+}

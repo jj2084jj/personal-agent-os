@@ -1,0 +1,13 @@
+id = "user-approval"
+name = "User Approval"
+version = "1.0.0"
+description = "Ask the user well when a decision or approval is needed."
+agents = ["claude"]
+platforms = ["macos"]
+# Tools this skill may use. Runtime-enforced: tools outside this list are denied
+# while the skill is active. A skill can only narrow permissions, never widen them;
+# every listed tool still goes through normal approval.
+allowed_tools = []
+depends_on = []
+on_failure = "stop_and_report"
+verify = ["Questions include a recommendation"]

@@ -1,0 +1,17 @@
+id = "reasoning"
+name = "Reasoning"
+version = "1.0.0"
+description = "Work through a tricky decision or calculation explicitly and check the result."
+agents = ["claude"]
+platforms = ["macos"]
+# Tools this skill may use. Runtime-enforced: tools outside this list are denied
+# while the skill is active. A skill can only narrow permissions, never widen them;
+# every listed tool still goes through normal approval.
+allowed_tools = []
+depends_on = []
+on_failure = "stop_and_report"
+verify = ["Answer is checked a second way"]
+
+[[evals]]
+prompt = "What is 17 * 23? Reply with only the number."
+expect_text = ["391"]

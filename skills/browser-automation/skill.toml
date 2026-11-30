@@ -1,0 +1,13 @@
+id = "browser-automation"
+name = "Browser Automation"
+version = "1.0.0"
+description = "Operate websites through the host's ego browser tools."
+agents = ["claude"]
+platforms = ["macos"]
+# Tools this skill may use. Runtime-enforced: tools outside this list are denied
+# while the skill is active. A skill can only narrow permissions, never widen them;
+# every listed tool still goes through normal approval.
+allowed_tools = ["mcp__pao__browser_*"]
+depends_on = []
+on_failure = "stop_and_report"
+verify = ["Snapshots are taken before acting on unfamiliar pages"]

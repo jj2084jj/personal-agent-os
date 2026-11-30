@@ -1,0 +1,9 @@
+[
+  {"type":"welcome","protocol":1,"latest_seq":7},
+  {"type":"event","seq":3,"id":"0193c1a2-0000-7000-8000-000000000010","at":1796043523000,"session_id":"0193c1a2-0000-7000-8000-0000000000aa","task_id":"0193c1a2-0000-7000-8000-0000000000cc","body":{"type":"task_state_changed","state":{"state":"waiting_for_approval","approval_id":"0193c1a2-0000-7000-8000-0000000000bb"}}},
+  {"type":"event","seq":4,"id":"0193c1a2-0000-7000-8000-000000000011","at":1796043523001,"session_id":"0193c1a2-0000-7000-8000-0000000000aa","task_id":"0193c1a2-0000-7000-8000-0000000000cc","body":{"type":"approval_requested","approval_id":"0193c1a2-0000-7000-8000-0000000000bb","task_id":"0193c1a2-0000-7000-8000-0000000000cc","tool":"Bash","input":{"command":"ls"},"risk":"medium","action_hash":"ab12","expires_at":1796043823000}},
+  {"type":"delta","session_id":"0193c1a2-0000-7000-8000-0000000000aa","task_id":"0193c1a2-0000-7000-8000-0000000000cc","text":"he"},
+  {"type":"command_result","cmd_id":"0193c1a2-0000-7000-8000-000000000001","outcome":{"type":"ok","session_id":"0193c1a2-0000-7000-8000-0000000000aa","task_id":null}},
+  {"type":"command_result","cmd_id":"0193c1a2-0000-7000-8000-000000000003","outcome":{"type":"err","code":"approval_mismatch","message":"hash"}},
+  {"type":"error","code":"unsupported_protocol","message":"x"}
+]

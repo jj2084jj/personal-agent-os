@@ -1,0 +1,13 @@
+id = "research"
+name = "Research"
+version = "1.0.0"
+description = "Find and cross-check facts from files or the web, citing where each fact came from."
+agents = ["claude"]
+platforms = ["macos"]
+# Tools this skill may use. Runtime-enforced: tools outside this list are denied
+# while the skill is active. A skill can only narrow permissions, never widen them;
+# every listed tool still goes through normal approval.
+allowed_tools = ["Read", "Grep", "Glob", "WebFetch", "WebSearch", "mcp__pao__browser_*"]
+depends_on = []
+on_failure = "stop_and_report"
+verify = ["Every key claim has a source"]

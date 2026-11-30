@@ -1,0 +1,151 @@
+# DECISIONS — Architecture Decision Records
+
+형식: 상태 / 맥락 / 결정 / 결과. 근거가 되는 실측은 `FEASIBILITY.md` 참조.
+
+---
+
+## ADR-001 문서를 32개에서 핵심 문서로 통합
+- 상태: Accepted (2026-11-30, 사용자 승인)
+- 맥락: 원 프롬프트의 32개 문서는 다수가 겹친다(SECURITY/THREAT_MODEL/SANDBOX/CREDENTIAL_BROKER/VAULT, ORCHESTRATION/ORCHESTRATOR 등). 검증 전에 쓰면 가정이 문서에 굳는다.
+- 결정: `FEASIBILITY`, `DECISIONS`, `ARCHITECTURE`, `PROTOCOL`, `SECURITY`, `ROADMAP` 6개로 시작. 나머지 주제는 해당 Phase 구현 시점에 이 문서의 절로 추가하고, 300줄을 넘으면 분리한다.
+- 결과: 문서 간 중복/불일치 감소. 원 목록과의 매핑은 `ROADMAP.md` 부록.
+
+## ADR-002 Rust Runtime이 모든 권한 결정을 소유 (AI는 제안만)
+- 상태: Accepted
+- 맥락: AI CLI는 자체 권한 모드(`bypassPermissions`, `danger-full-access` 등)를 갖는다. 이를 켜면 Host가 통제권을 잃는다.
+- 결정: 어댑터는 항상 "모든 도구 실행 전 Host에 질의" 모드로 CLI를 기동한다.
+  - Claude Code: `-p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio`. 자동 허용 모드 금지.
+  - Codex: `app-server`, `approvalPolicy: "untrusted"`, `sandbox: "read-only"`(기본) / `workspace-write`(워크스페이스 승인 시).
+  - Host Policy Engine이 `can_use_tool` / `*/requestApproval`에 응답한다. 응답이 없거나 연결이 끊기면 **deny**.
+- 결과: 승인 경로는 실측으로 검증됨(Claude). 단, 승인된 Bash 명령 내부 동작까지는 통제하지 못함 → ADR-006.
+
+## ADR-003 Crate 구조 — 6개 crate + 앱 3개로 시작
+- 상태: Accepted
+- 맥락: 원 프롬프트의 40개 crate는 대부분 구현 1개짜리 경계다. Cargo crate 경계는 컴파일 단위이자 공개 API이므로 비용이 크다.
+- 결정:
+  ```
+  crates/protocol   wire 타입, 버전 협상 (serde)             ← 모든 곳에서 사용
+  crates/core       도메인: Task 상태기계, Event, Policy, Approval (IO 없음, 순수)
+  crates/store      SQLite 이벤트 스토어 + 프로젝션 (rusqlite)
+  crates/agents     AgentAdapter trait + claude / codex / mock 모듈
+  crates/browser    ego-browser 어댑터 (고정 작업 템플릿)
+  crates/vault      Credential Broker + macOS Keychain
+  apps/host         Tokio + Axum 데몬 (WebSocket, 프로세스 감독)
+  apps/desktop      GPUI 클라이언트
+  apps/mobile       ADR-007 결과에 따름
+  ```
+  의존 방향: `apps → (agents, browser, vault, store) → core → protocol`. 하위가 상위를 참조하지 않는다. `cargo deny`의 bans로 강제하지 않고, crate 수가 적으므로 리뷰로 확인한다.
+- 결과: 크기가 커지면 분리한다(분리 기준: 독립 배포 필요, 2번째 구현체 등장, 빌드 시간).
+
+## ADR-004 저장소: SQLite(rusqlite) 단독, PostgreSQL은 Phase 5
+- 상태: Accepted
+- 결정: 단일 사용자 Host는 SQLite(WAL)의 append-only `events` 테이블 + 프로젝션 테이블을 쓴다. PostgreSQL은 다중 사용자 Cloud Gateway가 생길 때 도입하고, 그때 `EventStore` trait을 추출한다(구현이 2개가 되는 시점).
+- 결과: 지금은 trait 없이 구체 타입 사용.
+
+## ADR-005 ego browser는 Rust가 생성한 고정 스크립트로만 구동
+- 상태: Accepted
+- 맥락(실측): ego의 유일한 공개 인터페이스는 `ego-browser nodejs`(임베디드 Node + JS)다. 스크립트는 `node:fs` 전체 접근과 `page.evaluate()`가 가능하다. `Network.getCookies`는 ego가 차단하지만 `document.cookie`(비-HttpOnly)는 읽을 수 있다.
+- 결정:
+  - AI는 JS를 작성할 수 없다. AI는 `BrowserAction` enum(Goto, Snapshot, Click{ref}, Fill{ref, value|CredentialRef}, Screenshot, HandOff …)만 요청한다.
+  - Rust가 각 액션을 사전 정의된 템플릿에 `serde_json`으로 이스케이프한 인자를 넣어 스크립트로 만든다. 템플릿 목록은 코드에 고정한다.
+  - `page.evaluate`는 템플릿 내부에서만 사용하고, 임의 JS 액션은 제공하지 않는다.
+  - 로그인은 `task.handOff()`로 사용자에게 넘기는 방식을 1순위로 한다(ADR-008).
+- 결과: 원칙("자체 코드에 JS 금지")의 예외로, 브라우저 브리지 템플릿 JS(짧은 문자열 상수)를 허용한다. 이는 "필수 네이티브 브리지 허용" 조항에 해당한다.
+
+## ADR-006 승인 이후 실행 격리
+- 상태: Accepted (2026-11-30, Claude 실측 완료)
+- 구현: Claude Code를 `--settings '{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":false,"allowUnsandboxedCommands":false,"filesystem":{"denyRead":[~/.ssh, ~/.aws, ~/.gnupg, ~/Library/Keychains, ~/.claude, ~/.codex, <host data dir>]}}}'`로 실행한다(`crates/agents/src/claude.rs`). 샌드박스가 켜져도 모든 Bash 명령은 여전히 Host 승인을 거친다.
+- 실측(`apps/host/tests/claude_live.rs`): 승인된 `touch ../escaped.txt` → 파일 미생성. 승인된 `cat "$(dirname "$PWD")/da""ta/secret.txt"`(정책 문자열 검사 우회형) → exit 1, 비밀 미노출.
+- 한계: Seatbelt는 denyRead 목록만 막는다. 목록 밖의 홈 디렉터리 파일(`~/Documents` 등)은 승인된 명령이 읽을 수 있다. 네트워크 제한은 아직 설정하지 않았다(Phase 3에서 도메인 허용 목록).
+- 이전 기록:
+- 맥락: Host가 `touch x`를 승인해도 CLI는 같은 macOS 사용자로 명령을 실행한다. 승인된 명령이 `~/.ssh`나 Keychain에 접근하는 것을 Host는 막지 못한다.
+- 결정 후보:
+  1. Codex: 자체 샌드박스(`read-only` / `workspace-write`, macOS Seatbelt)를 기본으로 사용
+  2. Claude Code: 자체 sandbox 설정 + Host 측 명령 정책(허용 목록)
+  3. 장기: 에이전트 전용 macOS 사용자 계정으로 실행 (Credential Broker와 사용자 분리)
+- 수용 기준: "워크스페이스 밖 파일 읽기" 테스트가 두 어댑터 모두에서 실패해야 한다.
+
+## ADR-007 모바일 UI 기술
+- 상태: Accepted (조건부)
+- 맥락: zed upstream에 `gpui_ios` 백엔드가 있음(PR #63068, 실험 단계, crates.io 미배포). iOS sim 대상 `cargo check` 통과. Return 키, 하드웨어 키보드, 편집 메뉴, 파일 선택기는 미구현.
+- 결정: GPUI를 `git = "https://github.com/zed-industries/zed", rev = "<고정>"`으로 사용한다. 업그레이드는 의도적으로만 한다. Phase 2 첫 스파이크에서 실기기로 한글 조합, 전송, 스크롤, 백그라운드 복귀를 확인한다.
+- 대안(스파이크 실패 시): SwiftUI 셸 + Rust 코어(UniFFI). 이 경우 UI 코드만 Swift가 되고 프로토콜, 상태, 동기화는 Rust를 유지한다. 커뮤니티 `gpui-mobile`은 Android가 필요해지는 시점에 재검토한다.
+- 결과: 클라이언트 상태와 동기화 로직을 GPUI에 의존하지 않는 모듈로 둔다. 그래야 전환 비용이 UI 계층에 한정된다.
+
+## ADR-008 로그인은 "사용자 직접 인증 + 기존 브라우저 세션"이 1순위
+- 상태: Accepted
+- 결정: Phase 3 초기에는 비밀번호 자동 입력을 하지 않는다. 로그인이 필요하면 ego `handOff()` → 모바일 승인 요청("Mac의 ego에서 로그인해주세요") → 사용자가 완료 → `takeOverTaskSpace`로 재개. Keychain 자동 입력은 Origin 검증과 템플릿 `Fill{CredentialRef}`가 구현된 뒤 추가한다.
+- 결과: 비밀번호가 AI 컨텍스트, 로그, 스크립트 출력에 나타날 경로가 없다.
+
+## ADR-010 Phase 1은 Claude Code만 지원
+- 상태: Accepted (2026-11-30, 사용자 결정)
+- 결정: Codex 어댑터는 구현하지 않는다. `AgentKind`는 `Claude | Mock`. Codex 실측 자료(`docs/spikes/codex-schema`, FEASIBILITY §3)는 보존한다.
+
+## ADR-011 어댑터 trait 대신 `agents::start()` 함수
+- 상태: Accepted
+- 맥락: 런타임에 고르는 구현이 Claude와 Mock 두 개뿐이고, 둘 다 "프로세스(또는 task) + 채널 2개"라는 같은 모양이다.
+- 결정: `pub fn start(StartSpec, Sender<AgentEvent>) -> AgentHandle`에서 `AgentKind`로 match한다. 세 번째 어댑터가 생기면 그때 trait을 검토한다.
+- 취소: CLI `interrupt` 제어 메시지는 실측에서 응답이 확인되지 않았다. 그래서 Cancel은 프로세스 종료로 처리하고, 다음 메시지에서 `--resume`으로 이어간다(실측: Host 재시작 후에도 맥락 유지).
+
+## ADR-009 Codex 모델 가용성은 실제 호출로 확인
+- 상태: Accepted
+- 맥락(실측): `model/list`가 `gpt-5.5`를 기본값으로 반환했지만, 실제 turn은 `model_not_in_accessible_catalog`로 거부되었다(목록의 모든 모델 동일).
+- 결정: Capability Registry는 카탈로그 응답을 "후보"로만 기록한다. 실제 turn 성공/실패로 `verified` 상태를 갱신하고, 실패 사유를 UI에 그대로 노출한다.
+
+## ADR-012 데스크톱 클라이언트: Tokio(네트워크) + GPUI(UI) 분리
+- 상태: Accepted
+- 결정: 네트워크는 `crates/client`가 Tokio 런타임에서 실행하고, GPUI와는 `tokio::sync::mpsc`로만 통신한다(수신 쪽은 런타임에 의존하지 않음). 화면 상태 `State::apply`는 순수 함수이며 단위 테스트한다. GPUI에는 기본 텍스트 입력이 없어 공식 예제(`examples/input.rs`, Apache-2.0)를 가져와 Enter 전송과 IME 조합 중 Enter 무시를 추가했다.
+- 주의: `gpui_platform`은 기본 feature에 `font-kit`이 없다. 빠지면 macOS에서 글자가 전혀 그려지지 않는다(실제로 겪음, GPUI 소스에 경고만 있음). `features = ["runtime_shaders", "font-kit"]`로 고정한다. 화면 확인은 `--features snapshot` + `PAO_SNAPSHOT=out.png`(오프스크린 렌더, 화면 녹화 권한 불필요).
+- 주의: GPUI `Application::run`의 클로저는 실행 직후 해제된다. Tokio 런타임을 그 안으로 move하면 연결 task가 죽는다(실제로 겪은 버그). 런타임은 `Box::leak`으로 프로세스 수명 동안 유지한다.
+
+## ADR-013 브라우저·계정·스킬 도구는 Host의 MCP 서버로 제공
+- 상태: Accepted (Phase 3)
+- 결정: `pao-host mcp`를 Claude Code가 `--mcp-config`로 띄운다. 도구 호출도 `can_use_tool` → Host 정책·승인을 그대로 거친다. 브라우저 액션은 `crates/browser`의 고정 템플릿으로만 실행된다(ADR-005).
+- 실측: ego 이동/스냅샷, 잘못된 Origin에서 비밀 입력 거부, `file://` 차단(`pao-browser` live), Claude의 Keychain 계정 로그인 E2E(`claude_live::claude_logs_in_…`), 페이지 프롬프트 인젝션(`page_prompt_injection_…`).
+
+## ADR-014 자격증명은 Keychain, AI에는 계정 메타데이터만
+- 상태: Accepted (Phase 3)
+- 결정: `accounts.json`(0600)에는 메타데이터만, 비밀은 macOS Keychain(`dev.pao.account`)에. `browser_login`은 Host가 페이지 Origin을 정확 비교한 뒤에만 입력하고, 결과·오류에서 비밀 문자열을 스크럽한다. `browser_login`은 "세션 동안 승인"으로 묶이지 않는다(매번 승인).
+- 한계: Origin 확인과 입력 사이의 짧은 경쟁 구간(TOCTOU)이 있다. 1Password/Bitwarden 어댑터는 미구현.
+
+## ADR-015 모든 도구 호출을 Host가 본다 (`permissions.ask`)
+- 상태: Accepted (Phase 4에서 발견)
+- 맥락(실측): ask 규칙이 없으면 Claude Code는 `ls`·워크스페이스 내 Read 같은 "읽기 전용" 호출을 자체 허용하여 Host 정책·스킬 제한이 보지 못했다.
+- 결정: `--settings`에 `permissions.ask`로 주요 도구를 모두 지정한다. 대신 Host 정책이 워크스페이스 안의 Read/Glob/Grep을 자동 허용한다(`..` 거부, 하드 deny·스킬 제한이 우선).
+
+## ADR-016 스킬: `skill.toml`은 정책, `SKILL.md`는 지침, 권한은 좁히기만
+- 상태: Accepted (Phase 4)
+- 결정: Level 1(목록)은 시스템 프롬프트, Level 2(본문)는 `skill_load`로 필요할 때. 활성 스킬의 `allowed_tools` 밖 도구는 Host가 거부하고, 안쪽 도구도 승인은 그대로 필요하다. 설치본은 SHA-256으로 잠그고 변조 시 로드하지 않는다. 버전 고정·롤백·비활성화 지원. 개선은 `skill eval`(격리 실행, 현재 vs 후보) → 사용자가 `skill install`.
+- 비보장: 한 턴 안에서 모델이 다른 스킬을 불러 도구 집합을 바꿀 수 있다(어느 경우든 승인은 필요).
+
+## ADR-017 워크플로: 단계 = 일반 작업, Host가 일정만 관리
+- 상태: Accepted (Phase 4)
+- 결정: DAG 검증(core), 동시성 1–4, 공유 워크스페이스 단계는 한 번에 하나(자원 잠금), `isolate` 단계는 git worktree, 예산 초과·실패·취소 시 의존 단계 건너뜀, 단계별 시간 제한, 재시작 시 진행 중 워크플로 종료. AI 제안(`workflow_run`)은 검증 후 사용자 승인 시 Host가 실행하며 워크스페이스는 제안한 세션의 것으로 고정한다.
+
+## ADR-018 원격 접속: Noise IK E2E + 암호문만 보는 Relay
+- 상태: Accepted (Phase 5)
+- 결정: `snow`(Noise_IK_25519_ChaChaPoly_BLAKE2s). QR 초대 = relay URL + Host 공개키 + 1회용 코드(해시 저장, 5분). 기기 키(Keychain)로 인증, `device revoke` 시 3초 내 연결 종료. Relay는 방(Host 공개키 앞 16바이트) 단위로 프레임만 중계한다. Host 브리지가 복호화 후 로컬 게이트웨이로 넘겨 게이트웨이 로직을 공유한다.
+- 비보장: 방 선점(squatting)에 의한 서비스 거부는 막지 않는다(내용 노출은 불가). Relay 자체 TLS는 리버스 프록시에 맡긴다. APNs·다중 사용자(PostgreSQL)·자동 업데이트는 미구현.
+- 감사 예외: RUSTSEC-2026-0620(curve25519-dalek AVX-512 백엔드)은 nightly+AVX-512에서만 활성화되며 x25519는 영향 없음 → `deny.toml`/`.cargo/audit.toml`에 근거와 함께 예외.
+
+## ADR-019 소유자/기기 역할 분리
+- 상태: Accepted
+- 결정: 로컬 토큰(파일) = 소유자, 브리지 전용 메모리 토큰 = 기기. 페어링 초대 생성·기기 폐기·계정 저장/삭제는 소유자만. 원격 기기는 조회(기기·스킬·계정 메타·통계·결과물)만.
+- 이유: 도난 폰으로 새 기기를 추가하거나 비밀번호를 바꾸는 것을 막는다.
+
+## ADR-020 자체 금고(Native Vault)
+- 상태: Accepted (사용자 결정: 1Password 대신 직접 구현)
+- 결정: `vault.enc` = "PAOV1" ‖ nonce(24) ‖ XChaCha20-Poly1305(JSON), AAD 고정, 저장마다 새 nonce, 0600 원자적 교체. 256비트 키는 Keychain(`dev.pao.vault`). Keychain 접근 실패는 오류(새 키로 덮어쓰지 않음). 변조된 파일은 복호화 실패로 거부. 기존 Keychain 개별 항목은 읽기 호환. CSV/텍스트 가져오기(`account import`) 후 원본 삭제 안내.
+- 비보장: 메모리 상의 비밀 지우기(zeroize) 미적용, 마스터 비밀번호 없음(Mac 로그인/Keychain이 잠금 역할).
+
+## ADR-021 결과물 뷰어와 경계
+- 상태: Accepted
+- 결정: 결과물 목록은 이벤트에서 계산(Write/Edit/NotebookEdit의 file_path, 브라우저 스크린샷 경로). 내용은 `ReadArtifact`로 Host가 읽되, 심볼릭 링크 해석 후 세션 워크스페이스 안·데이터 폴더 밖만 허용, 텍스트 256KB·이미지 700KB 제한.
+
+## ADR-022 세션 종료 = 브라우저 정리
+- 상태: Accepted
+- 결정: `CloseSession`은 작업 취소 → 에이전트 종료 → MCP 서버가 stdin EOF에서 자기 ego 작업 공간만 `finish`. 실측 테스트 `mcp::closing_the_agent_closes_its_browser_space`.
+
+## ADR-023 UI 레이아웃 규칙
+- 상태: Accepted
+- 결정: 가로 flex의 `flex_1` 자식은 항상 `min_w_0`(없으면 텍스트가 줄바꿈 전 폭으로 영역을 밀어 넘침 — iPhone에서 실제 발생). 말풍선은 화면 비율(85%)로 제한. 이미지는 비율 상자(`aspect_ratio`) 안에 채움(GPUI `img`는 폭이 상대값이면 원본 픽셀 높이를 씀). 입력창은 내용 높이로 자라고 6줄에서 스크롤. iOS는 시스템 글꼴만 사용(이름 지정 글꼴은 GPUI가 패닉).

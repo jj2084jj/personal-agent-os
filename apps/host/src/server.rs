@@ -1,0 +1,315 @@
+//! WebSocket gateway: auth + version handshake, backlog replay, live stream, commands.
+
+use crate::engine::EngineHandle;
+use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::response::Response;
+use axum::{Router, routing::get};
+use pao_protocol::*;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast::error::RecvError;
+
+pub const MAX_FRAME: usize = 1 << 20;
+const IDLE_LIMIT: Duration = Duration::from_secs(45);
+
+/// Everything the gateway needs. Two tokens = two roles: the owner token (file,
+/// local clients) may pair/revoke devices; the device token (in memory, handed only
+/// to the relay bridge) is what remote devices act with.
+pub struct Gateway {
+    pub engine: EngineHandle,
+    pub owner_token: String,
+    pub device_token: Option<String>,
+    pub data_dir: std::path::PathBuf,
+    pub relay_url: Option<String>,
+}
+
+impl Gateway {
+    /// Local-only gateway (tests, no relay).
+    pub fn local(engine: EngineHandle, owner_token: String, data_dir: std::path::PathBuf) -> Self {
+        Self { engine, owner_token, device_token: None, data_dir, relay_url: None }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Role {
+    Owner,
+    Device,
+}
+
+type Ctx = Gateway;
+
+pub async fn serve(listener: TcpListener, gateway: Gateway) -> std::io::Result<()> {
+    let app = Router::new().route("/ws", get(upgrade)).with_state(Arc::new(gateway));
+    axum::serve(listener, app).await
+}
+
+async fn upgrade(ws: WebSocketUpgrade, State(ctx): State<Arc<Ctx>>) -> Response {
+    ws.max_message_size(MAX_FRAME).on_upgrade(move |socket| connection(socket, ctx))
+}
+
+async fn send(socket: &mut WebSocket, msg: &HostMsg) -> bool {
+    let text = serde_json::to_string(msg).expect("HostMsg always serializes");
+    socket.send(Message::Text(text.into())).await.is_ok()
+}
+
+async fn fail(mut socket: WebSocket, code: ErrorCode, message: &str) {
+    send(&mut socket, &HostMsg::Error { code, message: message.into() }).await;
+    let _ = socket.send(Message::Close(None)).await;
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn parse(msg: Message) -> Option<ClientMsg> {
+    match msg {
+        Message::Text(t) => serde_json::from_str(t.as_str()).ok(),
+        _ => None,
+    }
+}
+
+async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
+    let hello = match tokio::time::timeout(Duration::from_secs(10), socket.recv()).await {
+        Ok(Some(Ok(m))) => parse(m),
+        _ => None,
+    };
+    let Some(ClientMsg::Hello { protocol, min_protocol, token, resume_from }) = hello else {
+        return fail(socket, ErrorCode::BadRequest, "first message must be hello").await;
+    };
+    let role = if ct_eq(token.as_bytes(), ctx.owner_token.as_bytes()) {
+        Role::Owner
+    } else if ctx.device_token.as_ref().is_some_and(|d| ct_eq(token.as_bytes(), d.as_bytes())) {
+        Role::Device
+    } else {
+        return fail(socket, ErrorCode::Unauthorized, "bad token").await;
+    };
+    let version = protocol.min(PROTOCOL_VERSION);
+    if version < min_protocol.max(MIN_PROTOCOL_VERSION) {
+        return fail(
+            socket,
+            ErrorCode::UnsupportedProtocol,
+            &format!("host speaks {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}"),
+        )
+        .await;
+    }
+    let Some(mut sub) = ctx.engine.subscribe(resume_from.unwrap_or(0)).await else { return };
+    if !send(&mut socket, &HostMsg::Welcome { protocol: version, latest_seq: sub.latest_seq }).await {
+        return;
+    }
+    for ev in sub.backlog.drain(..) {
+        if !send(&mut socket, &HostMsg::Event(ev)).await {
+            return;
+        }
+    }
+
+    let mut last_seen = Instant::now();
+    let mut idle = tokio::time::interval(Duration::from_secs(15));
+    loop {
+        tokio::select! {
+            live = sub.live.recv() => match live {
+                Ok(m) => if !send(&mut socket, &m).await { return },
+                // Too slow: drop the connection; the client reconnects with resume_from.
+                Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => return,
+            },
+            incoming = socket.recv() => {
+                let Some(Ok(m)) = incoming else { return };
+                last_seen = Instant::now();
+                if matches!(m, Message::Close(_)) { return }
+                if matches!(m, Message::Ping(_) | Message::Pong(_)) { continue }
+                let reply = match parse(m) {
+                    Some(ClientMsg::Command { cmd_id, cmd }) => {
+                        HostMsg::CommandResult { cmd_id, outcome: ctx.engine.command(cmd_id, cmd).await }
+                    }
+                    Some(ClientMsg::Query { query_id, query }) => {
+                        HostMsg::QueryResult { query_id, result: query_result(&ctx, role, query).await }
+                    }
+                    Some(ClientMsg::Ping) => HostMsg::Pong,
+                    _ => HostMsg::Error { code: ErrorCode::BadRequest, message: "unparseable message".into() },
+                };
+                if !send(&mut socket, &reply).await { return }
+            }
+            _ = idle.tick() => if last_seen.elapsed() > IDLE_LIMIT { return },
+        }
+    }
+}
+
+async fn query_result(ctx: &Gateway, role: Role, query: Query) -> QueryResult {
+    let err = |m: String| QueryResult::Error { message: m };
+    match query {
+        Query::Devices => match crate::devices::list(&ctx.data_dir) {
+            Ok(list) => QueryResult::Devices {
+                devices: list
+                    .into_iter()
+                    .map(|d| DeviceInfo { id: d.id, name: d.name, paired_at: d.paired_at })
+                    .collect(),
+            },
+            Err(e) => err(e),
+        },
+        Query::CreateInvite | Query::RevokeDevice { .. } if role != Role::Owner => {
+            err("only the Mac itself can pair or revoke devices".into())
+        }
+        Query::SaveAccount { .. } | Query::DeleteAccount { .. } if role != Role::Owner => {
+            err("accounts can only be changed on the Mac itself".into())
+        }
+        Query::SaveAccount { account, username, password } => {
+            let reg = pao_vault::Registry::new(&ctx.data_dir);
+            let saved = reg.upsert(pao_vault::Account {
+                id: account.id.clone(),
+                service: account.service,
+                alias: account.alias,
+                purpose: account.purpose,
+                allowed_origins: account.allowed_origins,
+                username,
+            });
+            let stored = saved.and_then(|_| match password {
+                Some(p) if !p.is_empty() => pao_vault::set_secret(&ctx.data_dir, &account.id, &p),
+                _ => Ok(()),
+            });
+            match stored {
+                Ok(()) => QueryResult::Done,
+                Err(e) => err(e),
+            }
+        }
+        Query::DeleteAccount { id } => match pao_vault::Registry::new(&ctx.data_dir).remove(&id) {
+            Ok(()) => QueryResult::Done,
+            Err(e) => err(e),
+        },
+        Query::CreateInvite => {
+            let Some(relay) = ctx.relay_url.clone() else {
+                return err("no relay configured (start the host with PAO_RELAY_URL)".into());
+            };
+            let host = match crate::devices::host_keypair() {
+                Ok(k) => k,
+                Err(e) => return err(e),
+            };
+            match crate::devices::new_pairing_code(&ctx.data_dir) {
+                Ok(code) => QueryResult::Invite {
+                    json: serde_json::to_string(&pao_e2e::Invite {
+                        room: pao_e2e::room_of(&host.public),
+                        relay,
+                        host_public: hex::encode(&host.public),
+                        code,
+                    })
+                    .expect("serializable"),
+                },
+                Err(e) => err(e),
+            }
+        }
+        Query::RevokeDevice { id } => match crate::devices::revoke(&ctx.data_dir, &id) {
+            Ok(true) => QueryResult::Done,
+            Ok(false) => err("no such device".into()),
+            Err(e) => err(e),
+        },
+        Query::Skills => match pao_skills::Registry::load(&ctx.data_dir) {
+            Ok(r) => QueryResult::Skills {
+                skills: r
+                    .skills
+                    .values()
+                    .map(|s| SkillInfo {
+                        id: s.manifest.id.clone(),
+                        version: s.manifest.version.clone(),
+                        builtin: s.builtin,
+                        description: s.manifest.description.clone(),
+                        allowed_tools: s.manifest.allowed_tools.clone(),
+                    })
+                    .collect(),
+            },
+            Err(e) => err(e),
+        },
+        Query::Accounts => match pao_vault::Registry::new(&ctx.data_dir).list() {
+            Ok(list) => QueryResult::Accounts {
+                accounts: list
+                    .iter()
+                    .map(|a| AccountInfo {
+                        id: a.id.clone(),
+                        service: a.service.clone(),
+                        alias: a.alias.clone(),
+                        purpose: a.purpose.clone(),
+                        allowed_origins: a.allowed_origins.clone(),
+                    })
+                    .collect(),
+            },
+            Err(e) => err(e),
+        },
+        Query::ReadArtifact { session_id, path } => match read_artifact(ctx, session_id, &path).await {
+            Ok(artifact) => QueryResult::Artifact { artifact },
+            Err(e) => err(e),
+        },
+        Query::Stats => match ctx.engine.subscribe(0).await {
+            Some(sub) => {
+                let s = crate::stats::compute(&sub.backlog);
+                QueryResult::Stats {
+                    stats: StatsInfo {
+                        tasks: s.tasks,
+                        completed: s.completed,
+                        failed: s.failed,
+                        cancelled: s.cancelled,
+                        interrupted: s.interrupted,
+                        tool_calls: s.tool_calls,
+                        approvals_asked: s.approvals_asked,
+                        approvals_rejected: s.approvals_rejected,
+                        policy_denials: s.policy_denials,
+                        cost_usd: s.cost_usd,
+                        mean_latency_ms: s.mean_latency_ms,
+                    },
+                }
+            }
+            None => err("engine stopped".into()),
+        },
+    }
+}
+
+const TEXT_LIMIT: usize = 256 * 1024;
+const IMAGE_LIMIT: u64 = 700 * 1024;
+
+/// Reads a file only if it resolves (symlinks included) inside the session's
+/// workspace and outside the host data dir.
+async fn read_artifact(
+    ctx: &Gateway,
+    session_id: SessionId,
+    path: &std::path::Path,
+) -> Result<ArtifactContent, String> {
+    let backlog = ctx.engine.subscribe(0).await.ok_or("engine stopped")?.backlog;
+    let workspace = backlog
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::SessionCreated { workspace, .. } if e.session_id == session_id => Some(workspace.clone()),
+            _ => None,
+        })
+        .ok_or("unknown session")?;
+    let full = if path.is_absolute() { path.to_path_buf() } else { workspace.join(path) };
+    let real = full.canonicalize().map_err(|e| format!("{}: {e}", full.display()))?;
+    if !real.starts_with(&workspace) || real.starts_with(&ctx.data_dir) {
+        return Err("only files inside the session's workspace can be viewed".into());
+    }
+    let meta = std::fs::metadata(&real).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a file".into());
+    }
+    let ext = real.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
+    let mut out =
+        ArtifactContent { path: real.clone(), size: meta.len(), text: None, image_base64: None, truncated: false };
+    if is_image {
+        if meta.len() > IMAGE_LIMIT {
+            out.truncated = true;
+        } else {
+            use base64::Engine as _;
+            let bytes = std::fs::read(&real).map_err(|e| e.to_string())?;
+            out.image_base64 = Some(base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+        return Ok(out);
+    }
+    let bytes = std::fs::read(&real).map_err(|e| e.to_string())?;
+    let shown = &bytes[..bytes.len().min(TEXT_LIMIT)];
+    match std::str::from_utf8(shown) {
+        Ok(t) => out.text = Some(t.to_string()),
+        // Cut in the middle of a character: keep the valid prefix.
+        Err(e) if e.error_len().is_none() => out.text = Some(String::from_utf8_lossy(&shown[..e.valid_up_to()]).into()),
+        Err(_) => return Err("binary file (not shown)".into()),
+    }
+    out.truncated = bytes.len() > TEXT_LIMIT;
+    Ok(out)
+}

@@ -1,0 +1,12 @@
+[package]
+name = "pao-store"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pao-protocol = { version = "0.1.0", path = "../protocol" }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde_json = "1.0.154"
+uuid = "1.29.3"

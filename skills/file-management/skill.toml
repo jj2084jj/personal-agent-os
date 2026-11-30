@@ -1,0 +1,13 @@
+id = "file-management"
+name = "File Management"
+version = "1.0.0"
+description = "Create, edit, move, and delete files in the workspace deliberately."
+agents = ["claude"]
+platforms = ["macos"]
+# Tools this skill may use. Runtime-enforced: tools outside this list are denied
+# while the skill is active. A skill can only narrow permissions, never widen them;
+# every listed tool still goes through normal approval.
+allowed_tools = ["Read", "Write", "Edit", "Glob", "Grep", "Bash"]
+depends_on = []
+on_failure = "stop_and_report"
+verify = ["All changed files are reported"]

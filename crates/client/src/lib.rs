@@ -1,0 +1,643 @@
+//! UI-independent client: a self-healing connection to the host and the view
+//! state derived from host messages. Shared by the desktop (GPUI) and mobile apps,
+//! and kept free of UI types so a SwiftUI fallback could reuse it (ADR-007).
+
+use futures_util::{SinkExt, StreamExt};
+use pao_protocol::*;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio_tungstenite::tungstenite::Message;
+
+// ponytail: HostMsg is ~240 bytes; boxing it isn't worth it at chat message rates.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientEvent {
+    Connected,
+    Disconnected(String),
+    Host(HostMsg),
+}
+
+/// Where the host is.
+pub enum Target {
+    /// Same machine / private network: WebSocket + host token.
+    Direct { url: String, token: String },
+    /// Through the relay, end-to-end encrypted (Noise IK) to the host's key.
+    Relay {
+        relay: String,
+        host_public: Vec<u8>,
+        device: pao_e2e::Keypair,
+        device_name: String,
+        /// One-time code from the pairing QR; dropped after the first successful handshake.
+        pair_code: Option<String>,
+    },
+}
+
+/// Commands are queued while offline and re-sent with the same `cmd_id` until the
+/// host answers; the host deduplicates by `cmd_id`, so a resend never runs twice.
+pub struct Connection {
+    tx: UnboundedSender<Outgoing>,
+}
+
+enum Outgoing {
+    Command(CommandId, Command),
+    /// Not queued across reconnects: the answer is only useful now.
+    Query(Uuid, Query),
+}
+
+impl Connection {
+    pub fn spawn(rt: &tokio::runtime::Handle, url: String, token: String) -> (Self, UnboundedReceiver<ClientEvent>) {
+        Self::spawn_target(rt, Target::Direct { url, token })
+    }
+
+    pub fn spawn_target(rt: &tokio::runtime::Handle, target: Target) -> (Self, UnboundedReceiver<ClientEvent>) {
+        let (tx, cmd_rx) = unbounded_channel();
+        let (ev_tx, ev_rx) = unbounded_channel();
+        rt.spawn(run(target, cmd_rx, ev_tx));
+        (Self { tx }, ev_rx)
+    }
+
+    pub fn send(&self, cmd: Command) -> CommandId {
+        let id = Uuid::now_v7();
+        let _ = self.tx.send(Outgoing::Command(id, cmd));
+        id
+    }
+
+    pub fn query(&self, query: Query) -> Uuid {
+        let id = Uuid::now_v7();
+        let _ = self.tx.send(Outgoing::Query(id, query));
+        id
+    }
+}
+
+/// This device's long-term Noise key for a host room, kept in the Keychain.
+pub fn device_keypair(room: &str) -> Result<pao_e2e::Keypair, String> {
+    const SERVICE: &str = "dev.pao.device";
+    if let Some(s) = pao_vault::keychain_get(SERVICE, room)?
+        && let Some((private, public)) = s.split_once(':')
+        && let (Ok(private), Ok(public)) = (hex::decode(private), hex::decode(public))
+    {
+        return Ok(pao_e2e::Keypair { private, public });
+    }
+    let kp = pao_e2e::generate();
+    pao_vault::keychain_set(SERVICE, room, &format!("{}:{}", hex::encode(&kp.private), hex::encode(&kp.public)))?;
+    Ok(kp)
+}
+
+/// Target for a pairing invite (the QR's JSON). The code is ignored once paired.
+pub fn target_from_invite(json: &str, device_name: &str) -> Result<Target, String> {
+    let inv: pao_e2e::Invite = serde_json::from_str(json).map_err(|e| format!("invite: {e}"))?;
+    let host_public = hex::decode(&inv.host_public).map_err(|e| format!("invite: {e}"))?;
+    if pao_e2e::room_of(&host_public) != inv.room {
+        return Err("invite room does not match the host key".into());
+    }
+    Ok(Target::Relay {
+        relay: inv.relay,
+        device: device_keypair(&inv.room)?,
+        host_public,
+        device_name: device_name.into(),
+        pair_code: Some(inv.code),
+    })
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+enum LinkTx {
+    Ws(futures_util::stream::SplitSink<Ws, Message>),
+    Relay(futures_util::stream::SplitSink<Ws, Message>, pao_e2e::Sender),
+}
+
+enum LinkRx {
+    Ws(futures_util::stream::SplitStream<Ws>),
+    Relay(futures_util::stream::SplitStream<Ws>, pao_e2e::Receiver),
+}
+
+impl LinkTx {
+    async fn send(&mut self, m: &ClientMsg) -> Result<(), String> {
+        let text = serde_json::to_string(m).expect("ClientMsg always serializes");
+        match self {
+            LinkTx::Ws(sink) => sink.send(Message::Text(text.into())).await.map_err(|e| e.to_string()),
+            LinkTx::Relay(sink, seal) => {
+                for f in seal.seal(&text).map_err(|e| e.to_string())? {
+                    sink.send(Message::Binary(f.into())).await.map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl LinkRx {
+    /// Next text message; `None` when the link is gone.
+    async fn recv(&mut self) -> Option<String> {
+        loop {
+            match self {
+                LinkRx::Ws(stream) => match stream.next().await? {
+                    Ok(Message::Text(t)) => return Some(t.to_string()),
+                    Ok(_) => continue,
+                    Err(_) => return None,
+                },
+                LinkRx::Relay(stream, open) => match stream.next().await? {
+                    Ok(Message::Binary(f)) => match open.open(&f) {
+                        Ok(Some(t)) => return Some(t),
+                        Ok(None) => continue,
+                        Err(_) => return None,
+                    },
+                    Ok(_) => continue,
+                    Err(_) => return None,
+                },
+            }
+        }
+    }
+}
+
+/// Connects and returns the link plus the token to put in Hello.
+async fn connect(target: &mut Target) -> Result<(LinkTx, LinkRx, String), String> {
+    match target {
+        Target::Direct { url, token } => {
+            let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.map_err(|e| e.to_string())?;
+            let (sink, stream) = ws.split();
+            Ok((LinkTx::Ws(sink), LinkRx::Ws(stream), token.clone()))
+        }
+        Target::Relay { relay, host_public, device, device_name, pair_code } => {
+            let url = format!("{}/client/{}", relay.trim_end_matches('/'), pao_e2e::room_of(host_public));
+            let (ws, _) = tokio_tungstenite::connect_async(&url).await.map_err(|e| e.to_string())?;
+            let (mut sink, mut stream) = ws.split();
+            let hello = pao_e2e::DeviceHello { pair_code: pair_code.clone(), device_name: device_name.clone() };
+            let (hs, first) = pao_e2e::device_start(device, host_public, &hello).map_err(|e| e.to_string())?;
+            sink.send(Message::Binary(first.into())).await.map_err(|e| e.to_string())?;
+            let reply = loop {
+                match tokio::time::timeout(Duration::from_secs(10), stream.next()).await {
+                    Ok(Some(Ok(Message::Binary(f)))) => break f,
+                    Ok(Some(Ok(_))) => continue,
+                    _ => return Err("host did not answer (offline, or relay room missing)".into()),
+                }
+            };
+            let (seal, open) = pao_e2e::device_finish(hs, &reply).map_err(|e| e.to_string())?;
+            *pair_code = None;
+            // The bridge fills in the host token after checking our device key.
+            Ok((LinkTx::Relay(sink, seal), LinkRx::Relay(stream, open), String::new()))
+        }
+    }
+}
+
+async fn run(mut target: Target, mut cmds: UnboundedReceiver<Outgoing>, events: UnboundedSender<ClientEvent>) {
+    let mut last_seq = 0u64;
+    let mut inflight: Vec<(CommandId, Command)> = vec![];
+    let mut backoff = Duration::from_millis(500);
+    loop {
+        while let Ok(c) = cmds.try_recv() {
+            if let Outgoing::Command(id, cmd) = c {
+                inflight.push((id, cmd));
+            }
+        }
+        let reason = match connect(&mut target).await {
+            Err(e) => e,
+            Ok((mut tx, mut rx, token)) => {
+                backoff = Duration::from_millis(500);
+                let hello = ClientMsg::Hello {
+                    protocol: PROTOCOL_VERSION,
+                    min_protocol: MIN_PROTOCOL_VERSION,
+                    token,
+                    resume_from: Some(last_seq),
+                };
+                let mut out = vec![hello];
+                out.extend(
+                    inflight.iter().map(|(cmd_id, cmd)| ClientMsg::Command { cmd_id: *cmd_id, cmd: cmd.clone() }),
+                );
+                let mut ok = true;
+                for m in &out {
+                    ok &= tx.send(m).await.is_ok();
+                }
+                let mut ping = tokio::time::interval(Duration::from_secs(15));
+                let mut reason = String::from(if ok { "connection closed" } else { "send failed" });
+                // `ok` only gates entry; the loop exits via break/return.
+                #[allow(clippy::while_immutable_condition)]
+                while ok {
+                    tokio::select! {
+                        c = cmds.recv() => {
+                            let msg = match c {
+                                None => return,
+                                Some(Outgoing::Command(cmd_id, cmd)) => {
+                                    inflight.push((cmd_id, cmd.clone()));
+                                    ClientMsg::Command { cmd_id, cmd }
+                                }
+                                Some(Outgoing::Query(query_id, query)) => ClientMsg::Query { query_id, query },
+                            };
+                            if tx.send(&msg).await.is_err() { break }
+                        }
+                        t = rx.recv() => {
+                            let Some(t) = t else { break };
+                            let Ok(msg) = serde_json::from_str::<HostMsg>(&t) else { continue };
+                            match &msg {
+                                HostMsg::Event(e) if e.seq <= last_seq => continue,
+                                HostMsg::Event(e) => last_seq = e.seq,
+                                HostMsg::CommandResult { cmd_id, .. } => inflight.retain(|(id, _)| id != cmd_id),
+                                HostMsg::Welcome { .. } => { let _ = events.send(ClientEvent::Connected); }
+                                HostMsg::Error { message, .. } => reason = message.clone(),
+                                _ => {}
+                            }
+                            if events.send(ClientEvent::Host(msg)).is_err() { return }
+                        }
+                        _ = ping.tick() => if tx.send(&ClientMsg::Ping).await.is_err() { break },
+                    }
+                }
+                reason
+            }
+        };
+        if events.send(ClientEvent::Disconnected(reason)).is_err() {
+            return;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+}
+
+// ---------------------------------------------------------------- view state
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    User(String),
+    Assistant(String),
+    Tool { call_id: String, name: String, input: String, result: Option<(bool, String)> },
+    Approval { req: ApprovalRequest, resolution: Option<Resolution> },
+    Notice(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    pub id: SessionId,
+    pub agent: AgentKind,
+    pub model: Option<String>,
+    pub workspace: PathBuf,
+    pub items: Vec<Item>,
+    /// Text streamed for the message in progress (cleared when it is saved).
+    pub streaming: String,
+    pub task: Option<(TaskId, TaskState)>,
+    pub cost_usd: f64,
+    /// Files the agent wrote or captured, most recent last.
+    pub artifacts: Vec<PathBuf>,
+}
+
+/// Tools whose `file_path` input is a file the agent produced.
+const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+
+fn add_artifact(list: &mut Vec<PathBuf>, path: PathBuf) {
+    list.retain(|p| p != &path);
+    list.push(path);
+}
+
+impl Session {
+    pub fn busy(&self) -> bool {
+        self.task.as_ref().is_some_and(|(_, s)| !s.is_terminal() && *s != TaskState::Interrupted)
+    }
+
+    pub fn pending_approvals(&self) -> impl Iterator<Item = &ApprovalRequest> {
+        self.items.iter().filter_map(|i| match i {
+            Item::Approval { req, resolution: None } => Some(req),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkflowView {
+    pub id: WorkflowId,
+    pub name: String,
+    pub steps: Vec<(String, StepState)>,
+    /// `Some((ok, reason))` once finished.
+    pub finished: Option<(bool, Option<String>)>,
+}
+
+/// Answers to admin queries (filled as they arrive).
+#[derive(Debug, Default)]
+pub struct Admin {
+    pub devices: Option<Vec<DeviceInfo>>,
+    pub skills: Option<Vec<SkillInfo>>,
+    pub accounts: Option<Vec<AccountInfo>>,
+    pub stats: Option<StatsInfo>,
+    pub invite: Option<String>,
+    pub artifact: Option<ArtifactContent>,
+    pub error: Option<String>,
+}
+
+const AUDIT_KEEP: usize = 500;
+
+#[derive(Debug, Default)]
+pub struct State {
+    pub connected: bool,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub sessions: Vec<Session>,
+    pub workflows: Vec<WorkflowView>,
+    /// Most recent events, newest last (audit view).
+    pub audit: std::collections::VecDeque<Event>,
+    pub admin: Admin,
+}
+
+impl State {
+    /// Every unanswered approval across sessions (approval inbox).
+    pub fn pending_approvals(&self) -> Vec<(SessionId, &ApprovalRequest)> {
+        self.sessions.iter().flat_map(|s| s.pending_approvals().map(move |r| (s.id, r))).collect()
+    }
+
+    pub fn session(&self, id: SessionId) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
+        self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn apply(&mut self, ev: &ClientEvent) {
+        match ev {
+            ClientEvent::Connected => {
+                self.connected = true;
+                self.status = "connected".into();
+            }
+            ClientEvent::Disconnected(why) => {
+                self.connected = false;
+                self.status = format!("reconnecting… ({why})");
+            }
+            ClientEvent::Host(HostMsg::Event(e)) => {
+                if self.audit.len() == AUDIT_KEEP {
+                    self.audit.pop_front();
+                }
+                self.audit.push_back(e.clone());
+                self.apply_event(e)
+            }
+            ClientEvent::Host(HostMsg::QueryResult { result, .. }) => {
+                let a = &mut self.admin;
+                a.error = None;
+                match result {
+                    QueryResult::Devices { devices } => a.devices = Some(devices.clone()),
+                    QueryResult::Skills { skills } => a.skills = Some(skills.clone()),
+                    QueryResult::Accounts { accounts } => a.accounts = Some(accounts.clone()),
+                    QueryResult::Stats { stats } => a.stats = Some(stats.clone()),
+                    QueryResult::Invite { json } => a.invite = Some(json.clone()),
+                    QueryResult::Artifact { artifact } => a.artifact = Some(artifact.clone()),
+                    QueryResult::Done => {}
+                    QueryResult::Error { message } => a.error = Some(message.clone()),
+                }
+            }
+            ClientEvent::Host(HostMsg::Delta { session_id, text, .. }) => {
+                if let Some(s) = self.session_mut(*session_id) {
+                    s.streaming.push_str(text);
+                }
+            }
+            ClientEvent::Host(HostMsg::CommandResult { outcome: Outcome::Err { message, .. }, .. })
+            | ClientEvent::Host(HostMsg::Error { message, .. }) => self.last_error = Some(message.clone()),
+            ClientEvent::Host(_) => {}
+        }
+    }
+
+    fn apply_event(&mut self, e: &Event) {
+        match &e.body {
+            EventBody::WorkflowStarted { spec } => {
+                self.workflows.push(WorkflowView {
+                    id: e.session_id,
+                    name: spec.name.clone(),
+                    steps: spec.steps.iter().map(|s| (s.id.clone(), StepState::Pending)).collect(),
+                    finished: None,
+                });
+                return;
+            }
+            EventBody::WorkflowStepChanged { step_id, state } => {
+                if let Some(w) = self.workflows.iter_mut().find(|w| w.id == e.session_id)
+                    && let Some(step) = w.steps.iter_mut().find(|(id, _)| id == step_id)
+                {
+                    step.1 = state.clone();
+                }
+                return;
+            }
+            EventBody::WorkflowFinished { ok, reason } => {
+                if let Some(w) = self.workflows.iter_mut().find(|w| w.id == e.session_id) {
+                    w.finished = Some((*ok, reason.clone()));
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let EventBody::SessionCreated { agent, model, workspace } = &e.body {
+            if self.session(e.session_id).is_none() {
+                self.sessions.push(Session {
+                    id: e.session_id,
+                    agent: *agent,
+                    model: model.clone(),
+                    workspace: workspace.clone(),
+                    items: vec![],
+                    streaming: String::new(),
+                    task: None,
+                    cost_usd: 0.0,
+                    artifacts: vec![],
+                });
+            }
+            return;
+        }
+        if e.body == EventBody::SessionClosed {
+            self.sessions.retain(|s| s.id != e.session_id);
+            return;
+        }
+        let Some(s) = self.session_mut(e.session_id) else { return };
+        match &e.body {
+            EventBody::TaskCreated { text } => s.items.push(Item::User(text.clone())),
+            EventBody::TaskStateChanged { state } => {
+                if let Some(t) = e.task_id {
+                    s.task = Some((t, state.clone()));
+                }
+                match state {
+                    TaskState::Failed { reason } => s.items.push(Item::Notice(format!("작업 실패: {reason}"))),
+                    TaskState::Interrupted => {
+                        s.items.push(Item::Notice("작업이 중단되었습니다 (Host 재시작 또는 에이전트 종료)".into()))
+                    }
+                    TaskState::Cancelled => s.items.push(Item::Notice("작업을 취소했습니다".into())),
+                    _ => {}
+                }
+                if state.is_terminal() || *state == TaskState::Interrupted {
+                    s.streaming.clear();
+                }
+            }
+            EventBody::AgentMessage { text } => {
+                s.streaming.clear();
+                s.items.push(Item::Assistant(text.clone()));
+            }
+            EventBody::ToolStarted { call_id, name, input } => {
+                if WRITE_TOOLS.contains(&name.as_str())
+                    && let Some(p) = input.get("file_path").or(input.get("notebook_path")).and_then(|v| v.as_str())
+                {
+                    add_artifact(&mut s.artifacts, PathBuf::from(p));
+                }
+                s.items.push(Item::Tool {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    input: summarize(input),
+                    result: None,
+                })
+            }
+            EventBody::ToolFinished { call_id, ok, output } => {
+                if let Some(Item::Tool { result, name, .. }) =
+                    s.items.iter_mut().rev().find(|i| matches!(i, Item::Tool { call_id: c, .. } if c == call_id))
+                {
+                    *result = Some((*ok, output.clone()));
+                    // Browser screenshots are saved into the workspace; the output is their path.
+                    if *ok && name == "mcp__pao__browser_screenshot" {
+                        add_artifact(&mut s.artifacts, PathBuf::from(output.trim()));
+                    }
+                }
+            }
+            EventBody::ApprovalRequested(req) => s.items.push(Item::Approval { req: req.clone(), resolution: None }),
+            EventBody::ApprovalResolved { approval_id, resolution: r } => {
+                if let Some(Item::Approval { resolution, .. }) = s
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|i| matches!(i, Item::Approval { req, .. } if req.approval_id == *approval_id))
+                {
+                    *resolution = Some(r.clone());
+                }
+            }
+            EventBody::PolicyDecision { tool, allowed: false, reason } => {
+                s.items.push(Item::Notice(format!("정책이 {tool} 실행을 차단했습니다: {reason}")))
+            }
+            EventBody::Usage { cost_usd: Some(c), .. } => s.cost_usd += c,
+            _ => {}
+        }
+    }
+}
+
+/// One-line view of a tool input (`Bash` → its command).
+pub fn summarize(input: &serde_json::Value) -> String {
+    for key in ["command", "file_path", "path", "pattern", "url"] {
+        if let Some(v) = input.get(key).and_then(|v| v.as_str()) {
+            return v.to_string();
+        }
+    }
+    input.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ev(seq: u64, session_id: SessionId, task_id: Option<TaskId>, body: EventBody) -> ClientEvent {
+        ClientEvent::Host(HostMsg::Event(Event { seq, id: Uuid::now_v7(), at: 0, session_id, task_id, body }))
+    }
+
+    #[test]
+    fn builds_a_chat_transcript() {
+        let (s, t, a) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let mut st = State::default();
+        let req = ApprovalRequest {
+            approval_id: a,
+            task_id: t,
+            tool: "Bash".into(),
+            input: json!({"command": "ls"}),
+            risk: Risk::High,
+            action_hash: "h".into(),
+            expires_at: 0,
+        };
+        for e in [
+            ev(1, s, None, EventBody::SessionCreated { agent: AgentKind::Claude, model: None, workspace: "/w".into() }),
+            ev(2, s, Some(t), EventBody::TaskCreated { text: "안녕".into() }),
+            ev(3, s, Some(t), EventBody::TaskStateChanged { state: TaskState::Running }),
+            ClientEvent::Host(HostMsg::Delta { session_id: s, task_id: t, text: "반".into() }),
+            ev(4, s, Some(t), EventBody::ApprovalRequested(req.clone())),
+            ev(5, s, Some(t), EventBody::TaskStateChanged { state: TaskState::WaitingForApproval { approval_id: a } }),
+        ] {
+            st.apply(&e);
+        }
+        let sess = st.session(s).unwrap();
+        assert_eq!(sess.streaming, "반");
+        assert!(sess.busy());
+        assert_eq!(sess.pending_approvals().count(), 1);
+
+        for e in [
+            ev(6, s, Some(t), EventBody::ApprovalResolved { approval_id: a, resolution: Resolution::Approved }),
+            ev(
+                7,
+                s,
+                Some(t),
+                EventBody::ToolStarted { call_id: "c".into(), name: "Bash".into(), input: json!({"command":"ls"}) },
+            ),
+            ev(8, s, Some(t), EventBody::ToolFinished { call_id: "c".into(), ok: true, output: "a.txt".into() }),
+            ev(9, s, Some(t), EventBody::AgentMessage { text: "반가워요".into() }),
+            ev(10, s, Some(t), EventBody::Usage { input_tokens: 1, output_tokens: 1, cost_usd: Some(0.5) }),
+            ev(11, s, Some(t), EventBody::TaskStateChanged { state: TaskState::Completed }),
+        ] {
+            st.apply(&e);
+        }
+        let sess = st.session(s).unwrap();
+        assert_eq!(sess.pending_approvals().count(), 0);
+        assert!(!sess.busy());
+        assert_eq!(sess.streaming, "");
+        assert_eq!(sess.cost_usd, 0.5);
+        assert_eq!(
+            sess.items,
+            vec![
+                Item::User("안녕".into()),
+                Item::Approval { req, resolution: Some(Resolution::Approved) },
+                Item::Tool {
+                    call_id: "c".into(),
+                    name: "Bash".into(),
+                    input: "ls".into(),
+                    result: Some((true, "a.txt".into()))
+                },
+                Item::Assistant("반가워요".into()),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod admin_tests {
+    use super::*;
+
+    #[test]
+    fn workflows_audit_and_query_results() {
+        let wf = Uuid::now_v7();
+        let ev = |seq, body| {
+            ClientEvent::Host(HostMsg::Event(Event {
+                seq,
+                id: Uuid::now_v7(),
+                at: 0,
+                session_id: wf,
+                task_id: None,
+                body,
+            }))
+        };
+        let spec = WorkflowSpec {
+            name: "build".into(),
+            workspace: "/w".into(),
+            steps: vec![StepSpec {
+                id: "a".into(),
+                prompt: "p".into(),
+                depends_on: vec![],
+                isolate: false,
+                timeout_secs: None,
+            }],
+            max_parallel: 1,
+            budget_usd: None,
+            model: None,
+            agent: AgentKind::Mock,
+        };
+        let mut st = State::default();
+        st.apply(&ev(1, EventBody::WorkflowStarted { spec }));
+        st.apply(&ev(2, EventBody::WorkflowStepChanged { step_id: "a".into(), state: StepState::Done }));
+        st.apply(&ev(3, EventBody::WorkflowFinished { ok: true, reason: None }));
+        assert_eq!(st.workflows[0].steps, vec![("a".to_string(), StepState::Done)]);
+        assert_eq!(st.workflows[0].finished, Some((true, None)));
+        assert_eq!(st.audit.len(), 3);
+
+        st.apply(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::Invite { json: "{}".into() },
+        }));
+        assert_eq!(st.admin.invite.as_deref(), Some("{}"));
+        st.apply(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::Error { message: "no".into() },
+        }));
+        assert_eq!(st.admin.error.as_deref(), Some("no"));
+    }
+}

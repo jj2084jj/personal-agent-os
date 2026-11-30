@@ -1,0 +1,20 @@
+[package]
+name = "pao-desktop"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# GPUI is not on crates.io in a version with the current platform split (ADR-007).
+# Pinned on purpose; bump deliberately.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "e442ac5b7dd64dba7b898dcce325ec5ef79b0d11" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "e442ac5b7dd64dba7b898dcce325ec5ef79b0d11", features = ["runtime_shaders", "font-kit"] }
+pao-client = { version = "0.1.0", path = "../../crates/client" }
+pao-protocol = { version = "0.1.0", path = "../../crates/protocol" }
+pao-ui = { version = "0.1.0", path = "../../crates/ui" }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time"] }
+
+[features]
+# Dev only: PAO_SNAPSHOT=<png> renders the window offscreen to a PNG and exits.
+snapshot = ["gpui/test-support", "gpui_platform/test-support"]

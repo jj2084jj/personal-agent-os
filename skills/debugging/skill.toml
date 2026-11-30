@@ -1,0 +1,13 @@
+id = "debugging"
+name = "Debugging"
+version = "1.0.0"
+description = "Find the root cause of a bug before changing code."
+agents = ["claude"]
+platforms = ["macos"]
+# Tools this skill may use. Runtime-enforced: tools outside this list are denied
+# while the skill is active. A skill can only narrow permissions, never widen them;
+# every listed tool still goes through normal approval.
+allowed_tools = ["Read", "Grep", "Glob", "Bash", "Edit"]
+depends_on = ["verification"]
+on_failure = "stop_and_report"
+verify = ["Reproduction passes after the fix"]

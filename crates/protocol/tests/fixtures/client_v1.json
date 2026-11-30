@@ -1,0 +1,8 @@
+[
+  {"type":"hello","protocol":1,"min_protocol":1,"token":"t","resume_from":42},
+  {"type":"command","cmd_id":"0193c1a2-0000-7000-8000-000000000001","cmd":{"type":"create_session","agent":"claude","model":"haiku","workspace":"/tmp/ws"}},
+  {"type":"command","cmd_id":"0193c1a2-0000-7000-8000-000000000002","cmd":{"type":"send_message","session_id":"0193c1a2-0000-7000-8000-0000000000aa","text":"안녕"}},
+  {"type":"command","cmd_id":"0193c1a2-0000-7000-8000-000000000003","cmd":{"type":"respond_approval","approval_id":"0193c1a2-0000-7000-8000-0000000000bb","action_hash":"ab12","response":{"type":"reject","reason":"no"}}},
+  {"type":"command","cmd_id":"0193c1a2-0000-7000-8000-000000000004","cmd":{"type":"emergency_stop"}},
+  {"type":"ping"}
+]
