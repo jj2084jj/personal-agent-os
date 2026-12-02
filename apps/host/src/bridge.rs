@@ -4,6 +4,7 @@
 //! The device's Hello carries no token; the bridge fills in the local one after
 //! the device key has been checked.
 
+use crate::server::{DeviceIdentity, DeviceSessions};
 use futures_util::{SinkExt, StreamExt};
 use pao_e2e::Keypair;
 use pao_protocol::ClientMsg;
@@ -25,9 +26,16 @@ pub struct BridgeConfig {
 
 /// Runs forever, reconnecting to the relay with backoff.
 pub async fn run(cfg: BridgeConfig) {
+    run_with_sessions(cfg, None).await;
+}
+
+/// Runs forever, reconnecting to the relay with backoff. When `device_sessions`
+/// is provided, each authorized device connection receives a unique ephemeral
+/// token bound to its [`DeviceIdentity`] (falling back to `cfg.token` if `None`).
+pub async fn run_with_sessions(cfg: BridgeConfig, device_sessions: Option<DeviceSessions>) {
     let mut backoff = Duration::from_millis(500);
     loop {
-        match session(&cfg).await {
+        match session(&cfg, device_sessions.as_ref()).await {
             Ok(()) => backoff = Duration::from_millis(500),
             Err(e) => tracing::warn!("relay: {e}"),
         }
@@ -36,7 +44,7 @@ pub async fn run(cfg: BridgeConfig) {
     }
 }
 
-async fn session(cfg: &BridgeConfig) -> anyhow::Result<()> {
+async fn session(cfg: &BridgeConfig, device_sessions: Option<&DeviceSessions>) -> anyhow::Result<()> {
     let url = format!("{}/host/{}", cfg.relay_url.trim_end_matches('/'), pao_e2e::room_of(&cfg.host.public));
     let (ws, _) = tokio_tungstenite::connect_async(&url).await?;
     tracing::info!("relay connected: {url}");
@@ -57,7 +65,7 @@ async fn session(cfg: &BridgeConfig) -> anyhow::Result<()> {
             OPEN => {
                 let (tx, rx) = mpsc::unbounded_channel();
                 conns.insert(id, tx);
-                tokio::spawn(device(cfg.clone(), id, rx, out_tx.clone()));
+                tokio::spawn(device(cfg.clone(), device_sessions.cloned(), id, rx, out_tx.clone()));
             }
             DATA => {
                 if let Some(tx) = conns.get(&id) {
@@ -80,13 +88,25 @@ fn data(id: u64, payload: &[u8]) -> Vec<u8> {
     f
 }
 
+struct SessionGuard {
+    sessions: DeviceSessions,
+    token: String,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.sessions.write().unwrap_or_else(|e| e.into_inner()).remove(&self.token);
+    }
+}
+
 async fn device(
     cfg: BridgeConfig,
+    device_sessions: Option<DeviceSessions>,
     id: u64,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
     out: mpsc::UnboundedSender<Vec<u8>>,
 ) {
-    let result = device_inner(&cfg, id, &mut rx, &out).await;
+    let result = device_inner(&cfg, device_sessions.as_ref(), id, &mut rx, &out).await;
     if let Err(e) = result {
         tracing::info!("device conn {id}: {e}");
     }
@@ -95,6 +115,7 @@ async fn device(
 
 async fn device_inner(
     cfg: &BridgeConfig,
+    device_sessions: Option<&DeviceSessions>,
     id: u64,
     rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     out: &mpsc::UnboundedSender<Vec<u8>>,
@@ -108,6 +129,16 @@ async fn device_inner(
     let (mut seal, mut open) = chan.expect("accepted");
     tracing::info!("device connected: {} ({})", device.name, device.id);
 
+    let (session_token, _session_guard) = match device_sessions {
+        Some(sessions) => {
+            let token = uuid::Uuid::new_v4().simple().to_string();
+            let identity = DeviceIdentity { id: device.id.clone(), name: device.name.clone() };
+            sessions.write().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), identity);
+            (token.clone(), Some(SessionGuard { sessions: sessions.clone(), token }))
+        }
+        None => (cfg.token.clone(), None),
+    };
+
     let (local, _) = tokio_tungstenite::connect_async(&cfg.local_ws).await?;
     let (mut local_tx, mut local_rx) = local.split();
     let mut revoke_check = tokio::time::interval(Duration::from_secs(3));
@@ -118,7 +149,7 @@ async fn device_inner(
                 let Some(text) = open.open(&f)? else { continue };
                 let text = match serde_json::from_str::<ClientMsg>(&text) {
                     Ok(ClientMsg::Hello { protocol, min_protocol, resume_from, .. }) => serde_json::to_string(
-                        &ClientMsg::Hello { protocol, min_protocol, token: cfg.token.clone(), resume_from },
+                        &ClientMsg::Hello { protocol, min_protocol, token: session_token.clone(), resume_from },
                     )?,
                     _ => text,
                 };

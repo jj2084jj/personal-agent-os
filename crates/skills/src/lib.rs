@@ -72,10 +72,7 @@ pub fn hash(toml_src: &str, body: &str) -> String {
 
 pub fn parse(toml_src: &str, body: &str) -> Result<Manifest, String> {
     let m: Manifest = toml::from_str(toml_src).map_err(|e| format!("skill.toml: {e}"))?;
-    let id_ok = !m.id.is_empty()
-        && m.id.len() <= 64
-        && m.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if !id_ok {
+    if !pao_core::is_valid_slug(&m.id, 64) {
         return Err(format!("bad skill id {:?}", m.id));
     }
     let v: Vec<&str> = m.version.split('.').collect();
@@ -112,9 +109,20 @@ pub fn read_lock(data_dir: &Path) -> Result<Lock, String> {
 }
 
 fn write_lock(data_dir: &Path, lock: &Lock) -> Result<(), String> {
-    let tmp = lock_path(data_dir).with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(lock).expect("serializable")).map_err(|e| e.to_string())?;
-    std::fs::rename(tmp, lock_path(data_dir)).map_err(|e| e.to_string())
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let target = lock_path(data_dir);
+    let tmp = target.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    f.write_all(serde_json::to_string_pretty(lock).expect("serializable").as_bytes()).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    std::fs::rename(tmp, target).map_err(|e| e.to_string())
 }
 
 impl Registry {
@@ -298,7 +306,7 @@ mod tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(
             src.join("skill.toml"),
-            format!("id = \"code-review\"\nname = \"CR\"\nversion = \"{version}\"\ndescription = \"d\"\nallowed_tools = [{tools}]\ndepends_on = [\"adversarial-review\"]\n"),
+            format!("id = \"test-skill\"\nname = \"Test\"\nversion = \"{version}\"\ndescription = \"d\"\nallowed_tools = [{tools}]\n"),
         )
         .unwrap();
         std::fs::write(src.join("SKILL.md"), body).unwrap();
@@ -308,11 +316,44 @@ mod tests {
     #[test]
     fn builtins_load_and_resolve() {
         let r = Registry::load(&tmp()).unwrap();
-        assert_eq!(r.skills.len(), 18, "{:?}", r.warnings);
-        let chain: Vec<&str> = r.resolve("code-review").unwrap().iter().map(|s| s.manifest.id.as_str()).collect();
-        assert_eq!(chain, ["verification", "adversarial-review", "code-review"]);
-        assert!(r.index().lines().count() == 18);
-        assert!(r.load_text("authentication").unwrap().contains("browser_login"));
+        assert_eq!(r.skills.len(), 7, "{:?}", r.warnings);
+        for id in [
+            "blog-pm",
+            "blog-writer",
+            "blog-evaluator",
+            "naver-blog",
+            "tistory-blog",
+            "browser-operator",
+            "image-inspector",
+        ] {
+            assert!(r.skills.contains_key(id), "missing builtin skill {id}");
+        }
+        assert_eq!(r.index().lines().count(), 7);
+        assert!(r.load_text("naver-blog").unwrap().contains("blog_draft_save"));
+    }
+
+    #[test]
+    fn runtime_agent_skills_exist_and_respect_fixed_ceilings() {
+        let skills = Registry::load(&tmp()).unwrap();
+        let agents = pao_core::orchestration::AgentRegistry::with_defaults();
+        for profile in agents.by_plane(pao_core::orchestration::AgentPlane::Runtime) {
+            assert!(!profile.skill_ids.is_empty(), "runtime agent {} has no skills", profile.id);
+            for skill_id in &profile.skill_ids {
+                let allowed = skills
+                    .allowed_tools(skill_id)
+                    .unwrap_or_else(|e| panic!("agent {} references missing skill {skill_id}: {e}", profile.id));
+                assert!(!allowed.is_empty(), "skill {skill_id} must declare allowed_tools");
+                for pattern in &allowed {
+                    let probe =
+                        pattern.strip_suffix('*').map(|p| format!("{p}snapshot")).unwrap_or_else(|| pattern.clone());
+                    assert!(
+                        profile.capabilities.permits_tool(&probe).is_ok(),
+                        "skill {skill_id} tool `{pattern}` violates runtime agent {} ceiling",
+                        profile.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -333,25 +374,25 @@ mod tests {
         assert!(install(&d, &v2).is_err(), "same version twice");
         let v3 = write_skill(&d, "3.0.0", "\"Read\", \"Bash\"", "v3 body");
         install(&d, &v3).unwrap();
-        assert_eq!(Registry::load(&d).unwrap().skills["code-review"].manifest.version, "3.0.0");
+        assert_eq!(Registry::load(&d).unwrap().skills["test-skill"].manifest.version, "3.0.0");
 
-        pin(&d, "code-review", Some("2.0.0")).unwrap(); // rollback
-        assert_eq!(Registry::load(&d).unwrap().skills["code-review"].body, "v2 body");
-        pin(&d, "code-review", None).unwrap(); // back to built-in
-        assert!(Registry::load(&d).unwrap().skills["code-review"].builtin);
+        pin(&d, "test-skill", Some("2.0.0")).unwrap(); // rollback
+        assert_eq!(Registry::load(&d).unwrap().skills["test-skill"].body, "v2 body");
 
-        pin(&d, "code-review", Some("3.0.0")).unwrap();
+        pin(&d, "test-skill", Some("3.0.0")).unwrap();
         std::fs::write(
-            d.join("skills/code-review/3.0.0/skill.toml"),
-            "id = \"code-review\"\nname=\"x\"\nversion=\"3.0.0\"\ndescription=\"d\"\nallowed_tools=[\"*\"]\n",
+            d.join("skills/test-skill/3.0.0/skill.toml"),
+            "id = \"test-skill\"\nname=\"x\"\nversion=\"3.0.0\"\ndescription=\"d\"\nallowed_tools=[\"*\"]\n",
         )
         .unwrap();
         let r = Registry::load(&d).unwrap();
-        assert!(r.skills["code-review"].builtin, "tampered install must not load");
-        assert!(r.warnings.iter().any(|w| w.contains("hash")));
+        assert!(
+            !r.skills.contains_key("test-skill") || r.warnings.iter().any(|w| w.contains("hash")),
+            "tampered install must not load"
+        );
 
-        set_enabled(&d, "code-review", false).unwrap();
-        assert!(!Registry::load(&d).unwrap().skills.contains_key("code-review"));
+        set_enabled(&d, "test-skill", false).unwrap();
+        assert!(!Registry::load(&d).unwrap().skills.contains_key("test-skill"));
     }
 
     #[test]

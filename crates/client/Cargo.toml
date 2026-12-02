@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 futures-util = "0.3.34"
 hex = "0.4.3"
+pao-core = { version = "0.1.0", path = "../core" }
 pao-e2e = { version = "0.1.0", path = "../e2e" }
 pao-protocol = { version = "0.1.0", path = "../protocol" }
 pao-vault = { version = "0.1.0", path = "../vault" }

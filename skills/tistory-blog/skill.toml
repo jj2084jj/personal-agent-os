@@ -1,0 +1,22 @@
+id = "tistory-blog"
+name = "Tistory Blog Channel Editor"
+version = "1.0.0"
+description = "티스토리 블로그에서 MCP 채널 도구를 통해 승인된 원고를 임시저장·재조회 대조·소유자 해시 승인 후 안전하게 발행합니다."
+agents = ["claude"]
+platforms = ["macos", "ios", "android"]
+allowed_tools = [
+  "mcp__pao__blog_draft_save",
+  "mcp__pao__blog_draft_read",
+  "mcp__pao__blog_publish",
+  "mcp__pao__browser_screenshot",
+  "mcp__pao__browser_handoff",
+  "mcp__pao__browser_resume"
+]
+depends_on = []
+on_failure = "stop_and_report"
+verify = [
+  "https://www.tistory.com 출처와 허가된 MCP 채널 도구만 사용(Bash·임의 JS·직접 로그인 금지)",
+  "blog_draft_save 후 blog_draft_read 대조 및 카테고리·태그·공개범위(private/protected/public) 안전 검증",
+  "카카오 로그인·2FA·CAPTCHA 발생 시 browser_handoff/browser_resume 사용",
+  "소유자 일회성 해시 승인 후 blog_publish 실행 및 Uncertain 시 재시도 금지(fail-closed)"
+]

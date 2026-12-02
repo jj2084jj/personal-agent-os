@@ -1,0 +1,15 @@
+id = "image-inspector"
+name = "Image Inspector"
+version = "1.0.0"
+description = "스크린샷과 로컬 이미지를 읽기 전용으로 검사하여 레이아웃, 이미지·캡션, 한글 가독성, 깨진 에셋, 민감정보 노출 여부를 구조화된 JSON으로 판정합니다."
+agents = ["claude"]
+platforms = ["macos", "ios", "android"]
+allowed_tools = ["Read", "mcp__pao__browser_screenshot", "mcp__pao__skill_load"]
+depends_on = []
+on_failure = "stop_and_report"
+verify = [
+  "읽기 전용(Read, browser_screenshot)만 사용하며 클릭·입력·수정·발행 절대 금지",
+  "5대 시각 QA 체크리스트(레이아웃·이미지/캡션·가독성·깨진 에셋·민감정보) 전 항목 점검",
+  "API 키·비밀번호·OTP·토큰·비공개 이메일/계정 노출 발견 시 즉시 status=block 판정",
+  "지정된 JSON 스키마(status, issues[])로만 최종 판정 출력",
+]

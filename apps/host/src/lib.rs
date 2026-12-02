@@ -14,10 +14,7 @@ use std::path::{Path, PathBuf};
 
 /// `$PAO_HOME`, default `~/.pao`. Created 0700.
 pub fn data_dir() -> std::io::Result<PathBuf> {
-    let dir = match std::env::var_os("PAO_HOME") {
-        Some(d) => PathBuf::from(d),
-        None => PathBuf::from(std::env::var_os("HOME").ok_or(std::io::ErrorKind::NotFound)?).join(".pao"),
-    };
+    let dir = pao_vault::pao_home().ok_or(std::io::ErrorKind::NotFound)?;
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     dir.canonicalize()

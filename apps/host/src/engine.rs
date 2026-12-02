@@ -69,6 +69,19 @@ impl EngineHandle {
         rx.await.ok()
     }
 
+    /// Responds to an approval request with `ApproveOnce` using a fresh command ID.
+    pub async fn approve_once(&self, req: &ApprovalRequest) -> Outcome {
+        self.command(
+            Uuid::now_v7(),
+            Command::RespondApproval {
+                approval_id: req.approval_id,
+                action_hash: req.action_hash.clone(),
+                response: ApprovalResponse::ApproveOnce,
+            },
+        )
+        .await
+    }
+
     /// Stops without writing anything, like a crash (agents are killed on drop).
     pub fn shutdown(&self) {
         let _ = self.tx.send(Msg::Shutdown);
@@ -229,6 +242,11 @@ impl Engine {
                     s.closed = true;
                 }
             }
+            EventBody::ModelChanged { model } => {
+                if let Some(s) = self.sessions.get_mut(&ev.session_id) {
+                    s.model = model.clone();
+                }
+            }
             EventBody::AgentMessage { text } => {
                 if let Some(t) = ev.task_id {
                     self.last_message.insert(t, text.clone());
@@ -350,6 +368,14 @@ impl Engine {
                 self.emit(session_id, None, EventBody::SessionClosed).map_err(db)?;
                 Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
             }
+            Command::SetModel { session_id, model } => {
+                validate_model(model.as_deref())?;
+                let s =
+                    self.sessions.get_mut(&session_id).ok_or_else(|| err(ErrorCode::NotFound, "no such session"))?;
+                s.model = model.clone();
+                self.emit(session_id, None, EventBody::ModelChanged { model }).map_err(db)?;
+                Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
+            }
             Command::DeleteArtifact { session_id, path } => {
                 let s = self.sessions.get(&session_id).ok_or_else(|| err(ErrorCode::NotFound, "no such session"))?;
                 let full = if path.is_absolute() { path.clone() } else { s.workspace.join(&path) };
@@ -383,16 +409,7 @@ impl Engine {
 
     fn create_session(&mut self, agent: AgentKind, model: Option<String>, workspace: PathBuf) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
-        // Passed to the CLI as an argument: no leading '-' (option injection), no odd chars.
-        let model_ok = |m: &String| {
-            !m.starts_with('-')
-                && !m.is_empty()
-                && m.len() <= 100
-                && m.chars().all(|c| c.is_ascii_alphanumeric() || "._:-[]".contains(c))
-        };
-        if model.as_ref().is_some_and(|m| !model_ok(m)) {
-            return Err(err(ErrorCode::BadRequest, "invalid model name"));
-        }
+        validate_model(model.as_deref())?;
         let workspace = workspace
             .canonicalize()
             .ok()
@@ -715,4 +732,11 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+fn validate_model(model: Option<&str>) -> Result<(), Outcome> {
+    if model.is_some_and(|m| !pao_core::is_valid_model_name(m)) {
+        return Err(err(ErrorCode::BadRequest, "invalid model name"));
+    }
+    Ok(())
 }

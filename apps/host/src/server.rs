@@ -6,6 +6,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use axum::{Router, routing::get};
 use pao_protocol::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -14,9 +15,21 @@ use tokio::sync::broadcast::error::RecvError;
 pub const MAX_FRAME: usize = 1 << 20;
 const IDLE_LIMIT: Duration = Duration::from_secs(45);
 
-/// Everything the gateway needs. Two tokens = two roles: the owner token (file,
-/// local clients) may pair/revoke devices; the device token (in memory, handed only
-/// to the relay bridge) is what remote devices act with.
+/// Identity of a paired remote device authenticated via the relay bridge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceIdentity {
+    pub id: String,
+    pub name: String,
+}
+
+/// Per-connection ephemeral tokens minted by the relay bridge, mapped to the
+/// paired device that authenticated over Noise.
+pub type DeviceSessions = Arc<std::sync::RwLock<HashMap<String, DeviceIdentity>>>;
+
+/// Everything the gateway needs. Two roles: the owner token (file, local clients)
+/// may pair/revoke devices and mutate accounts/skills; remote devices act with
+/// per-connection ephemeral tokens in [`DeviceSessions`] (or the legacy static
+/// `device_token` fallback).
 pub struct Gateway {
     pub engine: EngineHandle,
     pub owner_token: String,
@@ -32,16 +45,27 @@ impl Gateway {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum Role {
     Owner,
-    Device,
+    Device(Option<DeviceIdentity>),
 }
 
-type Ctx = Gateway;
+struct Ctx {
+    gateway: Gateway,
+    device_sessions: DeviceSessions,
+}
 
 pub async fn serve(listener: TcpListener, gateway: Gateway) -> std::io::Result<()> {
-    let app = Router::new().route("/ws", get(upgrade)).with_state(Arc::new(gateway));
+    serve_with_sessions(listener, gateway, DeviceSessions::default()).await
+}
+
+pub async fn serve_with_sessions(
+    listener: TcpListener,
+    gateway: Gateway,
+    device_sessions: DeviceSessions,
+) -> std::io::Result<()> {
+    let app = Router::new().route("/ws", get(upgrade)).with_state(Arc::new(Ctx { gateway, device_sessions }));
     axum::serve(listener, app).await
 }
 
@@ -63,6 +87,10 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+fn lookup_device_session(sessions: &DeviceSessions, token: &str) -> Option<DeviceIdentity> {
+    sessions.read().unwrap_or_else(|e| e.into_inner()).get(token).cloned()
+}
+
 fn parse(msg: Message) -> Option<ClientMsg> {
     match msg {
         Message::Text(t) => serde_json::from_str(t.as_str()).ok(),
@@ -78,13 +106,18 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
     let Some(ClientMsg::Hello { protocol, min_protocol, token, resume_from }) = hello else {
         return fail(socket, ErrorCode::BadRequest, "first message must be hello").await;
     };
-    let role = if ct_eq(token.as_bytes(), ctx.owner_token.as_bytes()) {
+    let role = if ct_eq(token.as_bytes(), ctx.gateway.owner_token.as_bytes()) {
         Role::Owner
-    } else if ctx.device_token.as_ref().is_some_and(|d| ct_eq(token.as_bytes(), d.as_bytes())) {
-        Role::Device
+    } else if let Some(identity) = lookup_device_session(&ctx.device_sessions, &token) {
+        Role::Device(Some(identity))
+    } else if ctx.gateway.device_token.as_ref().is_some_and(|d| ct_eq(token.as_bytes(), d.as_bytes())) {
+        Role::Device(None)
     } else {
         return fail(socket, ErrorCode::Unauthorized, "bad token").await;
     };
+    if let Role::Device(Some(ref identity)) = role {
+        tracing::info!("device connected to gateway: {} ({})", identity.name, identity.id);
+    }
     let version = protocol.min(PROTOCOL_VERSION);
     if version < min_protocol.max(MIN_PROTOCOL_VERSION) {
         return fail(
@@ -94,7 +127,7 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
         )
         .await;
     }
-    let Some(mut sub) = ctx.engine.subscribe(resume_from.unwrap_or(0)).await else { return };
+    let Some(mut sub) = ctx.gateway.engine.subscribe(resume_from.unwrap_or(0)).await else { return };
     if !send(&mut socket, &HostMsg::Welcome { protocol: version, latest_seq: sub.latest_seq }).await {
         return;
     }
@@ -120,10 +153,10 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
                 if matches!(m, Message::Ping(_) | Message::Pong(_)) { continue }
                 let reply = match parse(m) {
                     Some(ClientMsg::Command { cmd_id, cmd }) => {
-                        HostMsg::CommandResult { cmd_id, outcome: ctx.engine.command(cmd_id, cmd).await }
+                        HostMsg::CommandResult { cmd_id, outcome: ctx.gateway.engine.command(cmd_id, cmd).await }
                     }
                     Some(ClientMsg::Query { query_id, query }) => {
-                        HostMsg::QueryResult { query_id, result: query_result(&ctx, role, query).await }
+                        HostMsg::QueryResult { query_id, result: query_result(&ctx.gateway, &role, query).await }
                     }
                     Some(ClientMsg::Ping) => HostMsg::Pong,
                     _ => HostMsg::Error { code: ErrorCode::BadRequest, message: "unparseable message".into() },
@@ -135,7 +168,7 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
     }
 }
 
-async fn query_result(ctx: &Gateway, role: Role, query: Query) -> QueryResult {
+async fn query_result(ctx: &Gateway, role: &Role, query: Query) -> QueryResult {
     let err = |m: String| QueryResult::Error { message: m };
     match query {
         Query::Devices => match crate::devices::list(&ctx.data_dir) {
@@ -147,11 +180,16 @@ async fn query_result(ctx: &Gateway, role: Role, query: Query) -> QueryResult {
             },
             Err(e) => err(e),
         },
-        Query::CreateInvite | Query::RevokeDevice { .. } if role != Role::Owner => {
+        Query::CreateInvite | Query::RevokeDevice { .. } if *role != Role::Owner => {
             err("only the Mac itself can pair or revoke devices".into())
         }
-        Query::SaveAccount { .. } | Query::DeleteAccount { .. } if role != Role::Owner => {
-            err("accounts can only be changed on the Mac itself".into())
+        Query::SaveAccount { .. }
+        | Query::DeleteAccount { .. }
+        | Query::InstallSkill { .. }
+        | Query::SetSkillEnabled { .. }
+            if *role != Role::Owner =>
+        {
+            err("this action can only be done on the Mac itself".into())
         }
         Query::SaveAccount { account, username, password } => {
             let reg = pao_vault::Registry::new(&ctx.data_dir);
@@ -216,6 +254,14 @@ async fn query_result(ctx: &Gateway, role: Role, query: Query) -> QueryResult {
                     })
                     .collect(),
             },
+            Err(e) => err(e),
+        },
+        Query::InstallSkill { path } => match pao_skills::install(&ctx.data_dir, &path) {
+            Ok(_) => QueryResult::Done,
+            Err(e) => err(e),
+        },
+        Query::SetSkillEnabled { id, enabled } => match pao_skills::set_enabled(&ctx.data_dir, &id, enabled) {
+            Ok(()) => QueryResult::Done,
             Err(e) => err(e),
         },
         Query::Accounts => match pao_vault::Registry::new(&ctx.data_dir).list() {

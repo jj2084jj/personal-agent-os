@@ -22,42 +22,19 @@ struct Code {
 
 const CODE_TTL_MS: i64 = 5 * 60 * 1000;
 
-fn read<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Vec<T>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-fn write<T: Serialize>(path: &Path, items: &[T]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
-    f.write_all(serde_json::to_string_pretty(items).expect("serializable").as_bytes()).map_err(|e| e.to_string())?;
-    std::fs::rename(tmp, path).map_err(|e| e.to_string())
-}
-
 fn sha(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 
 pub fn list(dir: &Path) -> Result<Vec<Device>, String> {
-    read(&dir.join("devices.json"))
+    pao_vault::read_json_or_default(&dir.join("devices.json"))
 }
 
 pub fn revoke(dir: &Path, id: &str) -> Result<bool, String> {
     let mut all = list(dir)?;
     let before = all.len();
     all.retain(|d| d.id != id);
-    write(&dir.join("devices.json"), &all)?;
+    pao_vault::write_json_atomic(&dir.join("devices.json"), &all)?;
     Ok(all.len() != before)
 }
 
@@ -69,20 +46,20 @@ pub fn is_paired(dir: &Path, public: &[u8]) -> bool {
 pub fn new_pairing_code(dir: &Path) -> Result<String, String> {
     let code = uuid::Uuid::new_v4().simple().to_string();
     let now = pao_store::now_ms();
-    let mut codes: Vec<Code> = read(&dir.join("pairing.json"))?;
+    let mut codes: Vec<Code> = pao_vault::read_json_or_default(&dir.join("pairing.json"))?;
     codes.retain(|c| c.expires > now);
     codes.push(Code { hash: sha(&code), expires: now + CODE_TTL_MS });
-    write(&dir.join("pairing.json"), &codes)?;
+    pao_vault::write_json_atomic(&dir.join("pairing.json"), &codes)?;
     Ok(code)
 }
 
 fn consume_code(dir: &Path, code: &str) -> Result<bool, String> {
     let now = pao_store::now_ms();
     let h = sha(code);
-    let codes: Vec<Code> = read(&dir.join("pairing.json"))?;
+    let codes: Vec<Code> = pao_vault::read_json_or_default(&dir.join("pairing.json"))?;
     let valid = codes.iter().any(|c| c.expires > now && c.hash == h);
     let remaining: Vec<Code> = codes.into_iter().filter(|c| c.expires > now && c.hash != h).collect();
-    write(&dir.join("pairing.json"), &remaining)?;
+    pao_vault::write_json_atomic(&dir.join("pairing.json"), &remaining)?;
     Ok(valid)
 }
 
@@ -100,7 +77,7 @@ pub fn authorize(dir: &Path, public: &[u8], hello: &DeviceHello) -> Result<Devic
     let name: String = hello.device_name.chars().filter(|c| !c.is_control()).take(64).collect();
     let d = Device { id: hex_pub[..12].to_string(), name, public: hex_pub, paired_at: pao_store::now_ms() };
     all.push(d.clone());
-    write(&dir.join("devices.json"), &all)?;
+    pao_vault::write_json_atomic(&dir.join("devices.json"), &all)?;
     Ok(d)
 }
 

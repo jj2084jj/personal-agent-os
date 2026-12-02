@@ -83,12 +83,7 @@ pub async fn run(
                 let Ok(HostMsg::Event(e)) = live.recv().await else { continue };
                 match e.body {
                     EventBody::ApprovalRequested(r) => {
-                        let respond = Command::RespondApproval {
-                            approval_id: r.approval_id,
-                            action_hash: r.action_hash,
-                            response: ApprovalResponse::ApproveOnce,
-                        };
-                        engine.command(Uuid::now_v7(), respond).await;
+                        engine.approve_once(&r).await;
                     }
                     EventBody::ToolStarted { name, .. } => tools.push(name),
                     EventBody::AgentMessage { text } => said.push_str(&text.to_lowercase()),

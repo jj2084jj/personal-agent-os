@@ -1,86 +1,15 @@
 //! Phase 1 acceptance against the mock agent (docs/ROADMAP.md).
 
-use pao_host::engine::{Config, Engine, EngineHandle};
+mod common;
+
+use common::{boot, boot_with, respond};
+use pao_host::engine::Config;
 use pao_protocol::*;
-use pao_store::Store;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::sync::broadcast::Receiver;
-
-struct H {
-    engine: EngineHandle,
-    live: Receiver<HostMsg>,
-    dir: PathBuf,
-    ws: PathBuf,
-}
 
 fn tmp() -> PathBuf {
-    let d = std::env::temp_dir().join(format!("pao-test-{}", Uuid::now_v7()));
-    std::fs::create_dir_all(d.join("data")).unwrap();
-    std::fs::create_dir_all(d.join("ws")).unwrap();
-    d.canonicalize().unwrap()
-}
-
-async fn boot(dir: PathBuf, ttl_ms: i64) -> H {
-    let cfg = Config { approval_ttl_ms: ttl_ms, ..Config::new(dir.join("data")) };
-    let engine = Engine::spawn(cfg, Store::open(&dir.join("data/events.db")).unwrap()).unwrap();
-    let live = engine.subscribe(u64::MAX).await.unwrap().live;
-    H { engine, live, ws: dir.join("ws"), dir }
-}
-
-impl H {
-    async fn cmd(&self, cmd: Command) -> Outcome {
-        self.engine.command(Uuid::now_v7(), cmd).await
-    }
-
-    async fn session(&self) -> SessionId {
-        match self.cmd(Command::CreateSession { agent: AgentKind::Mock, model: None, workspace: self.ws.clone() }).await
-        {
-            Outcome::Ok { session_id: Some(s), .. } => s,
-            o => panic!("{o:?}"),
-        }
-    }
-
-    async fn send(&self, session_id: SessionId, text: &str) -> TaskId {
-        match self.cmd(Command::SendMessage { session_id, text: text.into() }).await {
-            Outcome::Ok { task_id: Some(t), .. } => t,
-            o => panic!("{o:?}"),
-        }
-    }
-
-    /// Next persisted event matching `f`, skipping others.
-    async fn wait<F: Fn(&EventBody) -> bool>(&mut self, f: F) -> Event {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let HostMsg::Event(e) = self.live.recv().await.unwrap()
-                    && f(&e.body)
-                {
-                    return e;
-                }
-            }
-        })
-        .await
-        .expect("timed out waiting for event")
-    }
-
-    async fn approval(&mut self) -> ApprovalRequest {
-        match self.wait(|b| matches!(b, EventBody::ApprovalRequested(_))).await.body {
-            EventBody::ApprovalRequested(r) => r,
-            _ => unreachable!(),
-        }
-    }
-
-    async fn state(&mut self, s: TaskState) {
-        self.wait(|b| matches!(b, EventBody::TaskStateChanged { state } if *state == s)).await;
-    }
-
-    fn events(&self) -> Vec<Event> {
-        Store::open(&self.dir.join("data/events.db")).unwrap().events_after(0).unwrap()
-    }
-}
-
-fn respond(r: &ApprovalRequest, response: ApprovalResponse) -> Command {
-    Command::RespondApproval { approval_id: r.approval_id, action_hash: r.action_hash.clone(), response }
+    common::tmp("pao-test")
 }
 
 #[tokio::test]
@@ -265,21 +194,34 @@ async fn workspace_validation() {
 
 #[tokio::test]
 async fn active_skill_restricts_tools_for_the_turn_only() {
-    let mut h = boot(tmp(), 60_000).await;
+    let dir = tmp();
+    // Install a temporary test skill that explicitly lists Bash (none of the built-in
+    // runtime skills allow Bash by policy).
+    let skill_src = dir.join("bash-runner-src");
+    std::fs::create_dir_all(&skill_src).unwrap();
+    std::fs::write(
+        skill_src.join("skill.toml"),
+        "id = \"bash-runner\"\nname = \"Bash Runner\"\nversion = \"1.0.0\"\ndescription = \"test\"\nallowed_tools = [\"Bash\"]\n",
+    )
+    .unwrap();
+    std::fs::write(skill_src.join("SKILL.md"), "# test\n").unwrap();
+    pao_skills::install(&dir.join("data"), &skill_src).unwrap();
+
+    let mut h = boot(dir, 60_000).await;
     let s = h.session().await;
 
-    // "reasoning" allows no tools: Bash is denied without asking.
-    let t = h.send(s, "skill reasoning; tool ls").await;
+    // "blog-writer" does not allow Bash: Bash is denied without asking.
+    let t = h.send(s, "skill blog-writer; tool ls").await;
     let a = h.wait(|b| matches!(b, EventBody::SkillActivated { .. })).await;
     assert!(
-        matches!(a.body, EventBody::SkillActivated { ref skill_id, ref allowed_tools, .. } if skill_id == "reasoning" && allowed_tools.is_empty())
+        matches!(a.body, EventBody::SkillActivated { ref skill_id, ref allowed_tools, .. } if skill_id == "blog-writer" && !allowed_tools.iter().any(|x| x == "Bash"))
     );
     h.wait(|b| matches!(b, EventBody::PolicyDecision { tool, allowed: false, .. } if tool == "Bash")).await;
     h.state(TaskState::Completed).await;
     assert!(!h.events().iter().any(|e| e.task_id == Some(t) && matches!(e.body, EventBody::ApprovalRequested(_))));
 
     // A skill that lists Bash still needs the user's approval for it.
-    h.send(s, "skill terminal-execution; tool ls").await;
+    h.send(s, "skill bash-runner; tool ls").await;
     let r = h.approval().await;
     assert_eq!(r.tool, "Bash");
     h.cmd(respond(&r, ApprovalResponse::Reject { reason: None })).await;
@@ -290,7 +232,7 @@ async fn active_skill_restricts_tools_for_the_turn_only() {
     assert_eq!(h.approval().await.tool, "Bash");
 
     let stats = pao_host::stats::compute(&h.events());
-    assert_eq!(stats.by_skill.get("reasoning"), Some(&(1, 1)));
+    assert_eq!(stats.by_skill.get("blog-writer"), Some(&(1, 1)));
     assert!(stats.policy_denials >= 1 && stats.approvals_rejected == 1 && stats.approvals_asked == 2);
 }
 
@@ -310,9 +252,7 @@ async fn closed_session_rejects_messages() {
 async fn task_budget_stops_a_runaway_task() {
     let dir = tmp();
     let cfg = Config { task_budget_usd: Some(1.0), ..Config::new(dir.join("data")) };
-    let engine = Engine::spawn(cfg, Store::open(&dir.join("data/events.db")).unwrap()).unwrap();
-    let live = engine.subscribe(u64::MAX).await.unwrap().live;
-    let mut h = H { engine, live, ws: dir.join("ws"), dir };
+    let mut h = boot_with(dir, cfg).await;
     let s = h.session().await;
     h.send(s, "cost 0.5").await;
     h.state(TaskState::Completed).await;
