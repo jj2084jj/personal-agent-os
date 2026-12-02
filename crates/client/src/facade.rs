@@ -295,8 +295,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 Ok(DispatchAck::QuerySent(self.send_query(Query::ReadArtifact { session_id, path })?))
             }
             AppIntent::DeleteArtifact { session_id, path } => {
-                let id = self.send_cmd(Command::DeleteArtifact { session_id, path })?;
-                Ok(DispatchAck::CommandSent(id))
+                Ok(DispatchAck::CommandSent(self.send_cmd(Command::DeleteArtifact { session_id, path })?))
             }
             AppIntent::CreateInvite => Ok(DispatchAck::QuerySent(self.send_query(Query::CreateInvite)?)),
             AppIntent::RevokeDevice(id) => Ok(DispatchAck::QuerySent(self.send_query(Query::RevokeDevice { id })?)),

@@ -22,7 +22,7 @@
 - **명시적 퍼사드 (`[부분 구현]`):** `crates/client/src/facade.rs` (`CommandTransport`, `AppSection`, `AppIntent` 19종, `AdminResource` 4종, `DispatchAck`, `FacadeError` 4종, `SessionSummaryVm`, `ActiveSessionVm`, `ApprovalCardVm`, `AppSnapshot`, `AppFacade`). `crates/ui/src/lib.rs`의 `ChatApp`(Desktop·iOS 공용)은 이미 `AppFacade<Connection>`, `attach_transport`, `on_event`, `dispatch(AppIntent::...)`, `snapshot()`, `has_transport()`를 사용 중이며(`crates/ui/src/lib.rs:12, 153, 396, 430-536, 2138-2141`), 잔여 이관 대상은 `self.facade.state()`/`admin()` 직접 참조와 로컬 `View`/`AdminTab` 내비게이션(및 온보딩 `Connector`)을 단일 `AppSnapshot`/`AppSection` 경계로 통합하는 작업이다.
 - **클라이언트 전송·상태 (`[현행 구현]`):** `crates/client/src/lib.rs` (`ClientEvent`, `Target::Direct|Relay`, `Connection`, `device_keypair`, `target_from_invite`, `Item`, `Session`, `WorkflowView`, `Admin`, `State`). 오프라인 명령 `cmd_id` 재전송, 지수 백오프(500ms→10s), `last_seq` 중복 제거 구현. 단, `device_keypair`는 Apple Keychain(`dev.pao.device`)을 직접 호출.
 - **와이어 프로토콜 v1 (`[현행 구현]`):** `crates/protocol/src/lib.rs` (`PROTOCOL_VERSION = 1`, `MIN_PROTOCOL_VERSION = 1`, `ClientMsg`, `Query`, `QueryResult`, `HostMsg`, `Command`, `WorkflowSpec`, `StepSpec`, `StepState`, `ApprovalResponse`, `AgentKind`, `Outcome`, `ErrorCode`, `Event`, `EventBody` 18종, `TaskState` 12종, `ApprovalRequest`, `Risk`, `Resolution` 5종).
-- **현행 공유 UI (`[현행 구현]`):** `crates/ui/src/lib.rs` (`ChatApp`, 내부 `Theme`, `View::Chat|Artifacts|Admin`, `AdminTab::Devices|Workflows|Accounts|Skills|Stats|Audit`, `onboarding()`, `qr()`, `sized_img()`), `crates/ui/src/input.rs` (`TextInput` 한글 IME `marked_range` 조합 보호, `single_line`, `masked`), `apps/desktop/src/main.rs` (macOS GPUI), `apps/mobile/src/main.rs` (현행 iOS GPUI + 클립보드 붙여넣기 온보딩).
+- **현행 공유 UI (`[현행 구현]`):** `crates/ui/src/lib.rs` (`ChatApp`, 내부 `Theme`, `MODELS` 모델 칩 + `model_input` → `AppIntent::SetModel`, 메모리 `favorite_skills` 빠른 삽입 바, `View::Chat|Artifacts|Admin`, `AdminTab::Devices|Workflows|Accounts|Skills|Stats|Audit`, `onboarding()`, `qr()`, `sized_img()`), `crates/ui/src/input.rs` (`TextInput` 한글 IME `marked_range` 조합 보호, `single_line`, `masked`), `apps/desktop/src/main.rs` (macOS GPUI), `apps/mobile/src/main.rs` (현행 iOS GPUI + 클립보드 붙여넣기 온보딩).
 - **권한 분리 (`[현행 구현]`):** `apps/host/src/server.rs` (`Gateway`, `Role::Owner` 로컬 파일 토큰 vs `Role::Device` 브리지 메모리 토큰). `CreateInvite`, `RevokeDevice`, `SaveAccount`, `DeleteAccount`, `InstallSkill`, `SetSkillEnabled`는 `Role::Owner` 전용으로 Host가 강제 거부.
 
 ---
@@ -278,8 +278,11 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 │  ※ 상태 단계: 여유 · 주의 · 한도 도달 (원시 USD/토큰은   │
 │    Owner S7 원장에서만 상세 노출; POL-BUDGET-05 연동)   │
 ├────────────────────────────────────────────────────────┤
-│ [빠른 실행 영역]                                        │
-│  [ + 새 블로그 글 지시하기 ]   [ 내 평가서(S4) 확인 ]    │
+│ [빠른 실행 & ★ 즐겨찾기 프롬프트 (POL-UI-03)]           │
+│  [ + 새 대화 · 웹 작업 ]  [ + 새 블로그 글 ]  [ 평가서 ]│
+│  ★ [🌐 쿠팡 최저가 확인] [🌐 사내 대시보드 캡처]        │
+│    [✍️ 맛집 리뷰 초안]   [+ 즐겨찾기 관리]              │
+│  ※ 탭 시 S3 채팅 입력창에 삽입(자동 전송 금지)          │
 ├────────────────────────────────────────────────────────┤
 │ [세션 & 워크플로 목록 (min_w_0, 스크롤)]                 │
 │  ┌──────────────────────────────────────────────────┐  │
@@ -338,14 +341,51 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 ### S3. 대화 & 원고 검토
 
 #### (a) 화면 목적 및 접근 주체
-- **목적:** 저자(또는 Owner)가 에이전트와 대화하며 브리프를 구체화하고, **4,000자 절단 없는 원고 정본(`DraftRevision`)**, **문장별 1차 원출처 근거(`claim_citations`)**, **사실성과 저자 취향이 엄격히 분리된 `EvalReport`**, **이미지 검수(`ImageInspector`) 결과**를 한 흐름에서 검토한다.
+- **목적:** 저자(또는 Owner)가 에이전트와 직접 대화하며 **일반 질문·범용 `ego-browser` 웹 작업(`browser-operator`)·블로그 브리프 구체화**를 수행하고, 블로그 세션에서는 **4,000자 절단 없는 원고 정본(`DraftRevision`)**, **문장별 1차 원출처 근거(`claim_citations`)**, **사실성과 저자 취향이 엄격히 분리된 `EvalReport`**, **이미지 검수(`ImageInspector`) 결과**를 한 흐름에서 검토한다.
 - **접근 주체:** Owner / Author (해당 `author_id` 소유 세션만 열람·지시).
 
 #### (b) 와이어프레임 구조
 
-**① 컴팩트 모바일 레이아웃 (iOS SwiftUI / Android Compose — 읽기 우선 Reading-First 기본)**
+**① 컴팩트 모바일 레이아웃 — 모드 A: 일반 대화 & 범용 `ego-browser` 웹 작업 (`SessionMode::GeneralChat | BrowserTask` 기본)**
 
-> 컴팩트 뷰포트에서는 **세로 뷰포트의 약 80%를 `DraftRevision` 원고 읽기 영역에 기본 할당**한다. `EvalReport`(축 A·B 분리)는 상단 **1줄 요약 필(pill)** 로 접어 두고(탭 시 상세 바텀 시트 열림), 수정 지시 입력창은 하단 **액션 바(`수정 요청하기`)** 로 접어 두어 원고 검토 몰입도를 최대화한다. Author 모바일에서는 원시 USD/토큰 대신 친화적 쿼터 배지(`오늘 작성 가능 3/5편 · 여유`)를 표시한다.
+> 일반 대화 및 블로그 외 `ego-browser` 웹 탐색/입력 세션에서는 **대화 타임라인과 채팅 입력창(Composer)을 상시 전면 표시**한다. 블로그 세션(`SessionMode::BlogPost`)에서는 상단 `[💬 대화 | 📄 원고·평가]` 1탭 전환으로 아래 **모드 B(원고 읽기 80% 우선)** 와 즉시 오갈 수 있다.
+
+```text
+┌────────────────────────────────────────────────────────┐
+│ [상단 컴팩트 헤더]                                       │
+│  ← 목록 │ 세션 제목 · [CLI/모델 ▾] · [관전 S6] · [중단] │
+│  [💬 대화 · 웹작업] [📄 원고·평가(블로그 시)]  [오늘 3/5]│
+├────────────────────────────────────────────────────────┤
+│ [대화 타임라인 (말풍선 max 85% 폭, min_w_0, 스크롤)]     │
+│                                                        │
+│   ┌──────────────────────────────────────────┐         │
+│   │ 쿠팡에서 Sony WH-1000XM5 최저가 찾아줘    │ [☆ 저장]│
+│   └──────────────────────────────────────────┘         │
+│  ┌─────────────────────────────────────────────┐       │
+│  │ browser-operator · ego-tab #1 탐색 중       │       │
+│  │ • https://www.coupang.com/np/search...      │       │
+│  │ • [ S6 실시간 브라우저 화면 보기 ]           │       │
+│  └─────────────────────────────────────────────┘       │
+│  ┌─────────────────────────────────────────────┐       │
+│  │ ⚠ 승인 요청 (S5 연동) · browser_login (1회)  │       │
+│  └─────────────────────────────────────────────┘       │
+│                                                        │
+├────────────────────────────────────────────────────────┤
+│ [채팅 입력창 (Composer) — 상시 노출, Safe Area 준수]     │
+│  ★ [🌐 최저가 검색] [🌐 대시보드 캡처] [/browser] [+저장]│  ← 탭 시 입력창 삽입
+│  ┌──────────────────────────────────────────────────┐  │
+│  │ [🌐 ego-browser ▾] [Claude · Sonnet ▾] [📎 첨부칩]│  │  ← 모드·런타임·첨부
+│  │ 메시지나 웹 작업 지시를 입력하세요...              │  │  ← 멀티라인(최대 6줄)
+│  │ (/ 입력 시 스킬·저장 프롬프트 자동완성)            │  │    IME 조합 Enter 차단
+│  │ ──────────────────────────────────────────────── │  │
+│  │ [ + 첨부 ] [ ★ 즐겨찾기 ]         [ ↑ 전송 / ■ ] │  │  ← 실행 중 ■ 중단
+│  └──────────────────────────────────────────────────┘  │
+└────────────────────────────────────────────────────────┘
+```
+
+**② 컴팩트 모바일 레이아웃 — 모드 B: 블로그 원고 검토 (`SessionMode::BlogPost` · 읽기 우선 Reading-First)**
+
+> 블로그 원고 검토 탭에서는 **세로 뷰포트의 약 80%를 `DraftRevision` 원고 읽기 영역에 할당**한다. `EvalReport`(축 A·B 분리)는 상단 **1줄 요약 필(pill)** 로 접어 두고(탭 시 상세 바텀 시트 열림), 하단 `[✎ 수정 요청하기]`를 탭하면 위 ①과 동일한 IME 보호 컴포저가 펼쳐진다. Author 모바일에서는 원시 USD/토큰 대신 친화적 쿼터 배지(`오늘 작성 가능 3/5편 · 여유`)를 표시한다.
 
 ```text
 ┌────────────────────────────────────────────────────────┐
@@ -381,12 +421,13 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 └────────────────────────────────────────────────────────┘
 ```
 
-**② 와이드 데스크톱 레이아웃 (macOS GPUI ≥ 720px — 분할 패인 + 우측 컨텍스트 인스펙터)**
+**③ 와이드 데스크톱 레이아웃 (macOS GPUI ≥ 720px — 분할 패인 + 우측 컨텍스트 인스펙터)**
 
 ```text
 ┌────────────────────────────────────────────────────────┐
 │ [상단 헤더]                                             │
-│  ← 목록 │ 브리프/세션 제목 · 모델(선택) · [관전 S6] · [중단]│
+│  ← 목록 │ 브리프/세션 제목 · [CLI 런타임 ▾] · [모델 ▾]  │
+│         │ [관전 S6] · [중단]                            │
 │  [분할 패인(데스크톱)]:                                  │
 │   (대화 타임라인) │ (원고 정본 & 근거) │ (평가서 EvalReport)│
 ├────────────────────────────────────────────────────────┤
@@ -417,6 +458,8 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 │  Approval 인라인 카드(→ S5 상세) / Notice(정책 차단 등)  │
 ├────────────────────────────────────────────────────────┤
 │ [하단 컴포저] (내용 높이 자동 성장, 최대 6줄 스크롤)      │
+│  ★ 즐겨찾기 프롬프트 · 스킬 칩 바 (클릭 시 입력창 삽입)  │
+│   [★ 과장 빼고 사실만] [★ 도입부 요약 표] [/naver-blog] [+저장]│
 │  [ 텍스트 입력창 (한글 IME 조합 중 Enter 전송 금지) ]    │
 │  [ 전송 ] / 실행 중 시 [ 작업 취소 ]                     │
 └────────────────────────────────────────────────────────┘
@@ -431,7 +474,9 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
   - `draft_revisions: Vec<DraftRevisionMetaVm>` (버전 전환 목록 + diff 대상)
   - `active_eval_report: Option<EvalReportVm>` (`revision_id`, `factuality_gate: Pass | Fail`, `claims: Vec<FactClaimVerdictVm>` [`supported | partially_supported | contradicted | unverifiable`, 원문 인용구·기준일], `style_report: StyleEvalVm` [`rubric_version`, 필수/선호 항목별 근거], `overall_verdict: Pass | Revise | Fail`)
   - `image_inspections: Vec<ImageInspectionVm>` (`asset_ref`, `status: Pass | Warn | Block`, `category: Layout | MediaCaption | Typography | BrokenAsset | SensitiveLeak`, `summary`)
-  - `allowed_models: Vec<ModelOptionVm>` (정책 범위 내 선택 가능 모델)
+  - `session_mode: SessionMode` (`GeneralChat` | `BrowserTask` | `BlogPost`)
+  - `allowed_models: Vec<ModelOptionVm>` (정책 범위 내 선택 가능 모델), `allowed_runtimes: Vec<RuntimeOptionVm>` (정책·Spike 검증 통과 CLI 런타임 목록)
+  - `favorite_prompts: Vec<PromptFavoriteVm>` (`id`, `author_id`, `scope: Personal | OwnerShared`, `task_mode: GeneralChat | BrowserTask | BlogPost`, `label`, `body`, `default_url: Option<String>`, `kind: Prompt | SkillSlash`, `pinned: bool`, `order` — `author_id` 격리, `POL-UI-03`)
   - `author_quota: Option<AuthorQuotaVm>` (Author 모바일 헤더/액션 바용 친화적 쿼터 상태: `오늘 작성 가능 N/M편` · `여유/주의/한도 도달`)
 
 #### (d) 사용자 액션
@@ -449,6 +494,8 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
   - `RequestChannelDraftSave { revision_id, content_sha256, channel, account_alias }` (축 A `factuality.gate == pass`일 때만 활성)
   - `OpenPublishApprovalModal { publish_intent_id }` (S5로 이동)
   - `StartBrowserView { session_id }` (S6로 이동)
+  - `SetSessionMode { session_id, mode: SessionMode }` / `SetRuntimeProfile { runtime_id, model }` (정책·Spike 검증 통과 CLI 런타임/모델 전환; 실행 중 중복 기동 금지)
+  - `SavePromptFavorite { id, label, body, task_mode, default_url, pinned }` / `DeletePromptFavorite { id }` / `ToggleSkillFavorite { skill_id }` / `InsertFavoriteToComposer { id }` (클릭 시 컴포저 삽입만 수행, 자동 전송 금지, `POL-UI-03`)
 
 #### (e) 6대 상태 전이표
 
@@ -887,7 +934,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 | 대상 화면 | 확장 `AppIntent` 변형 | 설명 및 가드레일 | 도입 마일스톤 |
 | --- | --- | --- | --- |
 | **S1** | `SubmitInviteJson { json, device_name }`, `SubmitDirectPairing { endpoint_url, host_public_key, pair_code, device_name }`, `CancelPairing` | Owner 토큰 입력 금지; PAO Relay·Tailscale Direct 모두 `KeyStore` 포트(Apple Keychain / Android Keystore) 기기 키 기반 Noise IK 또는 per-device/per-author 서명 챌린지(1회용 `pair_code`/QR 포함, 성공 후 파기) 사용. `ws://` 평문은 루프백(`127.0.0.1`/`localhost`/`[::1]`) 또는 활성 검증 Tailnet(`100.64.0.0/10`, `*.ts.net`)만 허용, 그 외 `wss://` 강제 (`POL-SEC-03`) | P0 / 모바일 전환 |
-| **S2/S3** | `StartBlogBrief { author_id, channel, account_alias, rubric_version, initial_prompt }`, `SelectDraftRevision { session_id, revision_id }`, `RequestDraftRevisionEdit { revision_id, feedback_text }`, `RequestChannelDraftSave { revision_id, content_sha256, channel, account_alias }` | 4,000자 요약 인계 금지(`revision_id`+SHA-256 참조); `factuality.gate == pass` 조건 검증 | P1 / P2 |
+| **S2/S3** | `StartBlogBrief { author_id, channel, account_alias, rubric_version, initial_prompt }`, `SelectDraftRevision { session_id, revision_id }`, `RequestDraftRevisionEdit { revision_id, feedback_text }`, `RequestChannelDraftSave { revision_id, content_sha256, channel, account_alias }`, `SetRuntimeProfile { runtime_id, model }`, `SavePromptFavorite { id, label, body }`, `DeletePromptFavorite { id }`, `ToggleSkillFavorite { skill_id }` | 4,000자 요약 인계 금지(`revision_id`+SHA-256 참조); `factuality.gate == pass` 조건 검증; 즐겨찾기는 `author_id` 격리·컴포저 삽입 전용(자동 전송 금지)·비밀 저장 금지(`POL-UI-03`) | P1 / P2 / P5 |
 | **S4** | `StartRubricOnboarding { path: ExistingDocs \| QuickAb3Picker \| StartWithBaseline, purpose, channel }`, `UploadRubricSamples { files, consent_confirmed }`, `ClassifyExtractedTrait { trait_id, level }`, `SubmitAbComparison { pair_id, choice, reason }`, `ApproveRubricVersion { rubric_id, base_version, edits }`, `RollbackRubricVersion { rubric_id, target_version }`, `ResolveImprovementCandidate { candidate_id, approve, reason }`, `RevokeRubricConsent { rubric_id, target_doc_ids, delete_all }` | `author_id` 엄격 격리, 3문항 30초 경량 A/B 기본 + `"기본 기준으로 첫 글 바로 써보기"`, 동의 철회 시 원문+파생 예시 제거 범위 추적. `ResolveImprovementCandidate`는 오직 `target == AuthorRubric` 또는 `(target == MemoryEntry && memory_layer == AuthorProfile && candidate.author_id == current_author_id)`인 본인 개인 후보만 허용(`SiteMemory`/`ProjectMemory` 공용 후보는 S7 Owner 전용) + `promote_candidate` 호출자 역할(`is_owner` vs `author_id`) 검증 필수 (`POL-EVAL-04`) | P1 |
 | **S5** | `OpenPublishApproval(PublishIntentId)`, `ReverifyAndReopenPublishApproval { publish_intent_id }`, `ApprovePublishOnce { publish_intent_id, approval_id, action_hash, revision_hash }`, `RejectPublish { publish_intent_id, approval_id, reason }`, `ReconcileUncertainPublish { publish_intent_id }`, `ConfirmUncertainResolution { publish_intent_id, outcome }`, `CompleteOwnerHostAuthHelp { help_request_id }` | 비개발자 한국어 요약 + `"기술 상세 보기"` 점진적 공개, `draft-read` 재조회 대조 필수, `PublishIntent` 분리 TTL(2~24h) 및 만료 시 원클릭 재검증, `Uncertain` 2단계 복구 마법사(재발행 금지) | P0 / P2 |
 | **S6** | `StartBrowserView { session_id }`, `StopBrowserView { media_session_id }`, `SwitchToPreviewFallback { media_session_id }`, `RequestOwnerHostAuthHelp { session_id, browser_session_id, reason }`, `CompleteOwnerHostAuthHelp { help_request_id }`, *(Phase 2)* `RequestBrowserControl { browser_session_id }`, `ReleaseBrowserControl { browser_session_id, lease_id }`, `SendBrowserInput { ... }` | 제어 평면 인증 시그널링, `PausedSensitive` 시 즉시 차단 + 원격 Author 인증 에스컬레이션(비밀·프레임 미노출), Phase 2 `BrowserLease` `generation` 바인딩 | P4 |
@@ -899,7 +946,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
   - `actor_context: ActorContextVm` (Owner/Device 역할, `author_id`, 연결 경로)
   - `offline_queue_len: usize` (재연결 대기 중인 `cmd_id` 수)
   - `blog_pipelines: Vec<BlogPipelineSummaryVm>` (S2 단계 바), `author_quota: Option<AuthorQuotaVm>` (S2/S3 Author 모바일 친화 쿼터 바), `session_expiry_warnings: Vec<SessionExpiryWarningVm>` (S2/S5/S6 세션 만료 사전 경고)
-  - `active_draft: Option<DraftRevisionVm>`, `draft_revisions: Vec<DraftRevisionMetaVm>`, `active_eval_report: Option<EvalReportVm>`, `image_inspections: Vec<ImageInspectionVm>` (S3)
+  - `active_draft: Option<DraftRevisionVm>`, `draft_revisions: Vec<DraftRevisionMetaVm>`, `active_eval_report: Option<EvalReportVm>`, `image_inspections: Vec<ImageInspectionVm>`, `allowed_runtimes: Vec<RuntimeOptionVm>`, `favorite_prompts: Vec<PromptFavoriteVm>` (S3)
   - `rubrics: Vec<AuthorRubricSummaryVm>`, `active_rubric: Option<AuthorRubricDetailVm>`, `rubric_onboarding: Option<RubricOnboardingVm>` (S4)
   - `pending_publish_intents: Vec<PublishApprovalVm>`, `uncertain_publishes: Vec<UncertainPublishVm>`, `host_auth_help_requests: Vec<HostAuthHelpVm>` (S5/S6)
   - `media_view: Option<MediaViewVm>`, `browser_lease: Option<BrowserLeaseVm>` (S6)

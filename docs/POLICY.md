@@ -440,6 +440,14 @@ Host 사전 재검증 (PublishIntent · DraftRevision · expires_at · draft-rea
   - **Fail-Closed:** IME 조합 상태(`composing`) 중 Enter 입력은 전송/승인 명령으로 처리하지 않고 무시한다.
   - **예외 승인 주체:** 예외 없음.
 
+- **`POL-UI-03` 프롬프트·스킬 즐겨찾기 및 대화창 CLI·모델 선택 경계** `[부분 구현]` (`crates/ui/src/lib.rs:34, 177, 1254-1313, 1390-1435`, `crates/client/src/facade.rs:51`, `apps/host/src/engine.rs`)
+  - **규범:**
+    1. **프롬프트·스킬 즐겨찾기 격리 및 비신뢰 취급 (`[부분 구현]` 현행 메모리 `favorite_skills` → `[미구현·목표]` `PromptFavorite` 영속화):** 개인 프롬프트 즐겨찾기(일반 대화·범용 `ego-browser` 웹 작업·블로그 지시 포함)는 `author_id`를 필수 파티션 키로 격리해야 하며(`MUST`), 타 저자의 즐겨찾기를 조회·수정·삭제 **MUST NOT** 한다. Owner가 `S7`에서 배포하는 공용 추천 프롬프트 템플릿은 `Role::Owner`만 생성·편집할 수 있고 Author에게는 읽기 전용으로 제공한다. 모든 즐겨찾기 프롬프트는 비신뢰 사용자 텍스트 입력으로 취급하며, 역할 고정 상한(`CapabilityScope`), Host 정책, `http(s)`·SSRF·`allowed_origins` 검증, `PausedSensitive` 차단, `factuality.gate`, 일회성 `browser_login`/`blog_publish` 승인을 우회 **MUST NOT** 한다.
+    2. **컴포저 삽입 우선 및 비밀 저장 금지:** 즐겨찾기 칩 클릭 시 기본 동작은 **컴포저 입력창에 텍스트를 삽입**하는 것이며, 사용자 확인 없이 즉시 전송하거나 외부 부작용을 자동 실행 **MUST NOT** 한다. 즐겨찾기 본문에 비밀번호·토큰·OTP·쿠키 등 비밀을 저장 **MUST NOT** 하며, 저자가 동의를 철회(`POL-DATA-03`)할 때 본인 개인 즐겨찾기도 삭제 대상 범위에 **MUST** 포함한다.
+    3. **대화창 CLI 런타임·모델 선택 (`[현행 구현]` `SetModel`/`model_ok` · `[미구현·목표]` 멀티 CLI 전환):** `S3` 대화창의 CLI 런타임 및 모델 선택은 `model_ok` 검증(T15 CLI 인자 주입 차단)과 Owner가 정책으로 허용한 목록(`allowed_models`, `POL-AUTH-04` 격리 Spike 통과 런타임, `POL-BUDGET-05` 데이터 정책) 내에서만 허용해야 하며(`MUST`), 실행 중 전환 시 기존 런타임의 취소·종료 확인 전 새 런타임을 중복 기동 **MUST NOT** 한다.
+  - **Fail-Closed:** 허용 목록 밖 모델·미검증 CLI(`agy` 등 Spike 미통과) 선택, 타 저자 즐겨찾기 접근(`AuthorScopeViolation`), 또는 `model_ok` 검증 실패 시 Host는 즉시 거부(`ErrorCode::BadRequest` / `Unauthorized`)하고 기존 안전 설정을 유지한다.
+  - **예외 승인 주체:** 공용 추천 프롬프트 배포 및 허용 모델·CLI 런타임 목록 변경은 **Host Owner 전용**, 본인 개인 즐겨찾기 관리는 **해당 `author_id` 저자 본인 또는 Owner**.
+
 ---
 
 ## 10. 정책 ↔ 위협(T1~T31) ↔ 실제 코드 심볼 ↔ 검증 테스트 추적 매트릭스

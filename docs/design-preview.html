@@ -1083,6 +1083,22 @@
             </div>
 
             <div class="state-ready-content" style="display:flex;flex-direction:column;gap:12px;flex:1;">
+              <!-- CLI Runtime + Model Selector Bar (POL-UI-03 · SetModel) -->
+              <div class="mock-panel" data-audit-cli-model="true" style="display:flex;flex-direction:column;gap:8px;padding:10px 12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+                  <span class="caption-strong">CLI 런타임 &amp; 모델 선택 (<code class="mono">SetModel</code> · <code class="mono">POL-UI-03</code>)</span>
+                  <span class="badge mono" id="s3-active-cli-badge">Claude Code · Opus</span>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+                  <button class="screen-tab active" type="button" data-s3-cli="Claude Code">Claude Code</button>
+                  <button class="screen-tab" type="button" data-s3-cli="agy (Spike 대기)" disabled aria-disabled="true">agy (Spike 대기)</button>
+                  <button class="screen-tab" type="button" data-s3-model="기본">기본</button>
+                  <button class="screen-tab active" type="button" data-s3-model="Opus">Opus</button>
+                  <button class="screen-tab" type="button" data-s3-model="Sonnet">Sonnet</button>
+                  <button class="screen-tab" type="button" data-s3-model="Haiku">Haiku</button>
+                </div>
+              </div>
+
               <!-- Mobile Reading-First Summary Pill + Revision Selector -->
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
                 <span class="badge mono">rev_003 · 5,420자 (절단 없음) · 9a4f..c2</span>
@@ -1154,6 +1170,19 @@
                 <div class="mock-banner">
                   <span class="status-info-txt">●</span>
                   <span class="body-sm">외부 게시 승인은 <a href="#screen-S5" style="color:var(--accent-primary);font-weight:600;">S5 최종 게시 모달</a>에서만 1회성으로 처리합니다.</span>
+                </div>
+              </div>
+
+              <!-- Prompt & Skill Favorites Quick-Access Bar (POL-UI-03: Insert-Only, Never Auto-Send) -->
+              <div class="mock-panel" data-audit-favorites-bar="true" style="padding:10px 12px;display:flex;flex-direction:column;gap:8px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+                  <span class="caption-strong">★ 즐겨찾기 프롬프트 · 스킬 (클릭 시 입력창 삽입 · 자동 전송 금지)</span>
+                  <button id="s3-save-fav-btn" class="btn-tertiary" type="button" style="font-size:13px;font-weight:600;min-height:44px;">+ 현재 입력 즐겨찾기</button>
+                </div>
+                <div id="s3-fav-chips" style="display:flex;flex-wrap:wrap;gap:6px;">
+                  <button class="screen-tab s3-fav-chip" type="button" data-fav-text="과장 표현은 빼고 1차 원출처 사실만 남겨서 다듬어 줘.">★ 과장 빼고 사실만</button>
+                  <button class="screen-tab s3-fav-chip" type="button" data-fav-text="도입부에 영업시간·가격·위치 핵심 정보를 표로 먼저 요약해 줘.">★ 도입부 요약 표</button>
+                  <button class="screen-tab s3-fav-chip mono" type="button" data-fav-text="/naver-blog ">/naver-blog</button>
                 </div>
               </div>
 
@@ -2043,6 +2072,52 @@
     });
   });
 
+  // S3 CLI/Model selector & Prompt/Skill Favorites (Insert-Only per POL-UI-03)
+  let s3Cli = 'Claude Code';
+  let s3Model = 'Opus';
+  function updateS3CliBadge() {
+    document.getElementById('s3-active-cli-badge').textContent = `${s3Cli} · ${s3Model}`;
+  }
+  document.querySelectorAll('[data-s3-cli]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      s3Cli = btn.getAttribute('data-s3-cli');
+      document.querySelectorAll('[data-s3-cli]').forEach(b => b.classList.toggle('active', b === btn));
+      updateS3CliBadge();
+    });
+  });
+  document.querySelectorAll('[data-s3-model]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      s3Model = btn.getAttribute('data-s3-model');
+      document.querySelectorAll('[data-s3-model]').forEach(b => b.classList.toggle('active', b === btn));
+      updateS3CliBadge();
+    });
+  });
+  function bindFavChip(btn) {
+    btn.addEventListener('click', () => {
+      composer.value = btn.getAttribute('data-fav-text');
+      composer.focus();
+      imeStatus.textContent = '즐겨찾기 삽입 완료 (자동 전송 금지 — 내용 확인 후 Enter/전송 클릭)';
+    });
+  }
+  document.querySelectorAll('.s3-fav-chip').forEach(bindFavChip);
+  document.getElementById('s3-save-fav-btn').addEventListener('click', () => {
+    const val = composer.value.trim();
+    if (!val) {
+      imeStatus.textContent = '즐겨찾기할 프롬프트를 먼저 입력창에 입력하세요.';
+      return;
+    }
+    const label = val.length > 14 ? `★ ${val.slice(0, 14)}…` : `★ ${val}`;
+    const btn = document.createElement('button');
+    btn.className = 'screen-tab s3-fav-chip';
+    btn.type = 'button';
+    btn.setAttribute('data-fav-text', val);
+    btn.textContent = label;
+    bindFavChip(btn);
+    document.getElementById('s3-fav-chips').appendChild(btn);
+    imeStatus.textContent = `개인 즐겨찾기 저장됨 (author-a 격리): ${label}`;
+  });
+
   // S3 interactions (citations, diff, eval modes, Korean IME guard)
   document.getElementById('s3-cite-toggle').addEventListener('click', () => {
     document.getElementById('s3-cite-detail').classList.toggle('hidden');
@@ -2317,6 +2392,15 @@
       ok: badFillBtns.length === 0 && smallPrimaries.length === 0 && nonPillPrimaries.length === 0 && badDisplayTitles.length === 0 && inlineHexEls.length === 0 && qrWhite,
       title: 'DESIGN.md 전수 규율 실측 (전 버튼·Display 400·인라인 Hex 0·QR 고대비)',
       detail: `상태색 채움=${badFillBtns.length} · 44px 미달 CTA=${smallPrimaries.length} · 비-Pill=${nonPillPrimaries.length} · Display≠400=${badDisplayTitles.length} · 인라인 Hex=${inlineHexEls.length} · QR 흰배경=${qrWhite}`,
+    });
+
+    // 7. S3 CLI/Model Selector & Prompt/Skill Favorites Check (POL-UI-03)
+    const hasCliModel = !!document.querySelector('[data-audit-cli-model]') && !!document.querySelector('[data-s3-cli="agy (Spike 대기)"]')?.disabled;
+    const hasFavBar = !!document.querySelector('[data-audit-favorites-bar]') && document.querySelectorAll('.s3-fav-chip').length >= 3;
+    checks.push({
+      ok: hasCliModel && hasFavBar,
+      title: 'S3 대화창 CLI·모델 선택 & 즐겨찾기 바 (POL-UI-03)',
+      detail: `CLI/모델 선택기(미검증 agy 잠금)=${hasCliModel} · 즐겨찾기 프롬프트·스킬 삽입 바=${hasFavBar}`,
     });
 
     const passed = checks.filter(c => c.ok).length;

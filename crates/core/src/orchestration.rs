@@ -395,26 +395,30 @@ pub fn evaluate_agent_action(profile: &AgentProfile, tool: &str, input: &Value, 
     }
 }
 
-fn origin_matches(pattern: &str, origin: &str) -> bool {
-    let pat = pattern.to_ascii_lowercase();
-    let orig = origin.to_ascii_lowercase();
-    if pat == orig {
-        return true;
-    }
-    if let Some((scheme, suffix)) = pat.split_once("://*.") {
-        let prefix = format!("{scheme}://");
-        let dot_suffix = format!(".{suffix}");
-        if let Some(rest) = orig.strip_prefix(&prefix)
-            && let Some(sub) = rest.strip_suffix(&dot_suffix)
-        {
-            return !sub.is_empty() && !sub.contains(['/', '?', '#', '@', ' ']);
-        }
-    }
-    false
-}
-
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Exact origin match, or safe single-label subdomain wildcard (`https://*.tistory.com`).
+fn origin_matches(pattern: &str, origin: &str) -> bool {
+    if pattern.eq_ignore_ascii_case(origin) {
+        return true;
+    }
+    let Some((pat_scheme, pat_rest)) = pattern.split_once("://*.") else {
+        return false;
+    };
+    let Some((orig_scheme, orig_host)) = origin.split_once("://") else {
+        return false;
+    };
+    if !pat_scheme.eq_ignore_ascii_case(orig_scheme) {
+        return false;
+    }
+    let suffix = format!(".{}", pat_rest.to_ascii_lowercase());
+    let orig_lower = orig_host.to_ascii_lowercase();
+    let Some(sub) = orig_lower.strip_suffix(&suffix) else {
+        return false;
+    };
+    !sub.is_empty() && sub.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 fn model(primary_tier: ModelTier, hint: &str, fallback_tier: ModelTier, max_escalations: u8) -> ModelAssignment {
