@@ -270,3 +270,246 @@ async fn artifacts_are_confined_to_the_session_workspace() {
         assert!(matches!(read(bad.clone()).await, QueryResult::Error { .. }), "{bad:?}");
     }
 }
+
+async fn send_cmd_collect(ws: &mut Ws, cmd: Command, seen_events: &mut Vec<HostMsg>) -> Outcome {
+    let cmd_id = Uuid::now_v7();
+    send(ws, &ClientMsg::Command { cmd_id, cmd }).await;
+    loop {
+        match recv(ws).await {
+            HostMsg::CommandResult { cmd_id: id, outcome } if id == cmd_id => return outcome,
+            m @ (HostMsg::Event(_) | HostMsg::Delta { .. }) => seen_events.push(m),
+            _ => {}
+        }
+    }
+}
+
+async fn send_query_collect(ws: &mut Ws, query: Query, seen_events: &mut Vec<HostMsg>) -> QueryResult {
+    let query_id = Uuid::now_v7();
+    send(ws, &ClientMsg::Query { query_id, query }).await;
+    loop {
+        match recv(ws).await {
+            HostMsg::QueryResult { query_id: id, result } if id == query_id => return result,
+            m @ (HostMsg::Event(_) | HostMsg::Delta { .. }) => seen_events.push(m),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn device_role_command_and_query_scoped_to_owner_device() {
+    let dir = std::env::temp_dir().join(format!("pao-ws-iso-{}", Uuid::now_v7()));
+    let data_dir = dir.join("data");
+    let owner_ws = dir.join("owner-ws");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&owner_ws).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let data_dir = dir.join("data");
+    let owner_ws = dir.join("owner-ws");
+
+    let pair = |name: &str| {
+        let code = pao_host::devices::new_pairing_code(&data_dir).unwrap();
+        let pub_key = pao_e2e::generate().public;
+        let hello = pao_e2e::DeviceHello { pair_code: Some(code), device_name: name.into() };
+        pao_host::devices::authorize(&data_dir, &pub_key, &hello).unwrap()
+    };
+    let dev_a = pair("Device A");
+    let dev_b = pair("Device B");
+
+    pao_vault::Registry::new(&data_dir)
+        .upsert(pao_vault::Account {
+            id: "owner-private".into(),
+            service: "Naver".into(),
+            alias: "owner".into(),
+            purpose: "blog".into(),
+            allowed_origins: vec!["https://blog.naver.com".into()],
+            username: "owner".into(),
+        })
+        .unwrap();
+
+    let engine = Engine::spawn(Config::new(data_dir.clone()), pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let sessions: pao_host::server::DeviceSessions = Default::default();
+    {
+        let mut guard = sessions.write().unwrap();
+        guard.insert("tok-a".into(), pao_host::server::DeviceIdentity { id: dev_a.id.clone(), name: dev_a.name });
+        guard.insert("tok-b".into(), pao_host::server::DeviceIdentity { id: dev_b.id.clone(), name: dev_b.name });
+    }
+    let gw = pao_host::server::Gateway::local(engine, "owner-secret".into(), data_dir.clone());
+    tokio::spawn(pao_host::server::serve_with_sessions(listener, gw, sessions));
+
+    let (mut ws_owner, _) = connect(&url, "owner-secret", PROTOCOL_VERSION, Some(0)).await;
+    let (mut ws_a, _) = connect(&url, "tok-a", PROTOCOL_VERSION, Some(0)).await;
+    let (mut ws_b, _) = connect(&url, "tok-b", PROTOCOL_VERSION, Some(0)).await;
+    let (mut owner_ev, mut a_ev, mut b_ev) = (vec![], vec![], vec![]);
+
+    // 1. Device A cannot trigger global EmergencyStop.
+    assert!(matches!(
+        send_cmd_collect(&mut ws_a, Command::EmergencyStop, &mut a_ev).await,
+        Outcome::Err { code: ErrorCode::Unauthorized, .. }
+    ));
+
+    // 2. Device A cannot create a session on arbitrary external host paths or another device's dir.
+    for forbidden_ws in [owner_ws.clone(), PathBuf::from("/etc"), data_dir.join("device-workspaces").join(&dev_b.id)] {
+        let out = send_cmd_collect(
+            &mut ws_a,
+            Command::CreateSession { agent: AgentKind::Mock, model: None, workspace: forbidden_ws.clone() },
+            &mut a_ev,
+        )
+        .await;
+        assert!(matches!(out, Outcome::Err { code: ErrorCode::Unauthorized, .. }), "{forbidden_ws:?}: {out:?}");
+    }
+
+    // 3. Device A creates a session using the default/isolated workspace and runs a message.
+    let Outcome::Ok { session_id: Some(sess_a), .. } = send_cmd_collect(
+        &mut ws_a,
+        Command::CreateSession { agent: AgentKind::Mock, model: None, workspace: PathBuf::new() },
+        &mut a_ev,
+    )
+    .await
+    else {
+        panic!("Device A session creation should succeed");
+    };
+    let expected_ws_a = data_dir.join("device-workspaces").join(&dev_a.id).canonicalize().unwrap();
+    let artifact_file = expected_ws_a.join("report.md");
+    std::fs::write(&artifact_file, "device-a-artifact").unwrap();
+
+    let msg_a = Command::SendMessage { session_id: sess_a, text: "hello A".into() };
+    assert!(matches!(send_cmd_collect(&mut ws_a, msg_a, &mut a_ev).await, Outcome::Ok { task_id: Some(_), .. }));
+    while !a_ev.iter().any(|m| {
+        matches!(
+            m,
+            HostMsg::Event(Event {
+                session_id,
+                body: EventBody::TaskStateChanged { state: TaskState::Completed },
+                ..
+            }) if *session_id == sess_a
+        )
+    }) {
+        a_ev.push(recv(&mut ws_a).await);
+    }
+
+    let read_report = Query::ReadArtifact { session_id: sess_a, path: "report.md".into() };
+    match send_query_collect(&mut ws_a, read_report.clone(), &mut a_ev).await {
+        QueryResult::Artifact { artifact } => assert_eq!(artifact.text.as_deref(), Some("device-a-artifact")),
+        other => panic!("expected artifact for Device A, got {other:?}"),
+    }
+
+    // 4. Device B is rejected from controlling or reading Device A's session and receives no events.
+    for forbidden_cmd in [
+        Command::SendMessage { session_id: sess_a, text: "intrude".into() },
+        Command::SetModel { session_id: sess_a, model: Some("haiku".into()) },
+        Command::DeleteArtifact { session_id: sess_a, path: "report.md".into() },
+        Command::CloseSession { session_id: sess_a },
+    ] {
+        let out = send_cmd_collect(&mut ws_b, forbidden_cmd, &mut b_ev).await;
+        assert!(matches!(out, Outcome::Err { code: ErrorCode::Unauthorized, .. }), "{out:?}");
+    }
+    assert!(artifact_file.exists(), "Device B must not delete Device A's artifact");
+    let read_b = send_query_collect(&mut ws_b, read_report.clone(), &mut b_ev).await;
+    assert!(matches!(read_b, QueryResult::Error { .. }));
+
+    // Flush live loop on ws_b via Ping -> Pong and verify zero leaked events; check backlog replay too.
+    send(&mut ws_b, &ClientMsg::Ping).await;
+    loop {
+        match recv(&mut ws_b).await {
+            HostMsg::Pong => break,
+            m @ (HostMsg::Event(_) | HostMsg::Delta { .. }) => b_ev.push(m),
+            _ => {}
+        }
+    }
+    assert!(b_ev.is_empty(), "Device B must not receive Device A live events: {b_ev:?}");
+
+    let (mut ws_b_replay, _) = connect(&url, "tok-b", PROTOCOL_VERSION, Some(0)).await;
+    send(&mut ws_b_replay, &ClientMsg::Ping).await;
+    assert_eq!(recv(&mut ws_b_replay).await, HostMsg::Pong, "Device B backlog must exclude Device A events");
+
+    // 5. Device A cannot self-approve Bash; Owner can approve it.
+    let tool_cmd = Command::SendMessage { session_id: sess_a, text: "tool ls".into() };
+    assert!(matches!(send_cmd_collect(&mut ws_a, tool_cmd, &mut a_ev).await, Outcome::Ok { .. }));
+    let req = loop {
+        let m = recv(&mut ws_a).await;
+        if let HostMsg::Event(Event { body: EventBody::ApprovalRequested(r), .. }) = m {
+            break r;
+        }
+        a_ev.push(m);
+    };
+    assert!(matches!(
+        send_cmd_collect(
+            &mut ws_a,
+            Command::RespondApproval {
+                approval_id: req.approval_id,
+                action_hash: req.action_hash.clone(),
+                response: ApprovalResponse::ApproveOnce,
+            },
+            &mut a_ev,
+        )
+        .await,
+        Outcome::Err { code: ErrorCode::Unauthorized, .. }
+    ));
+    assert!(matches!(
+        send_cmd_collect(
+            &mut ws_owner,
+            Command::RespondApproval {
+                approval_id: req.approval_id,
+                action_hash: req.action_hash,
+                response: ApprovalResponse::ApproveOnce,
+            },
+            &mut owner_ev,
+        )
+        .await,
+        Outcome::Ok { .. }
+    ));
+
+    // 6. Query::Devices, Query::Accounts, and Query::Stats are scoped per principal; Owner sees & controls all.
+    match send_query_collect(&mut ws_a, Query::Devices, &mut a_ev).await {
+        QueryResult::Devices { devices } => {
+            assert_eq!(devices.len(), 1);
+            assert_eq!(devices[0].id, dev_a.id);
+        }
+        other => panic!("expected Device A only, got {other:?}"),
+    }
+    match send_query_collect(&mut ws_b, Query::Devices, &mut b_ev).await {
+        QueryResult::Devices { devices } => {
+            assert_eq!(devices.len(), 1);
+            assert_eq!(devices[0].id, dev_b.id);
+        }
+        other => panic!("expected Device B only, got {other:?}"),
+    }
+    let accounts_a = send_query_collect(&mut ws_a, Query::Accounts, &mut a_ev).await;
+    assert_eq!(accounts_a, QueryResult::Accounts { accounts: vec![] });
+    match send_query_collect(&mut ws_b, Query::Stats, &mut b_ev).await {
+        QueryResult::Stats { stats } => assert_eq!(stats.tasks, 0),
+        other => panic!("expected empty stats for Device B, got {other:?}"),
+    }
+    match send_query_collect(&mut ws_a, Query::Stats, &mut a_ev).await {
+        QueryResult::Stats { stats } => assert_eq!(stats.tasks, 2),
+        other => panic!("expected 2 tasks for Device A, got {other:?}"),
+    }
+
+    match send_query_collect(&mut ws_owner, Query::Devices, &mut owner_ev).await {
+        QueryResult::Devices { devices } => assert_eq!(devices.len(), 2),
+        other => panic!("expected 2 devices for Owner, got {other:?}"),
+    }
+    match send_query_collect(&mut ws_owner, Query::Accounts, &mut owner_ev).await {
+        QueryResult::Accounts { accounts } => assert_eq!(accounts.len(), 1),
+        other => panic!("expected 1 account for Owner, got {other:?}"),
+    }
+    assert!(matches!(
+        send_cmd_collect(
+            &mut ws_owner,
+            Command::CreateSession { agent: AgentKind::Mock, model: None, workspace: owner_ws },
+            &mut owner_ev,
+        )
+        .await,
+        Outcome::Ok { session_id: Some(_), .. }
+    ));
+    let owner_art = send_query_collect(&mut ws_owner, read_report, &mut owner_ev).await;
+    assert!(matches!(owner_art, QueryResult::Artifact { .. }));
+    let close_out = send_cmd_collect(&mut ws_owner, Command::CloseSession { session_id: sess_a }, &mut owner_ev).await;
+    assert!(matches!(close_out, Outcome::Ok { session_id: Some(s), .. } if s == sess_a));
+    let stop_out = send_cmd_collect(&mut ws_owner, Command::EmergencyStop, &mut owner_ev).await;
+    assert!(matches!(stop_out, Outcome::Ok { .. }));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

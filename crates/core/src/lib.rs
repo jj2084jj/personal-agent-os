@@ -7,7 +7,8 @@ use pao_protocol::{ApprovalId, ApprovalRequest, Risk, TaskId, TaskState, Workflo
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 
 /// See the transition table in docs/ARCHITECTURE.md §3.
 pub fn can_transition(from: &TaskState, to: &TaskState) -> bool {
@@ -79,8 +80,7 @@ pub fn is_always_ask(tool: &str) -> bool {
 
 pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
     let raw = input.to_string();
-    let host_dir = ctx.host_data_dir.to_string_lossy();
-    if !host_dir.is_empty() && raw.contains(host_dir.as_ref()) {
+    if touches_host_data_dir(&raw, ctx.host_data_dir, ctx.workspace) {
         return Decision::Deny("touches host data dir".into());
     }
     if let Some(f) = DENY_FRAGMENTS.iter().find(|f| raw.contains(*f)) {
@@ -113,15 +113,117 @@ pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
     })
 }
 
+fn touches_host_data_dir(raw: &str, host_data_dir: &Path, workspace: &Path) -> bool {
+    let host_dir = host_data_dir.to_string_lossy();
+    if host_dir.is_empty() || !raw.contains(host_dir.as_ref()) {
+        return false;
+    }
+    let dev_root = host_data_dir.join("device-workspaces");
+    let is_device_ws = workspace
+        .strip_prefix(&dev_root)
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .is_some_and(|c| matches!(c, Component::Normal(_)));
+    if !is_device_ws || raw.contains("..") {
+        return true;
+    }
+    let ws = workspace.to_string_lossy();
+    strip_exact_path_prefix(raw, ws.as_ref()).contains(host_dir.as_ref())
+}
+
+fn strip_exact_path_prefix(raw: &str, prefix: &str) -> String {
+    if prefix.is_empty() {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find(prefix) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + prefix.len()..];
+        let boundary = after.is_empty() || after.starts_with(['/', '\\', '"']);
+        if !boundary {
+            out.push_str(prefix);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn has_parent_dir(p: &Path) -> bool {
+    p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn resolve_with_existing_ancestor(target: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = target.canonicalize() {
+        return Some(canon);
+    }
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = target;
+    loop {
+        match std::fs::symlink_metadata(cur) {
+            Ok(_) => {
+                let mut resolved = cur.canonicalize().ok()?;
+                for seg in tail.into_iter().rev() {
+                    resolved.push(seg);
+                }
+                return Some(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tail.push(cur.file_name()?.to_os_string());
+                cur = cur.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Checks that `target` contains no `..` components and resolves (via `canonicalize` on itself
+/// or its deepest existing ancestor directory) inside `canon_dir`.
+pub fn resolves_inside_dir(target: &Path, canon_dir: &Path) -> bool {
+    !has_parent_dir(target) && resolve_with_existing_ancestor(target).is_some_and(|r| r.starts_with(canon_dir))
+}
+
+fn path_stays_inside_workspace(p: &Path, workspace: &Path) -> bool {
+    if has_parent_dir(p) {
+        return false;
+    }
+    let abs = if p.is_absolute() { p.to_path_buf() } else { workspace.join(p) };
+    if has_parent_dir(&abs) {
+        return false;
+    }
+    match std::fs::symlink_metadata(workspace) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => abs.starts_with(workspace),
+        Err(_) => false,
+        Ok(_) => {
+            let Ok(canon_ws) = workspace.canonicalize() else {
+                return false;
+            };
+            if !abs.starts_with(workspace) && !abs.starts_with(&canon_ws) {
+                return false;
+            }
+            resolves_inside_dir(&abs, &canon_ws)
+        }
+    }
+}
+
 /// True when every path argument of a read tool stays inside `workspace`
-/// (no path = the cwd, which is the workspace). Lexical check: `..` is refused
-/// rather than resolved; symlinks out of the workspace are the sandbox's job.
+/// (no path = the cwd, which is the workspace). Lexical `..` is refused, and when
+/// `workspace` exists on disk, symlinks escaping `workspace` are rejected (`T3`, `T20`).
 fn reads_inside(input: &Value, workspace: &Path) -> bool {
-    ["file_path", "path", "notebook_path"].iter().filter_map(|k| input.get(*k).and_then(Value::as_str)).all(|p| {
-        let p = Path::new(p);
-        let abs = if p.is_absolute() { p.to_path_buf() } else { workspace.join(p) };
-        !abs.components().any(|c| matches!(c, std::path::Component::ParentDir)) && abs.starts_with(workspace)
-    }) && !workspace.as_os_str().is_empty()
+    if workspace.as_os_str().is_empty() || has_parent_dir(workspace) {
+        return false;
+    }
+    match std::fs::symlink_metadata(workspace) {
+        Ok(_) if workspace.canonicalize().is_ok_and(|p| p.is_dir()) => {}
+        Ok(_) => return false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    ["file_path", "path", "notebook_path"]
+        .iter()
+        .filter_map(|k| input.get(*k).and_then(Value::as_str))
+        .all(|p| path_stays_inside_workspace(Path::new(p), workspace))
 }
 
 pub fn action_hash(approval_id: ApprovalId, task_id: TaskId, tool: &str, input: &Value) -> String {
@@ -403,6 +505,41 @@ mod tests {
         }
         // Writes are never auto-allowed, even inside.
         assert!(matches!(ctx_eval("Write", json!({"file_path": "/Users/me/proj/a"}), &[]), Decision::Ask(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_inside_blocks_symlink_escape() {
+        let root = std::env::temp_dir().join(format!("pao-core-symlink-{}", Uuid::now_v7()));
+        let ws = root.join("ws");
+        let outside_dir = root.join("outside_dir");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(ws.join("inside.txt"), "safe").unwrap();
+        let outside_file = root.join("outside.txt");
+        std::fs::write(&outside_file, "secret").unwrap();
+
+        std::os::unix::fs::symlink(&outside_file, ws.join("escape.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, ws.join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing.txt"), ws.join("dangling.txt")).unwrap();
+        std::os::unix::fs::symlink(ws.join("inside.txt"), ws.join("internal_link.txt")).unwrap();
+
+        assert!(reads_inside(&json!({"file_path": "inside.txt"}), &ws));
+        assert!(reads_inside(&json!({"file_path": "sub/not_created_yet.txt"}), &ws));
+        assert!(reads_inside(&json!({"file_path": "internal_link.txt"}), &ws));
+
+        assert!(!reads_inside(&json!({"file_path": "escape.txt"}), &ws));
+        assert!(!reads_inside(&json!({"file_path": ws.join("escape.txt")}), &ws));
+        assert!(!reads_inside(&json!({"path": "escape_dir/future.txt"}), &ws));
+        assert!(!reads_inside(&json!({"notebook_path": "dangling.txt"}), &ws));
+
+        let none = HashSet::new();
+        let host_dir = root.join("data");
+        let ctx = PolicyCtx { host_data_dir: &host_dir, workspace: &ws, session_allowed: &none, skill_tools: None };
+        assert_eq!(evaluate("Read", &json!({"file_path": "escape.txt"}), &ctx), Decision::Ask(Risk::Low));
+        assert!(matches!(evaluate("Read", &json!({"file_path": "inside.txt"}), &ctx), Decision::Allow(_)));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
