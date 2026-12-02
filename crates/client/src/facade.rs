@@ -89,6 +89,7 @@ pub enum DispatchAck {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FacadeError {
     Disconnected,
+    OfflineApprovalForbidden,
     NoActiveSession,
     EmptyMessage,
     NoRunningTask,
@@ -98,6 +99,7 @@ impl fmt::Display for FacadeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Disconnected => write!(f, "host connection is not available"),
+            Self::OfflineApprovalForbidden => write!(f, "approvals cannot be queued while offline"),
             Self::NoActiveSession => write!(f, "no session is currently selected"),
             Self::EmptyMessage => write!(f, "message text cannot be empty"),
             Self::NoRunningTask => write!(f, "active session has no running task to cancel"),
@@ -251,6 +253,9 @@ impl<T: CommandTransport> AppFacade<T> {
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::RespondApproval { approval_id, action_hash, response } => {
+                if !self.state.connected {
+                    return Err(FacadeError::OfflineApprovalForbidden);
+                }
                 let id = self.send_cmd(Command::RespondApproval { approval_id, action_hash, response })?;
                 Ok(DispatchAck::CommandSent(id))
             }
@@ -520,5 +525,21 @@ mod tests {
         // Closing s1 automatically shifts selection to s2.
         app.on_event(&host_ev(4, s1, None, EventBody::SessionClosed));
         assert_eq!(app.snapshot().active_session.map(|s| s.summary.id), Some(s2));
+    }
+
+    #[test]
+    fn facade_forbids_offline_approval_queueing() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        let intent = AppIntent::RespondApproval {
+            approval_id: Uuid::now_v7(),
+            action_hash: "h".into(),
+            response: ApprovalResponse::ApproveOnce,
+        };
+        // Disconnected state must fail closed and never enqueue an approval command.
+        assert_eq!(app.dispatch(intent.clone()), Err(FacadeError::OfflineApprovalForbidden));
+        assert!(app.transport.as_ref().unwrap().commands.borrow().is_empty());
+
+        app.on_event(&ClientEvent::Connected);
+        assert!(matches!(app.dispatch(intent), Ok(DispatchAck::CommandSent(_))));
     }
 }

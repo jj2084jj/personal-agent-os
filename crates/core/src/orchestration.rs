@@ -98,6 +98,8 @@ impl CapabilityScope {
     }
 
     /// Checks whether a target URL or origin belongs to `allowed_origins` (when configured).
+    /// Supports exact origin match (`https://blog.naver.com`) and strict wildcard subdomain
+    /// patterns (`https://*.tistory.com` — never matches `https://evil-tistory.com` or `http://`).
     pub fn permits_origin(&self, target: &str) -> Result<(), String> {
         if self.allowed_origins.is_empty() {
             return Ok(());
@@ -332,9 +334,26 @@ const SIDE_EFFECT_TOOLS: &[&str] = &[
     "mcp__pao__browser_fill",
     "mcp__pao__browser_press",
     "mcp__pao__browser_login",
+    "mcp__pao__browser_resume",
     "mcp__pao__blog_draft_save",
     "mcp__pao__blog_publish",
 ];
+
+/// Tools that interact with an external web channel and therefore MUST supply a valid
+/// `url` or `origin` whenever the agent has a non-empty `allowed_origins` boundary.
+fn requires_origin_check(tool: &str) -> bool {
+    matches!(
+        tool,
+        "mcp__pao__browser_goto"
+            | "mcp__pao__browser_click"
+            | "mcp__pao__browser_fill"
+            | "mcp__pao__browser_press"
+            | "mcp__pao__browser_login"
+            | "mcp__pao__blog_draft_save"
+            | "mcp__pao__blog_draft_read"
+            | "mcp__pao__blog_publish"
+    )
+}
 
 /// Decorator around `crate::evaluate`: enforces the agent's fixed `CapabilityScope`
 /// ceiling first (so dynamically loading another skill can never widen a role) and
@@ -348,16 +367,27 @@ pub fn evaluate_agent_action(profile: &AgentProfile, tool: &str, input: &Value, 
         return Decision::Deny(format!("agent `{}` is read-only", profile.id));
     }
 
-    if let Some(target) = input.get("url").or_else(|| input.get("origin")).and_then(Value::as_str)
-        && let Err(reason) = profile.capabilities.permits_origin(target)
-    {
-        return Decision::Deny(reason);
+    if !profile.capabilities.allowed_origins.is_empty() {
+        match input.get("url").or_else(|| input.get("origin")).and_then(Value::as_str) {
+            Some(target) => {
+                if let Err(reason) = profile.capabilities.permits_origin(target) {
+                    return Decision::Deny(reason);
+                }
+            }
+            None if requires_origin_check(tool) => {
+                return Decision::Deny(format!(
+                    "tool `{tool}` requires an explicit `url` or `origin` within agent allowed_origins"
+                ));
+            }
+            None => {}
+        }
     }
 
     let base = crate::evaluate(tool, input, ctx);
     match base {
         Decision::Allow(_)
-            if profile.capabilities.requires_owner_approval_for_side_effects && SIDE_EFFECT_TOOLS.contains(&tool) =>
+            if (profile.capabilities.requires_owner_approval_for_side_effects && SIDE_EFFECT_TOOLS.contains(&tool))
+                || crate::is_always_ask(tool) =>
         {
             Decision::Ask(Risk::High)
         }
@@ -978,9 +1008,22 @@ mod tests {
             Decision::Deny(_)
         ));
 
-        // 3. Channel editor cannot run Bash or arbitrary origin, and publish ALWAYS requires approval
-        //    even if session_allowed somehow contained it.
+        // 3. Channel editor cannot run Bash, missing origin, or arbitrary origin, and publish/resume
+        //    ALWAYS require one-time approval even if session_allowed somehow contained them.
         assert!(matches!(evaluate_agent_action(editor, "Bash", &json!({"command": "ls"}), &ctx), Decision::Deny(_)));
+        assert!(matches!(
+            evaluate_agent_action(editor, "mcp__pao__blog_draft_save", &json!({}), &ctx),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            evaluate_agent_action(
+                editor,
+                "mcp__pao__blog_draft_save",
+                &json!({"origin": "https://evil-tistory.com"}),
+                &ctx
+            ),
+            Decision::Deny(_)
+        ));
         assert!(matches!(
             evaluate_agent_action(editor, "mcp__pao__blog_draft_save", &json!({"origin": "https://evil.com"}), &ctx),
             Decision::Deny(_)
@@ -988,10 +1031,25 @@ mod tests {
         assert_eq!(
             evaluate_agent_action(
                 editor,
+                "mcp__pao__blog_draft_save",
+                &json!({"origin": "https://myblog.tistory.com", "revision_id": "rev-1"}),
+                &ctx,
+            ),
+            Decision::Ask(Risk::Medium)
+        );
+        assert_eq!(
+            evaluate_agent_action(
+                editor,
                 "mcp__pao__blog_publish",
                 &json!({"origin": "https://blog.naver.com", "revision_id": "rev-1"}),
                 &ctx,
             ),
+            Decision::Ask(Risk::High)
+        );
+        let mut resume_allowed = session_allowed.clone();
+        resume_allowed.insert("mcp__pao__browser_resume".to_string());
+        assert_eq!(
+            evaluate_agent_action(editor, "mcp__pao__browser_resume", &json!({}), &policy_ctx(&resume_allowed)),
             Decision::Ask(Risk::High)
         );
 

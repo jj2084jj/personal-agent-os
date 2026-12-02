@@ -153,7 +153,15 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
                 if matches!(m, Message::Ping(_) | Message::Pong(_)) { continue }
                 let reply = match parse(m) {
                     Some(ClientMsg::Command { cmd_id, cmd }) => {
-                        HostMsg::CommandResult { cmd_id, outcome: ctx.gateway.engine.command(cmd_id, cmd).await }
+                        let outcome = if matches!(cmd, Command::EmergencyStop) && role != Role::Owner {
+                            Outcome::Err {
+                                code: ErrorCode::Unauthorized,
+                                message: "only the Mac owner can trigger global emergency stop".into(),
+                            }
+                        } else {
+                            ctx.gateway.engine.command(cmd_id, cmd).await
+                        };
+                        HostMsg::CommandResult { cmd_id, outcome }
                     }
                     Some(ClientMsg::Query { query_id, query }) => {
                         HostMsg::QueryResult { query_id, result: query_result(&ctx.gateway, &role, query).await }

@@ -61,14 +61,70 @@ pub fn untrusted(text: &str) -> String {
     )
 }
 
-/// Only http(s) navigation; no file:, javascript:, chrome:, data: …
+/// Only public http(s) navigation; blocks file:/javascript:/data: AND loopback/private/metadata SSRF targets.
 pub fn check_url(url: &str) -> Result<(), String> {
-    let lower = url.trim().to_ascii_lowercase();
-    if (lower.starts_with("https://") || lower.starts_with("http://")) && !lower.contains(char::is_whitespace) {
-        Ok(())
-    } else {
-        Err(format!("only http(s) URLs are allowed: {url}"))
+    let allow_loopback = std::env::var("PAO_ALLOW_LOOPBACK_BROWSER").ok().as_deref() == Some("1");
+    check_url_with_policy(url, allow_loopback)
+}
+
+/// Validates http(s) URL and rejects RFC1918/link-local/metadata/unspecified SSRF hosts
+/// (plus loopback unless `allow_loopback` is explicitly opted in for local test harnesses).
+pub fn check_url_with_policy(url: &str, allow_loopback: bool) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.contains(char::is_whitespace) {
+        return Err(format!("only http(s) URLs are allowed: {url}"));
     }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .ok_or_else(|| format!("only http(s) URLs are allowed: {url}"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("invalid URL authority: {url}"));
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(format!("missing URL host: {url}"));
+    }
+    if host == "metadata.google.internal" || host.ends_with(".local") || host.ends_with(".internal") {
+        return Err(format!("blocked private/metadata host: {host}"));
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        if allow_loopback {
+            return Ok(());
+        }
+        return Err(format!("blocked loopback host: {host}"));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() && allow_loopback {
+            return Ok(());
+        }
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if blocked {
+            return Err(format!("blocked loopback/private/link-local IP: {ip}"));
+        }
+    }
+    Ok(())
 }
 
 impl Browser {
@@ -236,11 +292,29 @@ mod tests {
 
     #[test]
     fn url_allowlist() {
-        assert!(check_url("https://example.com/a?b=1").is_ok());
-        for bad in ["file:///etc/passwd", "javascript:alert(1)", "chrome://settings", "data:text/html,x", "https://a b"]
-        {
-            assert!(check_url(bad).is_err(), "{bad}");
+        assert!(check_url_with_policy("https://example.com/a?b=1", false).is_ok());
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "chrome://settings",
+            "data:text/html,x",
+            "https://a b",
+            "http://127.0.0.1:7878/ws",
+            "http://localhost:8080/",
+            "http://[::1]:7878/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/admin",
+            "http://192.168.1.1/",
+            "http://172.16.0.1/",
+            "http://100.64.0.1/",
+            "http://metadata.google.internal/",
+            "https://user@example.com/",
+        ] {
+            assert!(check_url_with_policy(bad, false).is_err(), "{bad}");
         }
+        assert!(check_url_with_policy("http://127.0.0.1:12345/", true).is_ok());
+        assert!(check_url_with_policy("http://169.254.169.254/latest/meta-data/", true).is_err());
+        assert!(check_url_with_policy("http://192.168.1.10/", true).is_err());
     }
 
     #[test]

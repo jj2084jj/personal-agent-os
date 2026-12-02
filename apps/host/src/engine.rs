@@ -337,6 +337,12 @@ impl Engine {
                     }
                     Ok(()) => {}
                 }
+                if matches!(response, ApprovalResponse::ApproveForSession) && pao_core::is_always_ask(&p.req.tool) {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        format!("{} requires one-time approval and cannot be approved for session", p.req.tool),
+                    ));
+                }
                 let (allow, resolution) = match response {
                     ApprovalResponse::ApproveOnce => (true, Resolution::Approved),
                     ApprovalResponse::ApproveForSession => (true, Resolution::ApprovedForSession),

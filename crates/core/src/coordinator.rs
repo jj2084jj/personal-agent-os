@@ -139,6 +139,7 @@ pub struct CoordinatorRun {
     pub max_gate_rounds: u8,
     pub root_budget_usd: f64,
     pub spent_usd: f64,
+    reserved_usd: BTreeMap<String, f64>,
     tasks: BTreeMap<String, RunTask>,
 }
 
@@ -164,8 +165,19 @@ impl CoordinatorRun {
             max_gate_rounds,
             root_budget_usd,
             spent_usd: 0.0,
+            reserved_usd: BTreeMap::new(),
             tasks: BTreeMap::new(),
         })
+    }
+
+    /// Total USD currently reserved by in-flight (Dispatched / Blocked) tasks.
+    pub fn total_reserved_usd(&self) -> f64 {
+        self.reserved_usd.values().sum()
+    }
+
+    /// Remaining unallocated USD headroom under `root_budget_usd`.
+    pub fn available_budget_usd(&self) -> f64 {
+        (self.root_budget_usd - self.spent_usd - self.total_reserved_usd()).max(0.0)
     }
 
     /// Registers a validated task into the run DAG.
@@ -267,15 +279,19 @@ impl CoordinatorRun {
         ready
     }
 
-    /// Transitions an eligible task into `Dispatched` after verifying root budget headroom.
+    /// Transitions an eligible task into `Dispatched` after atomically reserving budget headroom.
     pub fn dispatch(&mut self, task_id: &str, estimated_usd: f64) -> Result<(), CoordinatorError> {
         if !estimated_usd.is_finite() || estimated_usd < 0.0 {
             return Err(CoordinatorError::BudgetExceeded("estimated_usd must be finite and non-negative".into()));
         }
-        if self.spent_usd + estimated_usd > self.root_budget_usd {
+        let committed = self.spent_usd + self.total_reserved_usd();
+        if committed + estimated_usd > self.root_budget_usd {
             return Err(CoordinatorError::BudgetExceeded(format!(
-                "spent ${:.2} + est ${:.2} exceeds root budget ${:.2}",
-                self.spent_usd, estimated_usd, self.root_budget_usd
+                "spent ${:.2} + reserved ${:.2} + est ${:.2} exceeds root budget ${:.2}",
+                self.spent_usd,
+                self.total_reserved_usd(),
+                estimated_usd,
+                self.root_budget_usd
             )));
         }
         let allowed = self.dispatchable_tasks();
@@ -287,6 +303,7 @@ impl CoordinatorRun {
         }
         let task = self.tasks.get_mut(task_id).ok_or_else(|| CoordinatorError::UnknownTask(task_id.into()))?;
         task.status = RunTaskStatus::Dispatched;
+        self.reserved_usd.insert(task_id.to_string(), estimated_usd);
         Ok(())
     }
 
@@ -370,17 +387,36 @@ impl CoordinatorRun {
             }
             task.status = RunTaskStatus::Completed { winner_ref };
         }
+        self.reserved_usd.remove(task_id);
         self.spent_usd += actual_usd;
         self.refresh_ready_states();
         Ok(())
     }
 
-    /// Fails a task and transitively skips every downstream dependent.
+    /// Fails a task with unknown usage (conservatively charges its reserved budget per POL-BUDGET-01)
+    /// and transitively skips every downstream dependent.
     pub fn fail_and_skip_dependents(
         &mut self,
         task_id: &str,
         reason: impl Into<String>,
     ) -> Result<Vec<String>, CoordinatorError> {
+        self.fail_and_skip_dependents_with_cost(task_id, reason, None)
+    }
+
+    /// Fails a task and settles budget: if `actual_usd` is `Some(c)`, releases the reservation
+    /// and charges `c`; if `None` (unknown/crashed), conservatively retains the reserved amount
+    /// as spent so unmeasured failures can never free budget headroom.
+    pub fn fail_and_skip_dependents_with_cost(
+        &mut self,
+        task_id: &str,
+        reason: impl Into<String>,
+        actual_usd: Option<f64>,
+    ) -> Result<Vec<String>, CoordinatorError> {
+        if let Some(c) = actual_usd
+            && (!c.is_finite() || c < 0.0)
+        {
+            return Err(CoordinatorError::BudgetExceeded("actual_usd must be finite and non-negative".into()));
+        }
         let reason = reason.into();
         {
             let task = self.tasks.get_mut(task_id).ok_or_else(|| CoordinatorError::UnknownTask(task_id.into()))?;
@@ -392,6 +428,8 @@ impl CoordinatorRun {
             }
             task.status = RunTaskStatus::Failed { reason: reason.clone() };
         }
+        let reserved = self.reserved_usd.remove(task_id).unwrap_or(0.0);
+        self.spent_usd += actual_usd.unwrap_or(reserved);
         let mut skipped = Vec::new();
         let mut frontier = vec![task_id.to_string()];
         let mut seen: HashSet<String> = HashSet::from([task_id.to_string()]);
@@ -488,15 +526,38 @@ pub struct ImprovementCandidate {
 
 /// Enforces PAO's anti-poisoning invariant: a reflection candidate can **never**
 /// auto-promote itself (unlike unconstrained self-curating loops). Promotion requires:
-/// 1. Non-empty `author_id` whenever targeting `AuthorProfile` or `AuthorRubric`.
-/// 2. Passing an immutable holdout evaluation (`holdout_passed == true`).
-/// 3. Explicit Owner/Author approval (`owner_approved == true`).
+/// 1. Candidate is not already terminal (`ApprovedForPromotion` / `Rejected` / `RolledBack`).
+/// 2. Target and memory layer are coherent (`AuthorRubric` <-> `AuthorProfile`).
+/// 3. Non-empty `author_id` whenever targeting `AuthorProfile` or `AuthorRubric`.
+/// 4. Passing an immutable holdout evaluation (`holdout_passed == true`).
+/// 5. Explicit Owner/Author approval (`owner_approved == true`).
 pub fn promote_candidate(
     candidate: &mut ImprovementCandidate,
     holdout_passed: bool,
     holdout_summary: impl Into<String>,
     owner_approved: bool,
 ) -> Result<&CandidateStatus, OrchestrationError> {
+    if matches!(
+        candidate.status,
+        CandidateStatus::ApprovedForPromotion | CandidateStatus::Rejected { .. } | CandidateStatus::RolledBack { .. }
+    ) {
+        return Err(OrchestrationError::CapabilityViolation(format!(
+            "candidate `{}` is already in terminal status and cannot be re-promoted",
+            candidate.id
+        )));
+    }
+    if candidate.target == ImprovementTarget::AuthorRubric && candidate.memory_layer != MemoryLayer::AuthorProfile {
+        return Err(OrchestrationError::CapabilityViolation(
+            "AuthorRubric candidate must target MemoryLayer::AuthorProfile".into(),
+        ));
+    }
+    if candidate.target == ImprovementTarget::ChannelRecipe
+        && !matches!(candidate.memory_layer, MemoryLayer::SiteMemory | MemoryLayer::ExecutionTrace)
+    {
+        return Err(OrchestrationError::CapabilityViolation(
+            "ChannelRecipe candidate must target SiteMemory or ExecutionTrace".into(),
+        ));
+    }
     if (candidate.memory_layer == MemoryLayer::AuthorProfile || candidate.target == ImprovementTarget::AuthorRubric)
         && candidate.author_id.as_deref().is_none_or(|a| a.trim().is_empty())
     {
@@ -624,12 +685,25 @@ mod tests {
         ));
 
         let mut scoped = ImprovementCandidate { author_id: Some("friend-a".into()), ..unscoped };
-        // Failed holdout blocks promotion even if owner approved.
+        // Failed holdout blocks promotion and moves candidate to terminal Rejected.
+        let mut rejected_cand = scoped.clone();
         assert!(matches!(
-            promote_candidate(&mut scoped, false, "factuality regressed", true),
+            promote_candidate(&mut rejected_cand, false, "factuality regressed", true),
             Err(OrchestrationError::CapabilityViolation(_))
         ));
-        assert!(matches!(scoped.status, CandidateStatus::Rejected { .. }));
+        assert!(matches!(rejected_cand.status, CandidateStatus::Rejected { .. }));
+        // Rejected candidate cannot be re-promoted.
+        assert!(matches!(
+            promote_candidate(&mut rejected_cand, true, "retry", true),
+            Err(OrchestrationError::CapabilityViolation(_))
+        ));
+
+        // Mismatched target <-> layer is blocked.
+        let mut bad_layer = ImprovementCandidate { memory_layer: MemoryLayer::ProjectMemory, ..scoped.clone() };
+        assert!(matches!(
+            promote_candidate(&mut bad_layer, true, "ok", true),
+            Err(OrchestrationError::CapabilityViolation(_))
+        ));
 
         // Passed holdout WITHOUT owner approval pauses at HoldoutEvaluated (no auto-overwrite!).
         assert!(matches!(
@@ -638,8 +712,41 @@ mod tests {
         ));
         assert!(matches!(scoped.status, CandidateStatus::HoldoutEvaluated { passed: true, .. }));
 
-        // Only BOTH holdout pass AND owner approval promotes.
+        // Only BOTH holdout pass AND owner approval promotes (once).
         let status = promote_candidate(&mut scoped, true, "pass^3 on holdout", true).unwrap();
         assert_eq!(*status, CandidateStatus::ApprovedForPromotion);
+        assert!(matches!(
+            promote_candidate(&mut scoped, true, "re-promote", true),
+            Err(OrchestrationError::CapabilityViolation(_))
+        ));
+    }
+
+    #[test]
+    fn coordinator_parallel_budget_reservation_and_conservative_failure_settlement() {
+        let reg = AgentRegistry::with_defaults();
+        let mut run = CoordinatorRun::new("run-res", 3, 1, 1.0).unwrap();
+        run.add_task(&reg, "a", "developer", vec![], true, ExecutionStrategy::Single).unwrap();
+        run.add_task(&reg, "b", "developer", vec![], true, ExecutionStrategy::Single).unwrap();
+        run.add_task(&reg, "c", "developer", vec![], true, ExecutionStrategy::Single).unwrap();
+
+        run.dispatch("a", 0.6).unwrap();
+        assert!((run.total_reserved_usd() - 0.6).abs() < 1e-9);
+        assert!((run.available_budget_usd() - 0.4).abs() < 1e-9);
+
+        // Concurrent dispatch exceeding remaining unreserved headroom is rejected.
+        assert!(matches!(run.dispatch("b", 0.5), Err(CoordinatorError::BudgetExceeded(_))));
+        run.dispatch("b", 0.4).unwrap();
+        assert!((run.available_budget_usd()).abs() < 1e-9);
+
+        // Task `a` fails with unknown cost -> conservatively retains its $0.60 reservation as spent.
+        run.fail_and_skip_dependents("a", "crashed").unwrap();
+        assert!((run.spent_usd - 0.6).abs() < 1e-9);
+        assert!((run.total_reserved_usd() - 0.4).abs() < 1e-9);
+
+        // Task `b` completes costing only $0.10 -> releases $0.30 headroom for `c`.
+        run.complete("b", 0.1, None).unwrap();
+        assert!((run.spent_usd - 0.7).abs() < 1e-9);
+        assert!((run.available_budget_usd() - 0.3).abs() < 1e-9);
+        run.dispatch("c", 0.3).unwrap();
     }
 }
