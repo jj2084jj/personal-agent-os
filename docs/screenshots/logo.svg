@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e222a"/>
+      <stop offset="100%" stop-color="#121418"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5b8def"/>
+      <stop offset="100%" stop-color="#3fb950"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="108" height="108" rx="26" fill="url(#bg)" stroke="#363942" stroke-width="2.5"/>
+  <!-- Outer security shield contour -->
+  <path d="M60 22 L90 34 V58 C90 77 77 92 60 99 C43 92 30 77 30 58 V34 Z"
+        fill="none" stroke="url(#accent)" stroke-width="4" stroke-linejoin="round"/>
+  <!-- Inner terminal prompt >_ -->
+  <path d="M46 51 L56 59 L46 67" fill="none" stroke="#e8eaed" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="61" y1="67" x2="74" y2="67" stroke="#3fb950" stroke-width="4.5" stroke-linecap="round"/>
+</svg>
