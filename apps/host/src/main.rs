@@ -59,26 +59,30 @@ async fn main() -> anyhow::Result<()> {
             }
             tracing::info!("pao-host listening on ws://{local}/ws (data: {})", dir.display());
             let relay_url = std::env::var("PAO_RELAY_URL").ok();
-            // Remote devices act with this in-memory token (device role), never the owner's.
-            let device_token = relay_url.as_ref().map(|_| uuid::Uuid::new_v4().simple().to_string());
-            if let (Some(relay_url), Some(device_token)) = (relay_url.clone(), device_token.clone()) {
+            // Remote devices authenticate with per-connection ephemeral tokens bound to
+            // their paired device identity (device role), never the owner's token.
+            let device_sessions: pao_host::server::DeviceSessions = Default::default();
+            if let Some(relay_url) = relay_url.clone() {
                 let host = pao_host::devices::host_keypair().map_err(anyhow::Error::msg)?;
-                tokio::spawn(pao_host::bridge::run(pao_host::bridge::BridgeConfig {
-                    relay_url,
-                    host,
-                    data_dir: dir.clone(),
-                    local_ws: format!("ws://{local}/ws"),
-                    token: device_token,
-                }));
+                tokio::spawn(pao_host::bridge::run_with_sessions(
+                    pao_host::bridge::BridgeConfig {
+                        relay_url,
+                        host,
+                        data_dir: dir.clone(),
+                        local_ws: format!("ws://{local}/ws"),
+                        token: String::new(),
+                    },
+                    Some(device_sessions.clone()),
+                ));
             }
             let gateway = pao_host::server::Gateway {
                 engine,
                 owner_token: token,
-                device_token,
+                device_token: None,
                 data_dir: dir.clone(),
                 relay_url,
             };
-            pao_host::server::serve(listener, gateway).await?;
+            pao_host::server::serve_with_sessions(listener, gateway, device_sessions).await?;
         }
         "repl" => pao_host::client::run(&format!("ws://{addr}/ws"), pao_host::load_or_create_token(&dir)?).await?,
         "mcp" => {

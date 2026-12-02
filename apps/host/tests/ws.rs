@@ -129,15 +129,95 @@ async fn device_role_cannot_pair_or_revoke_but_can_read() {
         }
     };
     assert_eq!(ask("device", Query::Devices).await, QueryResult::Devices { devices: vec![] });
-    assert!(matches!(ask("device", Query::Skills).await, QueryResult::Skills { skills } if skills.len() == 18));
+    match ask("device", Query::Skills).await {
+        QueryResult::Skills { skills } => {
+            assert_eq!(skills.len(), 7);
+            assert!(skills.iter().any(|s| s.id == "naver-blog"));
+            assert!(skills.iter().any(|s| s.id == "blog-evaluator"));
+        }
+        other => panic!("expected skills, got {other:?}"),
+    }
     for q in [Query::CreateInvite, Query::RevokeDevice { id: "x".into() }] {
         assert!(matches!(ask("device", q).await, QueryResult::Error { message } if message.contains("only the Mac")));
+    }
+    let owner_only_mutations = [
+        Query::SaveAccount {
+            account: AccountInfo {
+                id: "acc1".into(),
+                service: "naver".into(),
+                alias: "main".into(),
+                purpose: "blog".into(),
+                allowed_origins: vec!["https://blog.naver.com".into()],
+            },
+            username: "user".into(),
+            password: Some("pw".into()),
+        },
+        Query::DeleteAccount { id: "acc1".into() },
+        Query::InstallSkill { path: PathBuf::from("/tmp/fake-skill") },
+        Query::SetSkillEnabled { id: "naver-blog".into(), enabled: false },
+    ];
+    for q in owner_only_mutations {
+        assert!(
+            matches!(ask("device", q).await, QueryResult::Error { message } if message.contains("only be done on the Mac"))
+        );
     }
     // The owner gets past the role check (and then fails only for lack of a relay).
     assert!(
         matches!(ask("owner", Query::CreateInvite).await, QueryResult::Error { message } if message.contains("no relay"))
     );
     assert!(matches!(ask("owner", Query::Stats).await, QueryResult::Stats { .. }));
+}
+
+#[tokio::test]
+async fn per_device_session_token_authenticates_as_device_until_removed() {
+    let dir = std::env::temp_dir().join(format!("pao-ws-dev-session-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let engine = Engine::spawn(Config::new(dir.join("data")), pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let sessions: pao_host::server::DeviceSessions = Default::default();
+    let gw = pao_host::server::Gateway::local(engine, "owner".into(), dir.join("data"));
+    tokio::spawn(pao_host::server::serve_with_sessions(listener, gw, sessions.clone()));
+
+    let ephemeral = Uuid::new_v4().simple().to_string();
+    sessions
+        .write()
+        .unwrap()
+        .insert(ephemeral.clone(), pao_host::server::DeviceIdentity { id: "dev123".into(), name: "iPhone".into() });
+
+    let ask = async |token: &str, query: Query| -> QueryResult {
+        let (mut ws, first) = connect(&url, token, PROTOCOL_VERSION, Some(u64::MAX)).await;
+        assert!(matches!(first, HostMsg::Welcome { .. }), "{first:?}");
+        send(&mut ws, &ClientMsg::Query { query_id: Uuid::now_v7(), query }).await;
+        loop {
+            if let HostMsg::QueryResult { result, .. } = recv(&mut ws).await {
+                return result;
+            }
+        }
+    };
+
+    assert_eq!(ask(&ephemeral, Query::Devices).await, QueryResult::Devices { devices: vec![] });
+    match ask(&ephemeral, Query::Skills).await {
+        QueryResult::Skills { skills } => {
+            assert_eq!(skills.len(), 7);
+            assert!(skills.iter().any(|s| s.id == "naver-blog"));
+            assert!(skills.iter().any(|s| s.id == "blog-evaluator"));
+        }
+        other => panic!("expected skills, got {other:?}"),
+    }
+    for q in [
+        Query::CreateInvite,
+        Query::RevokeDevice { id: "x".into() },
+        Query::DeleteAccount { id: "acc1".into() },
+        Query::SetSkillEnabled { id: "naver-blog".into(), enabled: false },
+    ] {
+        assert!(matches!(ask(&ephemeral, q).await, QueryResult::Error { message } if message.contains("Mac")));
+    }
+
+    // Once unregistered from DeviceSessions (e.g. connection dropped/revoked), the token is rejected.
+    sessions.write().unwrap().remove(&ephemeral);
+    let (_, reply) = connect(&url, &ephemeral, PROTOCOL_VERSION, None).await;
+    assert!(matches!(reply, HostMsg::Error { code: ErrorCode::Unauthorized, .. }), "{reply:?}");
 }
 
 #[tokio::test]

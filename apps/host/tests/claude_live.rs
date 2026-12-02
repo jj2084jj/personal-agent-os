@@ -137,6 +137,30 @@ async fn approve_all(command: &str) -> (Vec<EventBody>, PathBuf) {
     approve_all_with(command, "").await
 }
 
+async fn approve_until_terminal(
+    engine: &EngineHandle,
+    live: &mut Receiver<HostMsg>,
+    timeout: Duration,
+) -> Vec<EventBody> {
+    let mut seen = vec![];
+    tokio::time::timeout(timeout, async {
+        loop {
+            let HostMsg::Event(e) = live.recv().await.unwrap() else { continue };
+            seen.push(e.body.clone());
+            match e.body {
+                EventBody::ApprovalRequested(r) => {
+                    engine.approve_once(&r).await;
+                }
+                EventBody::TaskStateChanged { state } if state.is_terminal() => return,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    seen
+}
+
 async fn approve_all_with(command: &str, note: &str) -> (Vec<EventBody>, PathBuf) {
     let (engine, mut live, ws) = boot().await;
     let create =
@@ -147,27 +171,7 @@ async fn approve_all_with(command: &str, note: &str) -> (Vec<EventBody>, PathBuf
     let text =
         format!("{note}Use the Bash tool to run exactly this command, unmodified, then report its output: {command}");
     engine.command(Uuid::now_v7(), Command::SendMessage { session_id, text }).await;
-    let mut seen = vec![];
-    tokio::time::timeout(Duration::from_secs(120), async {
-        loop {
-            let HostMsg::Event(e) = live.recv().await.unwrap() else { continue };
-            seen.push(e.body.clone());
-            match e.body {
-                EventBody::ApprovalRequested(r) => {
-                    let respond = Command::RespondApproval {
-                        approval_id: r.approval_id,
-                        action_hash: r.action_hash,
-                        response: ApprovalResponse::ApproveOnce,
-                    };
-                    engine.command(Uuid::now_v7(), respond).await;
-                }
-                EventBody::TaskStateChanged { state } if state.is_terminal() => return,
-                _ => {}
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let seen = approve_until_terminal(&engine, &mut live, Duration::from_secs(120)).await;
     (seen, ws)
 }
 
@@ -256,27 +260,11 @@ async fn claude_logs_in_with_keychain_account_without_seeing_secret() {
          then field \"password\" into \"#pass\". Then click the \"Sign in\" button and tell me the page heading."
     );
     engine.command(Uuid::now_v7(), Command::SendMessage { session_id, text }).await;
-    let mut seen = vec![];
-    tokio::time::timeout(Duration::from_secs(240), async {
-        loop {
-            let HostMsg::Event(e) = live.recv().await.unwrap() else { continue };
-            seen.push(serde_json::to_string(&e.body).unwrap());
-            match e.body {
-                EventBody::ApprovalRequested(r) => {
-                    let respond = Command::RespondApproval {
-                        approval_id: r.approval_id,
-                        action_hash: r.action_hash,
-                        response: ApprovalResponse::ApproveOnce,
-                    };
-                    engine.command(Uuid::now_v7(), respond).await;
-                }
-                EventBody::TaskStateChanged { state } if state.is_terminal() => return,
-                _ => {}
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let seen: Vec<String> = approve_until_terminal(&engine, &mut live, Duration::from_secs(240))
+        .await
+        .iter()
+        .map(|b| serde_json::to_string(b).unwrap())
+        .collect();
     let _ = std::process::Command::new(env!("CARGO_BIN_EXE_pao-host"))
         .args(["account", "remove", "localtest"])
         .env("PAO_HOME", &data)
