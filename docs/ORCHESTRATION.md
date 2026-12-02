@@ -31,7 +31,7 @@ PAO의 오케스트레이션은 **구축 평면(Build Plane)** 과 **런타임 �
 
 ```text
 ================================================================================
-[Plane 1] 구축 오케스트레이션 (Build / Delivery Plane — .agents/)
+[Plane 1] 구축 오케스트레이션 (Build / Delivery Plane — .agents/, 10인 체계)
 ================================================================================
                           ┌──────────────────────────┐
                           │    메인 에이전트: PM      │
@@ -39,32 +39,31 @@ PAO의 오케스트레이션은 **구축 평면(Build Plane)** 과 **런타임 �
                           │  작업 분해 · 게이트 판정  │
                           └────────────┬─────────────┘
                                        │ (단일 계약: registry.json)
-         ┌──────────────┬──────────────┼──────────────┬──────────────┐
-         ▼              ▼              ▼              ▼              ▼
-   ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐
-   │  개발자   │   │  디자인   │   │    QA    │   │   검증    │   │   보안    │
-   │Developer │   │ Designer │   │ Quality  │   │ Verifier │   │ Security │
-   │코드 구현  │   │UI/UX명세 │   │TDD/회귀  │   │빌드/호환 │   │위협/감사 │
-   └──────────┘   └──────────┘   └──────────┘   └──────────┘   └──────────┘
+   ┌───────────────────────────┬───────┴───────┬───────────────────────────┐
+   ▼                           ▼               ▼                           ▼
+[명세 작성 3인]            [구현·디자인 2인]   [품질·검증·보안 3인]        [성찰 1인]
+• policy-writer (POLICY)   • developer        • qa (TDD/Holdout)          • reflector
+• prd-writer (PRD)         • designer         • verifier (읽기 전용)        (읽기 전용,
+• ui-spec-writer (UI_SPEC)   (DESIGN.md)      • security (읽기 전용)         Idle 0회)
 
 ================================================================================
-[Plane 2] 사용자 상호작용 오케스트레이션 (Runtime Plane — crates/core + host)
+[Plane 2] 사용자 상호작용 오케스트레이션 (Runtime Plane — crates/core + host, 6인)
 ================================================================================
-   Desktop / iPhone UI ──(AppIntent / AppSnapshot)──▶ AppFacade (crates/client)
+   Desktop / Mobile UI ──(AppIntent / AppSnapshot)──▶ AppFacade (crates/client)
                                                            │ Direct WS / Noise IK
                                                            ▼
                                             Host Single Actor (apps/host)
                                                            │
                                     AgentRegistry + PolicyFirstRouter (crates/core)
-                                                           │ (권한·예산·모델 할당)
-                       ┌───────────────────────────────────┼──────────────────────────────────┐
-                       ▼                                   ▼                                  ▼
-             ┌──────────────────┐               ┌────────────────────┐              ┌──────────────────┐
-             │ 블로그 글쓰기     │               │ 브라우저 접근       │              │ 이미지 확인       │
-             │ blog-writer      │               │ browser-operator   │              │ image-inspector  │
-             │ (콘텐츠/편집)     │               │ (Ego 고정 템플릿)  │              │ (비전 분석/검증)  │
-             └──────────────────┘               └────────────────────┘              └──────────────────┘
-                       └────────────── (+ 신규 스킬 에이전트 플러그인 확장) ──────────────┘
+                                                           │ (권한 교집합 · 예산 · 모델 할당)
+           ┌───────────────────────────┬───────────────────┴───────────────────┐
+           ▼                           ▼                                       ▼
+ [블로그 4역할 파이프라인]    [범용 웹 자동화]                         [시각 검수]
+ • blog-pm (조율)             • browser-operator                       • image-inspector
+ • blog-writer (작성)           (Ego 고정 템플릿, 일반 웹 작업)           (읽기 전용 비전 QA)
+ • blog-evaluator (평가)
+ • channel-editor (임시저장·재조회·승인 후 발행)
+           └────────────── (+ 신규 스킬 에이전트 플러그인 확장) ──────────────┘
 ```
 
 ---
@@ -81,9 +80,9 @@ PAO의 오케스트레이션은 **구축 평면(Build Plane)** 과 **런타임 �
 | **정책서 작성 (`policy-writer`)** | 규범 문체(`MUST`/`MUST NOT`)·정책 ID(`POL-*`)·Fail-Closed·위협/코드 매트릭스 작성 | `pao-policy-writer` | **오직 `docs/POLICY.md`** (타 파일·셸 변경 금지) | `Reasoning` (`pro`) |
 | **기획서 작성 (`prd-writer`)** | PAO v2.1 + 블로그 플랫폼 통합 PRD, 지인 QR 온보딩, 수직 슬라이스, KPI/Go-No-Go 작성 | `pao-prd-writer` | **오직 `docs/PRD.md`** (타 파일·정책 위반 기능 금지) | `Reasoning` (`pro`) |
 | **화면설계서 작성 (`ui-spec-writer`)** | `AppFacade`(`AppIntent`/`AppSnapshot`) 기반 S1~S7 6대 상태·`DesignTokens`(`DESIGN.md`) 명세 | `design-guide`, `pao-ui-spec-writer` | **오직 `docs/UI_SPEC.md`** (타 파일·비주얼 하드코딩 금지) | `Balanced` (`inherit`) |
-| **개발자 (`developer`)** | Rust 코어/Host/UniFFI 및 iOS·Android 구현, Single 또는 `ParallelFanOut`(isolated branch) 경합 | — | `crates/**`, `apps/**`, `ios/**`, `android/**`, `scripts/**`, `skills/**` | `Coding` (`inherit`) |
+| **개발자 (`developer`)** | Rust 코어/Host/UniFFI 및 iOS·Android 구현, Single 또는 `ParallelFanOut`(isolated branch) 경합 | `pao-developer` 외 4종(`incremental-implementation`, `debugging-and-error-recovery`, `code-simplification`, `code-review-and-quality`) | `crates/**`, `apps/**`, `ios/**`, `android/**`, `scripts/**`, `skills/**` | `Coding` (`inherit`) |
 | **디자인 (`designer`)** | `getdesign.md` MCP → `DESIGN.md` 동기화, `DesignTokens` 구현, iOS/Android/Desktop UI 저결합 유지 | `design-guide`, `pao-ui-spec-writer` | `DESIGN.md`, `docs/**`, `crates/ui/**`, `ios/**`, `android/**` | `Balanced` (`inherit`) |
-| **QA (`qa`)** | 실패 테스트(TDD), 동시 승인·크래시·비용 회귀, 보류 시험 세트(holdout) 관리 | — | `crates/**/tests/**`, `apps/**/tests/**`, `fixtures/**` | `Balanced` (`inherit`) |
+| **QA (`qa`)** | 실패 테스트(TDD), 동시 승인·크래시·비용 회귀, 보류 시험 세트(holdout) 관리 | `pao-qa`, `test-driven-development` | `crates/**/tests/**`, `apps/**/tests/**`, `fixtures/**` | `Balanced` (`inherit`) |
 | **검증 (`verifier`)** | 문서 간 용어/심볼 대조 + `fmt`, `clippy`, `test`, `deny`, `audit` 실측 게이트 | `pao-verifier` | **엄격한 읽기 전용** (파일 수정 시 SHA-256 가드 즉시 실패) | `Fast` (`flash`) |
 | **보안 (`security`)** | 신뢰 경계, T1~T22 회귀, 저자 격리, 비밀 누출, 문서 간 보안 모순 적대적 감사 | `pao-security-reviewer` | **엄격한 읽기 전용** (파일 수정 시 SHA-256 가드 즉시 실패) | `Reasoning` (`pro`) |
 | **성찰 후보 추출 (`reflector`)** | 작업 종료 시 1회 실행, 계층형 메모리·스킬 개선안을 **Candidate JSON**으로만 추출 (Idle 0회) | `pao-reflector` | **엄격한 읽기 전용** (자동 덮어쓰기·승격 전면 금지) | `Fast` (`flash`) |
@@ -97,7 +96,7 @@ PAO의 오케스트레이션은 **구축 평면(Build Plane)** 과 **런타임 �
 | `blog-pm` | 사용자 지시를 브리프로 구조화하고 저자 `AuthorRubric` 버전을 고정해 작성→평가→편집을 조율 | `workflow_run`, `skill_list`, `skill_load`, `Read` | 브라우저·파일 쓰기·발행 전면 금지 (조율만 수행) | `Reasoning` |
 | `blog-writer` | 허가된 원출처와 저자 `AuthorRubric`·예시만 읽고 출처 연결된 `DraftRevision` 생성 | `Read`, `skill_load` | 브라우저·계정·발행·평가 이력 수정 전면 차단 | `Balanced` (한국어·저자 문체 최적화) |
 | `blog-evaluator` | `DraftRevision`과 원출처·저자 평가서를 대조해 사실성/취향 분리 `EvalReport`만 산출 | `Read`, `skill_load` | 원고 수정·브라우저·발행 전면 차단 | `Reasoning` (엄밀한 근거 대조) |
-| `channel-editor` | 승인된 `DraftRevision` 참조와 계정 별칭으로 채널 어댑터(네이버/티스토리) `draft-save`→`draft-read`→승인 후 `publish` 수행 | `blog_draft_save`, `blog_draft_read`, `blog_publish`, `browser_screenshot`, `browser_handoff`, `browser_resume`, `skill_load` | 임의 JS·`Bash`·`browser_login` 차단, 허용 Origin(`blog.naver.com`, `editor.blog.naver.com`, `www.tistory.com`)만 허용, 부작용 매번 승인 | `Fast` → 필요 시 최대 1회 `Balanced` 승격 |
+| `channel-editor` | 승인된 `DraftRevision` 참조와 계정 별칭으로 채널 어댑터(네이버/티스토리) `draft-save`→`draft-read`→승인 후 `publish` 수행 | `blog_draft_save`, `blog_draft_read`, `blog_publish`, `browser_screenshot`, `browser_handoff`, `browser_resume`, `skill_load` | 임의 JS·`Bash`·`browser_login` 차단, 허용 Origin(`blog.naver.com`, `editor.blog.naver.com`, `www.tistory.com`, `*.tistory.com`)만 허용, 부작용 매번 승인 | `Fast` → 필요 시 최대 1회 `Balanced` 승격 |
 | `browser-operator` | 일반 웹 탐색·관측·폼 입력·사용자 Handoff/Resume | `mcp__pao__browser_*` 고정 템플릿 도구만 | `Bash`/파일 쓰기 차단, `http(s)`만 허용, `browser_login` 매번 승인 | `Fast` → 최대 1회 `Balanced` 승격 |
 | `image-inspector` | 스크린샷·첨부 이미지 확인, 레이아웃·캡션·가독성 검증 | `Read`, `browser_screenshot`, `skill_load` (읽기 전용) | 모든 쓰기·클릭·입력·발행 도구 전면 차단 | `Vision` (멀티모달 비전 특화) |
 
@@ -142,6 +141,8 @@ personal-agent-os/
 │   │   ├── pao-policy-writer/SKILL.md      # 정책서(docs/POLICY.md) 규범 작성 스킬
 │   │   ├── pao-prd-writer/SKILL.md         # 기획서(docs/PRD.md) 제품 기획 스킬
 │   │   ├── pao-ui-spec-writer/SKILL.md     # 화면설계서(docs/UI_SPEC.md) 저결합 스킬
+│   │   ├── pao-developer/SKILL.md          # Rust/iOS/Android 구현·DRY·패턴 스킬
+│   │   ├── pao-qa/SKILL.md                 # TDD·회귀·Holdout 검증 스킬
 │   │   ├── pao-security-reviewer/SKILL.md  # 보안 적대적 감사(읽기 전용) 스킬
 │   │   ├── pao-verifier/SKILL.md           # 정합성·심볼·빌드 검증(읽기 전용) 스킬
 │   │   └── pao-reflector/SKILL.md          # 작업 종료 후 Candidate-Only 성찰(읽기 전용) 스킬
@@ -149,9 +150,16 @@ personal-agent-os/
 │       ├── pao_docs.py               # 6단계 적대적 문서 파이프라인 (DecisionGate + SHA-256 가드 + 체크포인트)
 │       └── pao_migration.py          # 7단계 마이그레이션 파이프라인 (DecisionGate + Branch Fan-Out + Reflection)
 ├── .mcp.json                         # Claude Code 워크스페이스 MCP 설정 (getdesign.md)
+├── DESIGN.md                         # getdesign.md 확정 디자인 가이드 (Coinbase 스타일)
 ├── project.config.json               # 프로젝트 고유 설정 (이름, 발견 접두어, design 소스 URL/경로)
 │
-├── docs/                             # 설계 및 의사결정 문서 (PM이 최신화·요약 관리)
+├── docs/                             # 설계·기획·정책·시안 문서 (PM이 최신화·요약 관리, docs/README.md 색인)
+│   ├── README.md                     # 문서 목차 (scripts/kb-gate.sh 100% 색인 검증)
+│   ├── PRD.md                        # PAO v2.1 통합 제품 기획서 (F1~F6, Personal Settings, P0~P5, KPI)
+│   ├── POLICY.md                     # 규범적 통합 정책서 (POL-*, T1~T31 매트릭스)
+│   ├── UI_SPEC.md                    # AppFacade 계약 기반 저결합 화면설계서 (S1~S7 + 개인 설정 시트)
+│   ├── ui-spec-board.html            # 한 화면 통합 디자인 시안 보드 (S1~S6 모바일 + S7 Desktop 3-Pane + 내 설정)
+│   ├── design-preview.html           # S1~S7 6대 상태 · E2E 플로우 · 상시 정책 체커 보드
 │   ├── ARCHITECTURE.md               # Host·클라이언트 전체 아키텍처
 │   ├── ORCHESTRATION.md              # (본 문서) 이중 오케스트레이션 기획·패턴 명세
 │   ├── DECISIONS.md                  # ADR 기록 (ADR-001 ~ ADR-027+)

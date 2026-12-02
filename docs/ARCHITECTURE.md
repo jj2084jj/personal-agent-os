@@ -1,5 +1,7 @@
 # ARCHITECTURE
 
+> **v2.1 통합 기준선 안내:** 본 문서는 코어 Host·클라이언트 기본 아키텍처 원칙을 설명하며, PAO v2.1 확장(이중 오케스트레이션, 개인화 메모리, 멀티 프로바이더/`agy`, WebRTC 관전, `AppFacade`/`DesignTokens`·`DESIGN.md`)의 최신 명세는 [docs/PRD.md](PRD.md), [docs/POLICY.md](POLICY.md), [docs/UI_SPEC.md](UI_SPEC.md), [docs/ORCHESTRATION.md](ORCHESTRATION.md)를 함께 참조한다.
+
 ## 1. 원칙
 1. **Host가 진실의 원천이다.** 작업 상태, 권한, 승인, 세션은 Mac의 Host Daemon이 SQLite 이벤트 로그로 소유한다. 클라이언트는 이벤트를 구독하는 뷰다.
 2. **AI 출력은 신뢰하지 않는 입력이다.** 도구 실행, 실행 계획, 브라우저 액션, 스킬 메타데이터는 모두 AI의 "제안"이며 Policy Engine을 거친다.

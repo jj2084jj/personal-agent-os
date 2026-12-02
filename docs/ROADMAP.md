@@ -1,5 +1,7 @@
 # ROADMAP
 
+> **v2.1 통합 기준선 안내:** 아래 Phase 0~5는 초기 코어 런타임(v1) 달성 이력이며, 현재 v2.1 통합 마일스톤(`P0`~`P5`)·정책·화면설계·오케스트레이션 기준선은 [docs/PRD.md](PRD.md), [docs/POLICY.md](POLICY.md), [docs/UI_SPEC.md](UI_SPEC.md), [docs/ORCHESTRATION.md](ORCHESTRATION.md), 루트 [DESIGN.md](../DESIGN.md)를 단일 원천(SSOT)으로 따른다.
+
 각 Phase는 인수 기준을 **실제로 실행해서** 통과해야 완료된다. 미검증 항목은 "완료"로 표기하지 않는다.
 
 ## Phase 0 — Feasibility ✅ (부분, 2026-11-30)
