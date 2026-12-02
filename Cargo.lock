@@ -3811,6 +3811,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "hex",
+ "pao-core",
  "pao-e2e",
  "pao-host",
  "pao-protocol",
@@ -3961,6 +3962,7 @@ version = "0.1.0"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.3",
+ "pao-core",
  "security-framework",
  "serde",
  "serde_json",

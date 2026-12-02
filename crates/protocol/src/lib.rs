@@ -63,6 +63,15 @@ pub enum Query {
     DeleteAccount {
         id: String,
     },
+    /// Owner only. Install a skill from a local directory.
+    InstallSkill {
+        path: PathBuf,
+    },
+    /// Owner only. Enable or disable a skill.
+    SetSkillEnabled {
+        id: String,
+        enabled: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -183,6 +192,11 @@ pub enum Command {
     /// Stops the agent (closing the browser tabs it opened) and archives the session.
     CloseSession {
         session_id: SessionId,
+    },
+    /// Changes the model for an existing session. Takes effect on the next message.
+    SetModel {
+        session_id: SessionId,
+        model: Option<String>,
     },
     EmergencyStop,
     RunWorkflow {
@@ -363,6 +377,10 @@ pub enum EventBody {
         cost_usd: Option<f64>,
     },
     SessionClosed,
+    /// Model changed for an existing session.
+    ModelChanged {
+        model: Option<String>,
+    },
     /// Workflow events use the workflow id as `session_id`.
     WorkflowStarted {
         spec: WorkflowSpec,

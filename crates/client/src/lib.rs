@@ -2,6 +2,16 @@
 //! state derived from host messages. Shared by the desktop (GPUI) and mobile apps,
 //! and kept free of UI types so a SwiftUI fallback could reuse it (ADR-007).
 
+pub mod facade;
+
+pub use pao_vault::pao_home;
+
+/// Normalizes user-entered origin/URL text (`naver.com/login` → `https://naver.com`).
+/// Falls back to trimmed lowercase text so the host can return a descriptive error.
+pub fn normalize_origin_input(s: &str) -> String {
+    pao_core::extract_origin(s, true).unwrap_or_else(|| s.trim().to_ascii_lowercase())
+}
+
 use futures_util::{SinkExt, StreamExt};
 use pao_protocol::*;
 use std::path::PathBuf;
@@ -70,34 +80,52 @@ impl Connection {
     }
 }
 
-/// This device's long-term Noise key for a host room, kept in the Keychain.
-pub fn device_keypair(room: &str) -> Result<pao_e2e::Keypair, String> {
+/// This device's long-term Noise key for a host room, persisted in the given `KeyStore`.
+pub fn device_keypair_with(store: &dyn pao_vault::KeyStore, room: &str) -> Result<pao_e2e::Keypair, String> {
     const SERVICE: &str = "dev.pao.device";
-    if let Some(s) = pao_vault::keychain_get(SERVICE, room)?
+    if let Some(s) = store.get(SERVICE, room)?
         && let Some((private, public)) = s.split_once(':')
         && let (Ok(private), Ok(public)) = (hex::decode(private), hex::decode(public))
     {
         return Ok(pao_e2e::Keypair { private, public });
     }
     let kp = pao_e2e::generate();
-    pao_vault::keychain_set(SERVICE, room, &format!("{}:{}", hex::encode(&kp.private), hex::encode(&kp.public)))?;
+    store.set(SERVICE, room, &format!("{}:{}", hex::encode(&kp.private), hex::encode(&kp.public)))?;
     Ok(kp)
 }
 
-/// Target for a pairing invite (the QR's JSON). The code is ignored once paired.
-pub fn target_from_invite(json: &str, device_name: &str) -> Result<Target, String> {
+/// This device's long-term Noise key for a host room, kept in the Keychain.
+pub fn device_keypair(room: &str) -> Result<pao_e2e::Keypair, String> {
+    device_keypair_with(&pao_vault::AppleKeychainStore, room)
+}
+
+/// Target for a pairing invite (the QR's JSON) using the given `KeyStore`.
+/// The code is ignored once paired.
+pub fn target_from_invite_with(
+    store: &dyn pao_vault::KeyStore,
+    json: &str,
+    device_name: &str,
+) -> Result<Target, String> {
     let inv: pao_e2e::Invite = serde_json::from_str(json).map_err(|e| format!("invite: {e}"))?;
     let host_public = hex::decode(&inv.host_public).map_err(|e| format!("invite: {e}"))?;
+    if host_public.len() < 16 {
+        return Err("invite host key is too short".into());
+    }
     if pao_e2e::room_of(&host_public) != inv.room {
         return Err("invite room does not match the host key".into());
     }
     Ok(Target::Relay {
         relay: inv.relay,
-        device: device_keypair(&inv.room)?,
+        device: device_keypair_with(store, &inv.room)?,
         host_public,
         device_name: device_name.into(),
         pair_code: Some(inv.code),
     })
+}
+
+/// Target for a pairing invite (the QR's JSON). The code is ignored once paired.
+pub fn target_from_invite(json: &str, device_name: &str) -> Result<Target, String> {
+    target_from_invite_with(&pao_vault::AppleKeychainStore, json, device_name)
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -438,6 +466,12 @@ impl State {
             self.sessions.retain(|s| s.id != e.session_id);
             return;
         }
+        if let EventBody::ModelChanged { model } = &e.body {
+            if let Some(s) = self.session_mut(e.session_id) {
+                s.model = model.clone();
+            }
+            return;
+        }
         let Some(s) = self.session_mut(e.session_id) else { return };
         match &e.body {
             EventBody::TaskCreated { text } => s.items.push(Item::User(text.clone())),
@@ -586,6 +620,55 @@ mod tests {
                 Item::Assistant("반가워요".into()),
             ]
         );
+    }
+
+    #[test]
+    fn device_keypair_with_persists_stable_keypair_per_room() {
+        let store = pao_vault::MemoryKeyStore::new();
+        let kp1 = device_keypair_with(&store, "room-1").unwrap();
+        let kp2 = device_keypair_with(&store, "room-1").unwrap();
+        assert_eq!(kp1.private, kp2.private);
+        assert_eq!(kp1.public, kp2.public);
+
+        let kp_other = device_keypair_with(&store, "room-2").unwrap();
+        assert_ne!(kp1.public, kp_other.public);
+    }
+
+    #[test]
+    fn target_from_invite_with_verifies_room_and_rejects_tampering() {
+        let store = pao_vault::MemoryKeyStore::new();
+        let host = pao_e2e::generate();
+        let room = pao_e2e::room_of(&host.public);
+        let valid = pao_e2e::Invite {
+            relay: "wss://relay.example".into(),
+            room: room.clone(),
+            host_public: hex::encode(&host.public),
+            code: "deadbeef".into(),
+        };
+        let valid_json = serde_json::to_string(&valid).unwrap();
+        let target = target_from_invite_with(&store, &valid_json, "TestPhone").unwrap();
+        match target {
+            Target::Relay { relay, host_public, device, device_name, pair_code } => {
+                assert_eq!(relay, "wss://relay.example");
+                assert_eq!(host_public, host.public);
+                assert_eq!(pao_e2e::room_of(&host_public), room);
+                assert_eq!(device_name, "TestPhone");
+                assert_eq!(pair_code.as_deref(), Some("deadbeef"));
+                let persisted = device_keypair_with(&store, &room).unwrap();
+                assert_eq!(device.public, persisted.public);
+            }
+            Target::Direct { .. } => panic!("expected relay target"),
+        }
+
+        let tampered = pao_e2e::Invite { room: "00000000000000000000000000000000".into(), ..valid.clone() };
+        let err = match target_from_invite_with(&store, &serde_json::to_string(&tampered).unwrap(), "TestPhone") {
+            Err(e) => e,
+            Ok(_) => panic!("tampered room should fail"),
+        };
+        assert!(err.contains("room"), "unexpected error: {err}");
+
+        let short_key = pao_e2e::Invite { host_public: "abcd".into(), ..valid };
+        assert!(target_from_invite_with(&store, &serde_json::to_string(&short_key).unwrap(), "TestPhone").is_err());
     }
 }
 

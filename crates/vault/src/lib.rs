@@ -43,16 +43,41 @@ impl From<&Account> for AccountView {
     }
 }
 
-/// `scheme://host[:port]` with nothing else, https only (http for localhost).
-pub fn check_origin(o: &str) -> Result<(), String> {
-    let rest = o
-        .strip_prefix("https://")
-        .or_else(|| o.strip_prefix("http://").filter(|r| r.starts_with("localhost") || r.starts_with("127.0.0.1")))
-        .ok_or_else(|| format!("origin must be https://host: {o}"))?;
-    if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ']) || rest.ends_with('.') {
-        return Err(format!("origin must be scheme://host[:port] only: {o}"));
+pub use pao_core::check_https_origin as check_origin;
+
+/// Resolves `$PAO_HOME`, falling back to `$HOME/.pao`. Returns `None` if neither is set.
+pub fn pao_home() -> Option<PathBuf> {
+    match std::env::var_os("PAO_HOME") {
+        Some(d) => Some(PathBuf::from(d)),
+        None => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pao")),
     }
-    Ok(())
+}
+
+/// Writes bytes atomically via a sibling `.tmp` file with mode `0600` and `sync_all()`.
+pub fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut f =
+        OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+    f.write_all(bytes).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// Serializes `value` as pretty JSON and writes it atomically (`0600` + `sync_all()`).
+pub fn write_json_atomic<T: Serialize + ?Sized>(path: &std::path::Path, value: &T) -> Result<(), String> {
+    let bytes = serde_json::to_string_pretty(value).expect("serializable");
+    write_bytes_atomic(path, bytes.as_bytes())
+}
+
+/// Reads a JSON file, returning `T::default()` if the file does not exist yet.
+pub fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &std::path::Path) -> Result<T, String> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 pub fn check_id(id: &str) -> Result<(), String> {
@@ -73,11 +98,7 @@ impl Registry {
     }
 
     pub fn list(&self) -> Result<Vec<Account>, String> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(s) => serde_json::from_str(&s).map_err(|e| format!("accounts.json: {e}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-            Err(e) => Err(e.to_string()),
-        }
+        read_json_or_default(&self.path)
     }
 
     pub fn get(&self, id: &str) -> Result<Account, String> {
@@ -106,17 +127,7 @@ impl Registry {
     }
 
     fn save(&self, all: &[Account]) -> Result<(), String> {
-        let tmp = self.path.with_extension("json.tmp");
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| e.to_string())?;
-        f.write_all(serde_json::to_string_pretty(all).expect("serializable").as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+        write_json_atomic(&self.path, all)
     }
 }
 
@@ -133,6 +144,52 @@ pub fn keychain_get(service: &str, account: &str) -> Result<Option<String>, Stri
         Ok(b) => String::from_utf8(b).map(Some).map_err(|_| "keychain item is not utf-8".into()),
         Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
         Err(e) => Err(format!("keychain access to {service}/{account} failed ({e}); allow access when macOS asks")),
+    }
+}
+
+/// Platform-agnostic secure key storage port (Apple Keychain on macOS/iOS,
+/// Android Keystore on Android, or in-memory store for tests).
+pub trait KeyStore: Send + Sync {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String>;
+    fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String>;
+}
+
+/// Apple Keychain adapter for `KeyStore` (macOS and iOS).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AppleKeychainStore;
+
+impl KeyStore for AppleKeychainStore {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        keychain_get(service, account)
+    }
+
+    fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        keychain_set(service, account, secret)
+    }
+}
+
+/// In-memory `KeyStore` implementation for tests and platform-agnostic adapters.
+#[derive(Debug, Default)]
+pub struct MemoryKeyStore {
+    entries: std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
+}
+
+impl MemoryKeyStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl KeyStore for MemoryKeyStore {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        let entries = self.entries.lock().map_err(|_| "memory keystore lock poisoned".to_string())?;
+        Ok(entries.get(&(service.to_string(), account.to_string())).cloned())
+    }
+
+    fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+        let mut entries = self.entries.lock().map_err(|_| "memory keystore lock poisoned".to_string())?;
+        entries.insert((service.to_string(), account.to_string()), secret.to_string());
+        Ok(())
     }
 }
 
@@ -224,17 +281,7 @@ impl Vault {
         let mut out = MAGIC.to_vec();
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ct);
-        let tmp = self.path.with_extension("tmp");
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| e.to_string())?;
-        f.write_all(&out).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+        write_bytes_atomic(&self.path, &out)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Secret>, String> {
@@ -289,14 +336,14 @@ pub struct ImportReport {
 }
 
 /// `https://Host:8443/login?x` → `https://host:8443`; bare hosts get https.
+/// Strips CSV-exported `user@` credentials before delegating to `pao_core::extract_origin`.
 pub fn origin_of(url: &str) -> Option<String> {
-    let url = url.trim();
-    let (scheme, rest) = match url.split_once("://") {
-        Some((s, r)) => (s.to_ascii_lowercase(), r),
-        None => ("https".to_string(), url),
+    let trimmed = url.trim();
+    let cleaned = match trimmed.split_once("://") {
+        Some((s, r)) => format!("{s}://{}", r.split(['/', '?', '#']).next()?.rsplit('@').next()?),
+        None => trimmed.split(['/', '?', '#']).next()?.rsplit('@').next()?.to_string(),
     };
-    let host = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?.to_ascii_lowercase();
-    let origin = format!("{scheme}://{host}");
+    let origin = pao_core::extract_origin(&cleaned, true)?;
     check_origin(&origin).ok().map(|_| origin)
 }
 
@@ -437,6 +484,21 @@ mod tests {
         assert_eq!(origin_of("http://evil.com"), None);
         assert_eq!(csv_fields(r#"a,"b,c","d""e""#), ["a", "b,c", "d\"e"]);
         let _ = (csv, lines); // parsing is exercised by the Keychain-backed test below
+    }
+
+    #[test]
+    fn memory_keystore_round_trip() {
+        let store = MemoryKeyStore::new();
+        let ks: &dyn KeyStore = &store;
+        assert_eq!(ks.get("dev.pao.test", "room-a").unwrap(), None);
+
+        ks.set("dev.pao.test", "room-a", "secret-1").unwrap();
+        assert_eq!(ks.get("dev.pao.test", "room-a").unwrap().as_deref(), Some("secret-1"));
+        assert_eq!(ks.get("dev.pao.test", "room-b").unwrap(), None);
+        assert_eq!(ks.get("dev.pao.other", "room-a").unwrap(), None);
+
+        ks.set("dev.pao.test", "room-a", "secret-2").unwrap();
+        assert_eq!(ks.get("dev.pao.test", "room-a").unwrap().as_deref(), Some("secret-2"));
     }
 
     /// Real Keychain + vault file. Run with --ignored.
