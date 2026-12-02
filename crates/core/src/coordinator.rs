@@ -13,6 +13,9 @@
 //! Pure domain module: zero IO, zero duplication of `orchestration::AgentRegistry`.
 
 use crate::orchestration::{AgentRegistry, OrchestrationError};
+use pao_protocol::{ApprovalId, TaskId};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
@@ -583,6 +586,492 @@ pub fn promote_candidate(
     Ok(&candidate.status)
 }
 
+// ============================================================================
+// Loop Fingerprint Governance (`POL-BUDGET-03`, `T13`)
+// ============================================================================
+
+/// Canonical step fingerprint tracking `(task_id, normalized_action, target, state_fingerprint)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LoopFingerprint {
+    pub task_id: String,
+    pub normalized_action: String,
+    pub target: String,
+    pub state_fingerprint: String,
+}
+
+impl LoopFingerprint {
+    pub fn new(
+        task_id: impl Into<String>,
+        normalized_action: impl Into<String>,
+        target: impl Into<String>,
+        state_fingerprint: impl Into<String>,
+    ) -> Self {
+        Self {
+            task_id: task_id.into().trim().to_string(),
+            normalized_action: normalized_action.into().trim().to_ascii_lowercase(),
+            target: target.into().trim().to_string(),
+            state_fingerprint: state_fingerprint.into().trim().to_string(),
+        }
+    }
+}
+
+/// Decision emitted after observing a worker step in `LoopGuard`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoopVerdict {
+    Continue,
+    Halt { reason: String },
+}
+
+/// Pure domain loop detector halting runaway retries (`max_identical_failures`)
+/// and consecutive stagnant turns (`max_no_progress_steps`) (`POL-BUDGET-03`, `T13`).
+#[derive(Debug, Clone)]
+pub struct LoopGuard {
+    pub max_identical_failures: u32,
+    pub max_no_progress_steps: u32,
+    identical_failures: BTreeMap<LoopFingerprint, u32>,
+    consecutive_no_progress: BTreeMap<String, u32>,
+}
+
+impl Default for LoopGuard {
+    fn default() -> Self {
+        Self::new(2, 3)
+    }
+}
+
+impl LoopGuard {
+    pub fn new(max_identical_failures: u32, max_no_progress_steps: u32) -> Self {
+        Self {
+            max_identical_failures: max_identical_failures.max(1),
+            max_no_progress_steps: max_no_progress_steps.max(1),
+            identical_failures: BTreeMap::new(),
+            consecutive_no_progress: BTreeMap::new(),
+        }
+    }
+
+    /// Records a single execution step and immediately returns `LoopVerdict::Halt` once
+    /// identical failure or consecutive no-progress thresholds are reached.
+    pub fn record_step(&mut self, fingerprint: LoopFingerprint, succeeded: bool, made_progress: bool) -> LoopVerdict {
+        let task_id = fingerprint.task_id.clone();
+        if !succeeded {
+            let failures = {
+                let entry = self.identical_failures.entry(fingerprint.clone()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            if failures >= self.max_identical_failures {
+                return LoopVerdict::Halt {
+                    reason: format!(
+                        "task `{}` repeated identical failure {} times on action `{}` target `{}`",
+                        task_id, failures, fingerprint.normalized_action, fingerprint.target
+                    ),
+                };
+            }
+        } else {
+            self.identical_failures.remove(&fingerprint);
+        }
+
+        if made_progress {
+            self.consecutive_no_progress.insert(task_id, 0);
+            LoopVerdict::Continue
+        } else {
+            let steps = {
+                let entry = self.consecutive_no_progress.entry(task_id.clone()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            if steps >= self.max_no_progress_steps {
+                LoopVerdict::Halt {
+                    reason: format!(
+                        "task `{task_id}` made no progress for {steps} consecutive steps (max {})",
+                        self.max_no_progress_steps
+                    ),
+                }
+            } else {
+                LoopVerdict::Continue
+            }
+        }
+    }
+
+    pub fn identical_failure_count(&self, fingerprint: &LoopFingerprint) -> u32 {
+        self.identical_failures.get(fingerprint).copied().unwrap_or(0)
+    }
+
+    pub fn consecutive_no_progress_count(&self, task_id: &str) -> u32 {
+        self.consecutive_no_progress.get(task_id).copied().unwrap_or(0)
+    }
+
+    pub fn clear_task(&mut self, task_id: &str) {
+        self.identical_failures.retain(|fp, _| fp.task_id != task_id);
+        self.consecutive_no_progress.remove(task_id);
+    }
+}
+
+// ============================================================================
+// Blog Vertical Domain Contracts (`POL-AUTH-03`, `POL-EVAL-01`, `POL-PUB-02`)
+// ============================================================================
+
+/// Validation errors for blog pipeline domain contracts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlogContractError {
+    MissingField(&'static str),
+    InvalidRevisionRounds(u8),
+    IntegrityMismatch(String),
+    ScopeMismatch(String),
+    InvalidVisibility(String),
+    ExpiredApproval { now_ms: i64, expires_at_ms: i64 },
+}
+
+impl fmt::Display for BlogContractError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingField(field) => write!(f, "required blog contract field `{field}` is empty"),
+            Self::InvalidRevisionRounds(r) => write!(f, "max_revision_rounds ({r}) must be within 1..=5"),
+            Self::IntegrityMismatch(msg) => write!(f, "draft integrity mismatch: {msg}"),
+            Self::ScopeMismatch(msg) => write!(f, "blog scope mismatch: {msg}"),
+            Self::InvalidVisibility(v) => {
+                write!(f, "invalid visibility `{v}` (expected private, protected, or public)")
+            }
+            Self::ExpiredApproval { now_ms, expires_at_ms } => {
+                write!(f, "publish approval expired at {expires_at_ms} (now {now_ms})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BlogContractError {}
+
+/// Immutable orchestration brief locking `author_id`, `author_rubric_version`,
+/// `authorized_sources`, and target channel metadata (`POL-AUTH-03`, `POL-DATA-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Brief {
+    pub brief_id: String,
+    pub author_id: String,
+    pub author_rubric_version: String,
+    pub channel: String,
+    pub account_alias: String,
+    pub authorized_sources: Vec<String>,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub max_revision_rounds: u8,
+}
+
+impl Brief {
+    pub fn validate(&self) -> Result<(), BlogContractError> {
+        for (name, val) in [
+            ("brief_id", self.brief_id.as_str()),
+            ("author_id", self.author_id.as_str()),
+            ("author_rubric_version", self.author_rubric_version.as_str()),
+            ("channel", self.channel.as_str()),
+            ("account_alias", self.account_alias.as_str()),
+        ] {
+            if val.trim().is_empty() {
+                return Err(BlogContractError::MissingField(name));
+            }
+        }
+        if self.authorized_sources.is_empty() || self.authorized_sources.iter().any(|s| s.trim().is_empty()) {
+            return Err(BlogContractError::MissingField("authorized_sources"));
+        }
+        if !(1..=5).contains(&self.max_revision_rounds) {
+            return Err(BlogContractError::InvalidRevisionRounds(self.max_revision_rounds));
+        }
+        Ok(())
+    }
+}
+
+/// Image/component caption slot bound to primary-source claims (`POL-AUTH-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaCaption {
+    pub slot: String,
+    pub caption: String,
+    pub claim_ids: Vec<String>,
+}
+
+/// 1:1 link from an atomic factual claim in a draft to an authorized primary source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimCitation {
+    pub claim_id: String,
+    pub claim_text: String,
+    pub source_ref: String,
+    pub source_quote: String,
+}
+
+/// Complete, untruncated blog draft artifact handed across roles by `(revision_id, content_sha256)`
+/// instead of `CONTEXT_LIMIT = 4000` chat truncation (`POL-AUTH-03`, `T25`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftRevision {
+    pub revision_id: String,
+    pub parent_revision_id: Option<String>,
+    pub brief_id: String,
+    pub author_id: String,
+    pub author_rubric_version: String,
+    pub title: String,
+    /// Full markdown manuscript preserved without truncation (supports arbitrarily >4,000 chars).
+    pub body_markdown: String,
+    pub media_captions: Vec<MediaCaption>,
+    pub claim_citations: Vec<ClaimCitation>,
+    pub unverified_gaps: Vec<String>,
+    pub tags: Vec<String>,
+    pub content_sha256: String,
+}
+
+impl DraftRevision {
+    /// Computes canonical key-sorted SHA-256 over `brief_id`, `author_id`,
+    /// `author_rubric_version`, `title`, `body_markdown`, `media_captions`, and `tags`.
+    pub fn compute_content_sha256(&self) -> String {
+        let captions: Vec<Value> = self
+            .media_captions
+            .iter()
+            .map(|c| json!({ "caption": c.caption, "claim_ids": c.claim_ids, "slot": c.slot }))
+            .collect();
+        let canonical = json!({
+            "author_id": self.author_id,
+            "author_rubric_version": self.author_rubric_version,
+            "body_markdown": self.body_markdown,
+            "brief_id": self.brief_id,
+            "media_captions": captions,
+            "tags": self.tags,
+            "title": self.title,
+        });
+        hex::encode(Sha256::digest(canonical.to_string()))
+    }
+
+    /// Host-side canonical sealing: overwrites `content_sha256` with the computed digest (`POL-AUTH-03`).
+    pub fn seal_content_sha256(&mut self) -> &str {
+        self.content_sha256 = self.compute_content_sha256();
+        &self.content_sha256
+    }
+
+    /// Verifies required fields are non-empty and `content_sha256` matches the canonical content seal.
+    pub fn verify_integrity(&self) -> bool {
+        if self.revision_id.trim().is_empty()
+            || self.brief_id.trim().is_empty()
+            || self.author_id.trim().is_empty()
+            || self.author_rubric_version.trim().is_empty()
+            || self.title.trim().is_empty()
+            || self.body_markdown.trim().is_empty()
+            || self.content_sha256.trim().is_empty()
+        {
+            return false;
+        }
+        self.content_sha256 == self.compute_content_sha256()
+    }
+
+    /// Verifies both content integrity and immutable scope alignment with `Brief`.
+    pub fn verify_against_brief(&self, brief: &Brief) -> Result<(), BlogContractError> {
+        brief.validate()?;
+        if !self.verify_integrity() {
+            return Err(BlogContractError::IntegrityMismatch(self.revision_id.clone()));
+        }
+        if self.brief_id != brief.brief_id
+            || self.author_id != brief.author_id
+            || self.author_rubric_version != brief.author_rubric_version
+        {
+            return Err(BlogContractError::ScopeMismatch(format!(
+                "revision `{}` scope ({}, {}, {}) does not match brief ({}, {}, {})",
+                self.revision_id,
+                self.brief_id,
+                self.author_id,
+                self.author_rubric_version,
+                brief.brief_id,
+                brief.author_id,
+                brief.author_rubric_version
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Primary-source factuality verdict for a single atomic claim (`POL-EVAL-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FactClaimVerdict {
+    Supported,
+    PartiallySupported,
+    Contradicted,
+    Unverifiable,
+}
+
+/// Evaluated atomic claim in `EvalReport`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactClaim {
+    pub claim_id: String,
+    pub location: String,
+    pub claim_text: String,
+    pub verdict: FactClaimVerdict,
+    pub source_ref: Option<String>,
+    pub evidence: String,
+    pub fix_guidance: Option<String>,
+}
+
+/// Axis A gate result (`POL-EVAL-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FactualityGate {
+    Pass,
+    Fail,
+}
+
+/// Combined non-compensatory evaluation outcome (`POL-EVAL-01`, `T26`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverallVerdict {
+    Pass,
+    Revise,
+    Fail,
+}
+
+/// Read-only two-axis evaluation report strictly separating primary-source factuality
+/// from `AuthorRubric` style (`POL-EVAL-01`, `T26`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalReport {
+    pub eval_id: String,
+    pub revision_id: String,
+    pub revision_sha256: String,
+    pub author_id: String,
+    pub author_rubric_version: String,
+    pub claims: Vec<FactClaim>,
+    pub factuality_gate: FactualityGate,
+    pub style_passed: bool,
+    pub style_score: Option<u8>,
+    pub style_feedback: Vec<String>,
+    pub overall_verdict: OverallVerdict,
+    pub blocking_issues: Vec<String>,
+}
+
+impl EvalReport {
+    /// Evaluates a `DraftRevision` while strictly enforcing PAO's Non-Compensation invariant:
+    /// - If `revision.verify_integrity() == false`, `claims.is_empty()`, or ANY claim is
+    ///   `PartiallySupported | Contradicted | Unverifiable`, `factuality_gate` is `Fail`
+    ///   and `overall_verdict` is `Fail` regardless of `style_passed` / `style_score`.
+    /// - Only when `factuality_gate == Pass` does `style_passed == false` yield `Revise`
+    ///   and `style_passed == true` yield `Pass`.
+    pub fn evaluate(
+        eval_id: impl Into<String>,
+        revision: &DraftRevision,
+        claims: Vec<FactClaim>,
+        style_passed: bool,
+        style_score: Option<u8>,
+        style_feedback: Vec<String>,
+    ) -> Self {
+        let mut blocking_issues = Vec::new();
+        let integrity_ok = revision.verify_integrity();
+        if !integrity_ok {
+            blocking_issues.push(format!("revision `{}` failed SHA-256 integrity verification", revision.revision_id));
+        }
+        if claims.is_empty() {
+            blocking_issues.push("factuality evaluation requires at least one verified claim".into());
+        }
+        for claim in &claims {
+            if claim.verdict != FactClaimVerdict::Supported {
+                blocking_issues
+                    .push(format!("claim `{}` ({}) verdict is {:?}", claim.claim_id, claim.location, claim.verdict));
+            }
+        }
+
+        let factuality_gate = if blocking_issues.is_empty() { FactualityGate::Pass } else { FactualityGate::Fail };
+
+        let overall_verdict = match (factuality_gate, style_passed) {
+            (FactualityGate::Fail, _) => OverallVerdict::Fail,
+            (FactualityGate::Pass, false) => OverallVerdict::Revise,
+            (FactualityGate::Pass, true) => OverallVerdict::Pass,
+        };
+
+        Self {
+            eval_id: eval_id.into(),
+            revision_id: revision.revision_id.clone(),
+            revision_sha256: revision.content_sha256.clone(),
+            author_id: revision.author_id.clone(),
+            author_rubric_version: revision.author_rubric_version.clone(),
+            claims,
+            factuality_gate,
+            style_passed,
+            style_score,
+            style_feedback,
+            overall_verdict,
+            blocking_issues,
+        }
+    }
+
+    /// True iff this report authorizes handing `revision` to `channel-editor` (`POL-AUTH-03`, `POL-EVAL-01`).
+    /// Editing even a single character in `revision` invalidates `revision_sha256` and blocks reuse.
+    pub fn allows_channel_handoff(&self, revision: &DraftRevision) -> bool {
+        revision.verify_integrity()
+            && self.revision_id == revision.revision_id
+            && self.revision_sha256 == revision.content_sha256
+            && self.author_id == revision.author_id
+            && self.author_rubric_version == revision.author_rubric_version
+            && self.factuality_gate == FactualityGate::Pass
+            && self.overall_verdict == OverallVerdict::Pass
+    }
+}
+
+/// Canonical 8+1 field payload bound into a one-time `mcp__pao__blog_publish` approval hash (`POL-PUB-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishApprovalPayload {
+    pub revision_id: String,
+    pub content_sha256: String,
+    pub channel: String,
+    pub account_alias: String,
+    pub visibility: String,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub recipe_version: String,
+    pub expires_at_ms: i64,
+}
+
+impl PublishApprovalPayload {
+    /// Serializes all 8+1 binding fields into deterministic key-sorted JSON suitable directly
+    /// as the `input` parameter of `crate::action_hash`.
+    pub fn to_action_input(&self) -> Value {
+        json!({
+            "account_alias": self.account_alias,
+            "category": self.category,
+            "channel": self.channel,
+            "content_sha256": self.content_sha256,
+            "expires_at_ms": self.expires_at_ms,
+            "recipe_version": self.recipe_version,
+            "revision_id": self.revision_id,
+            "tags": self.tags,
+            "visibility": self.visibility,
+        })
+    }
+
+    /// Computes the one-time `action_hash` for `mcp__pao__blog_publish` via `crate::action_hash`.
+    pub fn compute_action_hash(&self, approval_id: ApprovalId, task_id: TaskId) -> String {
+        crate::action_hash(approval_id, task_id, "mcp__pao__blog_publish", &self.to_action_input())
+    }
+
+    /// Re-verifies payload bindings against the sealed `DraftRevision` and expiry timestamp
+    /// immediately before entering `Dispatching` (`POL-PUB-02`).
+    pub fn validate(&self, revision: &DraftRevision, now_ms: i64) -> Result<(), BlogContractError> {
+        if !revision.verify_integrity() {
+            return Err(BlogContractError::IntegrityMismatch(revision.revision_id.clone()));
+        }
+        if self.revision_id != revision.revision_id
+            || self.content_sha256 != revision.content_sha256
+            || self.tags != revision.tags
+        {
+            return Err(BlogContractError::IntegrityMismatch(format!(
+                "publish payload ({}, {}) does not match sealed revision ({}, {})",
+                self.revision_id, self.content_sha256, revision.revision_id, revision.content_sha256
+            )));
+        }
+        for (name, val) in [
+            ("channel", self.channel.as_str()),
+            ("account_alias", self.account_alias.as_str()),
+            ("recipe_version", self.recipe_version.as_str()),
+        ] {
+            if val.trim().is_empty() {
+                return Err(BlogContractError::MissingField(name));
+            }
+        }
+        if !matches!(self.visibility.as_str(), "private" | "protected" | "public") {
+            return Err(BlogContractError::InvalidVisibility(self.visibility.clone()));
+        }
+        if now_ms > self.expires_at_ms {
+            return Err(BlogContractError::ExpiredApproval { now_ms, expires_at_ms: self.expires_at_ms });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,5 +1237,214 @@ mod tests {
         assert!((run.spent_usd - 0.7).abs() < 1e-9);
         assert!((run.available_budget_usd() - 0.3).abs() < 1e-9);
         run.dispatch("c", 0.3).unwrap();
+    }
+
+    #[test]
+    fn loop_guard_halts_on_repeated_failure_and_no_progress() {
+        let mut guard = LoopGuard::new(2, 3);
+        let fp = LoopFingerprint::new("task-1", "MCP__PAO__BROWSER_CLICK", "#publish-btn", "dom-hash-a");
+
+        // First failure is tolerated so a deterministic single retry can run.
+        assert_eq!(guard.record_step(fp.clone(), false, false), LoopVerdict::Continue);
+        assert_eq!(guard.identical_failure_count(&fp), 1);
+
+        // Second identical failure (normalized case-insensitively) halts immediately (`POL-BUDGET-03`).
+        let fp_same = LoopFingerprint::new("task-1", "mcp__pao__browser_click", "#publish-btn", "dom-hash-a");
+        assert!(matches!(guard.record_step(fp_same, false, false), LoopVerdict::Halt { .. }));
+
+        // Consecutive no-progress detection across distinct actions on another task (`max_no_progress_steps = 3`).
+        let s1 = LoopFingerprint::new("task-2", "read", "sources/a.md", "st-1");
+        let s2 = LoopFingerprint::new("task-2", "read", "sources/b.md", "st-2");
+        let s3 = LoopFingerprint::new("task-2", "read", "sources/c.md", "st-3");
+        assert_eq!(guard.record_step(s1, true, false), LoopVerdict::Continue);
+        assert_eq!(guard.record_step(s2, true, false), LoopVerdict::Continue);
+        assert_eq!(guard.consecutive_no_progress_count("task-2"), 2);
+
+        // Making real progress resets the consecutive counter.
+        let progress_step = LoopFingerprint::new("task-2", "read", "sources/d.md", "st-4");
+        assert_eq!(guard.record_step(progress_step, true, true), LoopVerdict::Continue);
+        assert_eq!(guard.consecutive_no_progress_count("task-2"), 0);
+
+        // Three consecutive stagnant steps trigger immediate halt.
+        assert_eq!(guard.record_step(s3.clone(), true, false), LoopVerdict::Continue);
+        assert_eq!(guard.record_step(s3.clone(), true, false), LoopVerdict::Continue);
+        assert!(matches!(guard.record_step(s3, true, false), LoopVerdict::Halt { .. }));
+
+        guard.clear_task("task-1");
+        assert_eq!(guard.identical_failure_count(&fp), 0);
+    }
+
+    fn sample_long_revision() -> (Brief, DraftRevision) {
+        let brief = Brief {
+            brief_id: "brief-20261203-001".into(),
+            author_id: "friend-a".into(),
+            author_rubric_version: "v1.2.0".into(),
+            channel: "naver-blog".into(),
+            account_alias: "friend-naver".into(),
+            authorized_sources: vec!["notes/visit-log.md".into()],
+            category: Some("맛집".into()),
+            tags: vec!["성수맛집".into(), "주말방문".into()],
+            max_revision_rounds: 3,
+        };
+        let tail_clause = "\n\n[말미 필수 예외 조건]: 브레이크타임(15:00~17:00)에는 라스트오더가 불가합니다.";
+        let long_body = format!("{}{}", "가나다라마바사아자차카타파하 ".repeat(350), tail_clause);
+        assert!(long_body.chars().count() > 4_000);
+
+        let mut rev = DraftRevision {
+            revision_id: "rev-20261203-001-r1".into(),
+            parent_revision_id: None,
+            brief_id: brief.brief_id.clone(),
+            author_id: brief.author_id.clone(),
+            author_rubric_version: brief.author_rubric_version.clone(),
+            title: "성수동 주말 방문 솔직 후기".into(),
+            body_markdown: long_body,
+            media_captions: vec![MediaCaption {
+                slot: "image-1".into(),
+                caption: "입구 안내판에 적힌 영업시간".into(),
+                claim_ids: vec!["C01".into()],
+            }],
+            claim_citations: vec![ClaimCitation {
+                claim_id: "C01".into(),
+                claim_text: "브레이크타임은 15:00~17:00이다".into(),
+                source_ref: "notes/visit-log.md#L12".into(),
+                source_quote: "브레이크타임 15:00-17:00 라스트오더 불가".into(),
+            }],
+            unverified_gaps: vec![],
+            tags: brief.tags.clone(),
+            content_sha256: String::new(),
+        };
+        rev.seal_content_sha256();
+        (brief, rev)
+    }
+
+    #[test]
+    fn draft_revision_preserves_over_4000_chars_and_detects_tampering() {
+        let (brief, rev) = sample_long_revision();
+        assert!(rev.body_markdown.chars().count() > 4_000);
+        assert!(rev.body_markdown.ends_with("라스트오더가 불가합니다."));
+        assert!(rev.verify_integrity());
+        assert_eq!(rev.verify_against_brief(&brief), Ok(()));
+
+        // Tampering past the 4,000-character mark, title, captions, tags, or brief_id MUST break `verify_integrity()`.
+        let mut body_tampered = rev.clone();
+        body_tampered.body_markdown.push_str(" (임의 추가)");
+        assert!(!body_tampered.verify_integrity());
+
+        let mut title_tampered = rev.clone();
+        title_tampered.title = "과장된 광고 제목".into();
+        assert!(!title_tampered.verify_integrity());
+
+        let mut caption_tampered = rev.clone();
+        caption_tampered.media_captions[0].caption = "출처 없는 주차 무료 안내".into();
+        assert!(!caption_tampered.verify_integrity());
+
+        let mut tag_tampered = rev.clone();
+        tag_tampered.tags.push("협찬".into());
+        assert!(!tag_tampered.verify_integrity());
+
+        // `PublishApprovalPayload` binds all 8+1 fields into `pao_core::action_hash`.
+        let payload = PublishApprovalPayload {
+            revision_id: rev.revision_id.clone(),
+            content_sha256: rev.content_sha256.clone(),
+            channel: brief.channel.clone(),
+            account_alias: brief.account_alias.clone(),
+            visibility: "private".into(),
+            category: brief.category.clone(),
+            tags: rev.tags.clone(),
+            recipe_version: "2.0.0".into(),
+            expires_at_ms: 10_000,
+        };
+        assert_eq!(payload.validate(&rev, 9_999), Ok(()));
+        assert!(matches!(payload.validate(&rev, 10_001), Err(BlogContractError::ExpiredApproval { .. })));
+
+        let (approval_id, task_id) = (pao_protocol::Uuid::nil(), pao_protocol::Uuid::nil());
+        let base_hash = payload.compute_action_hash(approval_id, task_id);
+
+        let mut vis_changed = payload.clone();
+        vis_changed.visibility = "public".into();
+        assert_ne!(base_hash, vis_changed.compute_action_hash(approval_id, task_id));
+
+        let mut ttl_changed = payload.clone();
+        ttl_changed.expires_at_ms = 20_000;
+        assert_ne!(base_hash, ttl_changed.compute_action_hash(approval_id, task_id));
+    }
+
+    #[test]
+    fn eval_report_enforces_non_compensation_even_when_style_passes() {
+        let (_brief, rev) = sample_long_revision();
+        let supported_claim = FactClaim {
+            claim_id: "C01".into(),
+            location: "body_markdown".into(),
+            claim_text: "브레이크타임은 15:00~17:00이다".into(),
+            verdict: FactClaimVerdict::Supported,
+            source_ref: Some("notes/visit-log.md#L12".into()),
+            evidence: "방문 기록 원문 일치".into(),
+            fix_guidance: None,
+        };
+
+        // Any `PartiallySupported`, `Contradicted`, or `Unverifiable` claim forces `Fail` even at 100/100 style.
+        for bad_verdict in
+            [FactClaimVerdict::PartiallySupported, FactClaimVerdict::Contradicted, FactClaimVerdict::Unverifiable]
+        {
+            let bad_claim = FactClaim {
+                claim_id: "C02".into(),
+                location: "body_markdown".into(),
+                claim_text: "웨이팅이 항상 5분 이내다".into(),
+                verdict: bad_verdict,
+                source_ref: None,
+                evidence: "원출처에 근거 없음".into(),
+                fix_guidance: Some("출처 없는 대기시간 단정 문구 삭제".into()),
+            };
+            let report = EvalReport::evaluate(
+                "eval-non-comp",
+                &rev,
+                vec![supported_claim.clone(), bad_claim],
+                true,
+                Some(100),
+                vec![],
+            );
+            assert_eq!(report.factuality_gate, FactualityGate::Fail);
+            assert_eq!(report.overall_verdict, OverallVerdict::Fail);
+            assert!(!report.allows_channel_handoff(&rev));
+        }
+
+        // Tampered `DraftRevision` also forces `Fail` even if all listed claims are `Supported` and style passes.
+        let mut tampered_rev = rev.clone();
+        tampered_rev.body_markdown.push_str("\n숨은 문장 변조");
+        let tampered_report = EvalReport::evaluate(
+            "eval-tampered",
+            &tampered_rev,
+            vec![supported_claim.clone()],
+            true,
+            Some(100),
+            vec![],
+        );
+        assert_eq!(tampered_report.factuality_gate, FactualityGate::Fail);
+        assert_eq!(tampered_report.overall_verdict, OverallVerdict::Fail);
+
+        // All claims `Supported` + `style_passed == false` -> `FactualityGate::Pass` + `OverallVerdict::Revise`.
+        let revise_report = EvalReport::evaluate(
+            "eval-revise",
+            &rev,
+            vec![supported_claim.clone()],
+            false,
+            Some(65),
+            vec!["도입부 인사를 저자 루브릭 톤으로 완화하세요".into()],
+        );
+        assert_eq!(revise_report.factuality_gate, FactualityGate::Pass);
+        assert_eq!(revise_report.overall_verdict, OverallVerdict::Revise);
+        assert!(!revise_report.allows_channel_handoff(&rev));
+
+        // All claims `Supported` + `style_passed == true` -> `OverallVerdict::Pass` and handoff allowed.
+        let pass_report = EvalReport::evaluate("eval-pass", &rev, vec![supported_claim], true, Some(94), vec![]);
+        assert_eq!(pass_report.factuality_gate, FactualityGate::Pass);
+        assert_eq!(pass_report.overall_verdict, OverallVerdict::Pass);
+        assert!(pass_report.allows_channel_handoff(&rev));
+
+        // Post-evaluation edit invalidates reuse of the prior `Pass` report (`POL-EVAL-01`).
+        let mut edited_after_eval = rev;
+        edited_after_eval.body_markdown.push_str("\n재봉인된 수정 문장");
+        edited_after_eval.seal_content_sha256();
+        assert!(!pass_report.allows_channel_handoff(&edited_after_eval));
     }
 }
