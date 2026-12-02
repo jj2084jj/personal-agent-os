@@ -44,24 +44,34 @@ fn main() {
         let target = pao_client::target_from_invite_with(&store, cleaned, "iPhone")?;
         // Remember the host so the next launch connects directly (the one-time code
         // inside is spent; a paired device needs none).
-        store.set(INVITE_SERVICE, "default", cleaned)?;
+        // `save_invite_with` strips the one-time pair code before it touches the Keychain.
+        pao_client::save_invite_with(&store, INVITE_SERVICE, "default", cleaned)?;
         Ok(pao_client::Connection::spawn_target(rt.handle(), target))
     };
 
     let initial = match store.get(INVITE_SERVICE, "default") {
-        Ok(Some(saved)) if !sanitize_invite(&saved).is_empty() => match connect(&saved) {
-            Ok(conn) => Some(conn),
-            Err(err) => {
-                eprintln!("saved invite failed ({err}); falling back to onboarding");
-                // Clear corrupted invite JSON so future launches don't retry it,
-                // while preserving the entry on transient Keychain access errors.
-                if err.starts_with("invite") {
-                    let _ = store.set(INVITE_SERVICE, "default", "");
+        Ok(Some(mut saved)) if !sanitize_invite(&saved).is_empty() => {
+            let res = connect(&saved);
+            pao_vault::zeroize_string(&mut saved);
+            match res {
+                Ok(conn) => Some(conn),
+                Err(err) => {
+                    eprintln!("saved invite failed ({err}); falling back to onboarding");
+                    // Clear corrupted invite JSON so future launches don't retry it,
+                    // while preserving the entry on transient Keychain access errors.
+                    if err.starts_with("invite") {
+                        let _ = store.set(INVITE_SERVICE, "default", "");
+                    }
+                    BAKED_INVITE.and_then(|i| connect(i).ok())
                 }
-                BAKED_INVITE.and_then(|i| connect(i).ok())
             }
-        },
-        Ok(_) => BAKED_INVITE.and_then(|i| connect(i).ok()),
+        }
+        Ok(saved) => {
+            if let Some(mut s) = saved {
+                pao_vault::zeroize_string(&mut s);
+            }
+            BAKED_INVITE.and_then(|i| connect(i).ok())
+        }
         Err(err) => {
             eprintln!("could not read saved invite from Keychain ({err})");
             BAKED_INVITE.and_then(|i| connect(i).ok())

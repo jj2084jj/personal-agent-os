@@ -10,7 +10,7 @@
 //! - Port / Adapter (`CommandTransport`): abstracts `Connection` for zero-IO tests.
 //! - Headless ViewModel (`AppSnapshot` + `AppIntent`): unidirectional, UI-agnostic state.
 
-use crate::{Admin, ClientEvent, Connection, Item, Session, State, WorkflowView};
+use crate::{ClientEvent, Connection, Item, Session, State, WorkflowView};
 use pao_protocol::*;
 use std::fmt;
 use std::path::PathBuf;
@@ -154,6 +154,16 @@ pub struct ApprovalCardVm {
     pub request: ApprovalRequest,
 }
 
+/// Cheap projection (no transcript clone) for chrome that renders every frame:
+/// sidebar, header badges and the approval inbox.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppOverviewVm {
+    pub connected: bool,
+    pub status: String,
+    pub sessions: Vec<SessionSummaryVm>,
+    pub pending_approvals: Vec<ApprovalCardVm>,
+}
+
 /// Immutable, framework-agnostic ViewModel snapshot rendered by any UI.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSnapshot {
@@ -165,6 +175,22 @@ pub struct AppSnapshot {
     pub active_session: Option<ActiveSessionVm>,
     pub pending_approvals: Vec<ApprovalCardVm>,
     pub workflows: Vec<WorkflowView>,
+}
+
+/// Read-only, borrowed projection of the admin query cache plus the audit trail and
+/// workflow list, so renderers never reach into `State` (POL-UI-01). Borrowing keeps
+/// per-frame cost at zero (no clone of artifact bodies or the audit log).
+pub struct AdminPanelVm<'a> {
+    pub devices: &'a Option<Vec<DeviceInfo>>,
+    pub skills: &'a Option<Vec<SkillInfo>>,
+    pub accounts: &'a Option<Vec<AccountInfo>>,
+    pub stats: &'a Option<StatsInfo>,
+    pub invite: &'a Option<String>,
+    pub artifact: &'a Option<ArtifactContent>,
+    pub error: &'a Option<String>,
+    /// Most recent events, newest last.
+    pub audit: &'a std::collections::VecDeque<Event>,
+    pub workflows: &'a [WorkflowView],
 }
 
 /// Explicit Facade owning `State` + `CommandTransport` + navigation selection.
@@ -310,9 +336,24 @@ impl<T: CommandTransport> AppFacade<T> {
         }
     }
 
+    /// Light projection for always-visible chrome; see [`AppOverviewVm`].
+    pub fn overview(&self) -> AppOverviewVm {
+        AppOverviewVm {
+            connected: self.state.connected,
+            status: self.state.status.clone(),
+            sessions: self.state.sessions.iter().map(SessionSummaryVm::from).collect(),
+            pending_approvals: self
+                .state
+                .pending_approvals()
+                .into_iter()
+                .map(|(session_id, req)| ApprovalCardVm { session_id, request: req.clone() })
+                .collect(),
+        }
+    }
+
     /// Produces an immutable ViewModel snapshot for the presentation layer.
     pub fn snapshot(&self) -> AppSnapshot {
-        let sessions: Vec<SessionSummaryVm> = self.state.sessions.iter().map(SessionSummaryVm::from).collect();
+        let AppOverviewVm { connected, status, sessions, pending_approvals } = self.overview();
 
         let active_session = self.selected_session.and_then(|id| self.state.session(id)).map(|s| ActiveSessionVm {
             summary: SessionSummaryVm::from(s),
@@ -322,16 +363,9 @@ impl<T: CommandTransport> AppFacade<T> {
             artifacts: s.artifacts.clone(),
         });
 
-        let pending_approvals = self
-            .state
-            .pending_approvals()
-            .into_iter()
-            .map(|(session_id, req)| ApprovalCardVm { session_id, request: req.clone() })
-            .collect();
-
         AppSnapshot {
-            connected: self.state.connected,
-            status: self.state.status.clone(),
+            connected,
+            status,
             last_error: self.state.last_error.clone(),
             section: self.section,
             sessions,
@@ -341,14 +375,20 @@ impl<T: CommandTransport> AppFacade<T> {
         }
     }
 
-    /// Read-only access to admin query cache (devices, skills, accounts, stats, artifacts).
-    pub fn admin(&self) -> &Admin {
-        &self.state.admin
-    }
-
-    /// Read-only access to raw underlying state when incremental migration needs it.
-    pub fn state(&self) -> &State {
-        &self.state
+    /// Borrowed read-only admin/audit/workflow view (devices, skills, accounts, stats, artifact preview).
+    pub fn admin_panel(&self) -> AdminPanelVm<'_> {
+        let a = &self.state.admin;
+        AdminPanelVm {
+            devices: &a.devices,
+            skills: &a.skills,
+            accounts: &a.accounts,
+            stats: &a.stats,
+            invite: &a.invite,
+            artifact: &a.artifact,
+            error: &a.error,
+            audit: &self.state.audit,
+            workflows: &self.state.workflows,
+        }
     }
 
     /// True once a transport has been attached (e.g. after desktop launch or mobile onboarding).
@@ -528,6 +568,50 @@ mod tests {
     }
 
     #[test]
+    fn admin_panel_projects_query_cache_without_exposing_state() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        {
+            let p = app.admin_panel();
+            assert!(p.devices.is_none() && p.skills.is_none() && p.stats.is_none());
+            assert!(p.audit.is_empty() && p.workflows.is_empty());
+        }
+        app.set_admin_error(Some("boom".into()));
+        assert_eq!(app.admin_panel().error.as_deref(), Some("boom"));
+        app.clear_admin_artifact();
+        assert!(app.admin_panel().error.is_none());
+
+        let sid = Uuid::now_v7();
+        app.on_event(&host_ev(
+            1,
+            sid,
+            None,
+            EventBody::SessionCreated { agent: AgentKind::Mock, model: None, workspace: "/w".into() },
+        ));
+        assert_eq!(app.admin_panel().audit.len(), 1, "events reach the audit trail");
+    }
+
+    #[test]
+    fn snapshot_projects_pending_approvals_and_session_summaries() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+        let sid = Uuid::now_v7();
+        app.on_event(&host_ev(
+            1,
+            sid,
+            None,
+            EventBody::SessionCreated { agent: AgentKind::Mock, model: Some("m".into()), workspace: "/w".into() },
+        ));
+        let snap = app.snapshot();
+        assert!(snap.connected && snap.pending_approvals.is_empty());
+        assert_eq!(snap.sessions[0].model.as_deref(), Some("m"));
+        assert_eq!(snap.sessions[0].pending_approvals, 0);
+        assert!(!snap.sessions[0].busy);
+        assert_eq!(snap.section, AppSection::Chat);
+        app.dispatch(AppIntent::SelectSection(AppSection::Admin)).unwrap();
+        assert_eq!(app.snapshot().section, AppSection::Admin);
+    }
+
+    #[test]
     fn facade_forbids_offline_approval_queueing() {
         let mut app = AppFacade::new(Some(MockTransport::default()));
         let intent = AppIntent::RespondApproval {
@@ -541,5 +625,185 @@ mod tests {
 
         app.on_event(&ClientEvent::Connected);
         assert!(matches!(app.dispatch(intent), Ok(DispatchAck::CommandSent(_))));
+    }
+
+    #[test]
+    fn overview_snapshot_and_admin_panel_project_full_read_models_via_mock_transport() {
+        let mut app: AppFacade<MockTransport> = AppFacade::new(None);
+        assert!(!app.has_transport());
+        app.attach_transport(MockTransport::default());
+        assert!(app.has_transport());
+
+        app.on_event(&ClientEvent::Connected);
+
+        // Create a session and verify pending_create tracking before CommandResult arrives.
+        let DispatchAck::CommandSent(create_id) = app
+            .dispatch(AppIntent::CreateSession {
+                agent: AgentKind::Claude,
+                model: Some("sonnet".into()),
+                workspace: "/proj".into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected CommandSent");
+        };
+        assert!(app.is_pending_create(create_id));
+
+        let (sid, tid, aid, wid) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        app.on_event(&host_ev(
+            1,
+            sid,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: Some("sonnet".into()),
+                workspace: "/proj".into(),
+            },
+        ));
+        app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
+            cmd_id: create_id,
+            outcome: Outcome::Ok { session_id: Some(sid), task_id: None },
+        }));
+        assert!(!app.is_pending_create(create_id));
+        assert_eq!(app.selected_session(), Some(sid));
+        assert_eq!(app.active_session().map(|s| s.id), Some(sid));
+
+        // Stream delta, write artifact, and raise an approval request.
+        app.on_event(&host_ev(2, sid, Some(tid), EventBody::TaskCreated { text: "배포 점검".into() }));
+        app.on_event(&host_ev(3, sid, Some(tid), EventBody::TaskStateChanged { state: TaskState::Running }));
+        app.on_event(&ClientEvent::Host(HostMsg::Delta {
+            session_id: sid, task_id: tid, text: "점검 중…".into()
+        }));
+        app.on_event(&host_ev(
+            4,
+            sid,
+            Some(tid),
+            EventBody::ToolStarted {
+                call_id: "c1".into(),
+                name: "Write".into(),
+                input: serde_json::json!({"file_path": "/proj/report.md"}),
+            },
+        ));
+        let req = ApprovalRequest {
+            approval_id: aid,
+            task_id: tid,
+            tool: "Bash".into(),
+            input: serde_json::json!({"command": "git status"}),
+            risk: Risk::Medium,
+            action_hash: "hash-123".into(),
+            expires_at: 0,
+        };
+        app.on_event(&host_ev(5, sid, Some(tid), EventBody::ApprovalRequested(req.clone())));
+        app.on_event(&host_ev(
+            6,
+            sid,
+            Some(tid),
+            EventBody::Usage { input_tokens: 10, output_tokens: 20, cost_usd: Some(0.25) },
+        ));
+
+        // Start a workflow so both snapshot and admin_panel project it.
+        let wf_spec = WorkflowSpec {
+            name: "ci-check".into(),
+            workspace: "/proj".into(),
+            steps: vec![StepSpec {
+                id: "lint".into(),
+                prompt: "cargo clippy".into(),
+                depends_on: vec![],
+                isolate: false,
+                timeout_secs: Some(60),
+            }],
+            max_parallel: 1,
+            budget_usd: Some(1.0),
+            model: None,
+            agent: AgentKind::Mock,
+        };
+        app.on_event(&host_ev(7, wid, None, EventBody::WorkflowStarted { spec: wf_spec }));
+
+        // Dispatch admin & artifact queries through MockTransport and populate the query cache.
+        for intent in [
+            AppIntent::RefreshAdmin(AdminResource::Devices),
+            AppIntent::RefreshAdmin(AdminResource::Skills),
+            AppIntent::RefreshAdmin(AdminResource::Accounts),
+            AppIntent::RefreshAdmin(AdminResource::Stats),
+            AppIntent::CreateInvite,
+            AppIntent::ReadArtifact { session_id: sid, path: "/proj/report.md".into() },
+        ] {
+            assert!(matches!(app.dispatch(intent), Ok(DispatchAck::QuerySent(_))));
+        }
+        assert_eq!(app.transport.as_ref().unwrap().queries.borrow().len(), 6);
+
+        for res in [
+            QueryResult::Devices {
+                devices: vec![DeviceInfo { id: "d1".into(), name: "iPhone".into(), paired_at: 100 }],
+            },
+            QueryResult::Skills {
+                skills: vec![SkillInfo {
+                    id: "blog".into(),
+                    version: "1.0.0".into(),
+                    builtin: true,
+                    description: "Blog writer".into(),
+                    allowed_tools: vec!["Read".into()],
+                }],
+            },
+            QueryResult::Accounts {
+                accounts: vec![AccountInfo {
+                    id: "naver".into(),
+                    service: "Naver".into(),
+                    alias: "main".into(),
+                    purpose: "blog".into(),
+                    allowed_origins: vec!["https://nid.naver.com".into()],
+                }],
+            },
+            QueryResult::Stats { stats: StatsInfo { tasks: 3, completed: 2, cost_usd: 0.25, ..Default::default() } },
+            QueryResult::Invite { json: "{\"room\":\"r\"}".into() },
+            QueryResult::Artifact {
+                artifact: ArtifactContent {
+                    path: "/proj/report.md".into(),
+                    size: 12,
+                    text: Some("# Report".into()),
+                    image_base64: None,
+                    truncated: false,
+                },
+            },
+        ] {
+            app.on_event(&ClientEvent::Host(HostMsg::QueryResult { query_id: Uuid::nil(), result: res }));
+        }
+
+        // Check overview + snapshot projections.
+        app.set_last_error(Some("local warning".into()));
+        let overview = app.overview();
+        assert!(overview.connected);
+        assert_eq!(overview.sessions.len(), 1);
+        assert_eq!(overview.pending_approvals, vec![ApprovalCardVm { session_id: sid, request: req }]);
+
+        let snap = app.snapshot();
+        assert_eq!(snap.last_error.as_deref(), Some("local warning"));
+        assert_eq!(snap.workflows.len(), 1);
+        assert_eq!(snap.workflows[0].name, "ci-check");
+        let active = snap.active_session.expect("active session projected");
+        assert!(active.summary.busy);
+        assert_eq!(active.summary.pending_approvals, 1);
+        assert_eq!(active.summary.artifact_count, 1);
+        assert_eq!(active.summary.cost_usd, 0.25);
+        assert_eq!(active.streaming, "점검 중…");
+        assert_eq!(active.artifacts, vec![PathBuf::from("/proj/report.md")]);
+
+        // Check borrowed AdminPanelVm projection and cache-clearing helpers.
+        {
+            let panel = app.admin_panel();
+            assert_eq!(panel.devices.as_ref().map(Vec::len), Some(1));
+            assert_eq!(panel.skills.as_ref().unwrap()[0].id, "blog");
+            assert_eq!(panel.accounts.as_ref().unwrap()[0].id, "naver");
+            assert_eq!(panel.stats.as_ref().unwrap().tasks, 3);
+            assert_eq!(panel.invite.as_deref(), Some("{\"room\":\"r\"}"));
+            assert_eq!(panel.artifact.as_ref().and_then(|a| a.text.as_deref()), Some("# Report"));
+            assert_eq!(panel.workflows.len(), 1);
+            assert_eq!(panel.audit.len(), 7);
+        }
+        app.clear_admin_invite();
+        app.clear_admin_artifact();
+        let panel = app.admin_panel();
+        assert!(panel.invite.is_none());
+        assert!(panel.artifact.is_none());
     }
 }
