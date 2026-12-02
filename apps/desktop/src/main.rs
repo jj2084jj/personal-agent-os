@@ -6,10 +6,11 @@ use std::path::PathBuf;
 
 fn main() {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let pao_home = std::env::var_os("PAO_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".pao"));
+    let pao_home = pao_client::pao_home().unwrap_or_default();
+    let invite = std::env::var("PAO_INVITE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let token = match std::fs::read_to_string(pao_home.join("token")) {
         Ok(t) => t.trim().to_string(),
-        Err(_) if std::env::var_os("PAO_INVITE").is_some() => String::new(),
+        Err(_) if invite.is_some() => String::new(),
         Err(e) => {
             eprintln!("cannot read {}: {e}\nstart the host first: pao-host serve", pao_home.join("token").display());
             std::process::exit(1);
@@ -24,12 +25,12 @@ fn main() {
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio"),
     ));
     // PAO_INVITE (the pairing QR's JSON) → connect through the relay, end-to-end encrypted.
-    let target = match std::env::var("PAO_INVITE") {
-        Ok(invite) => pao_client::target_from_invite(&invite, "Mac desktop").unwrap_or_else(|e| {
+    let target = match invite {
+        Some(invite) => pao_client::target_from_invite(&invite, "Mac desktop").unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1);
         }),
-        Err(_) => pao_client::Target::Direct { url: format!("ws://{addr}/ws"), token },
+        None => pao_client::Target::Direct { url: format!("ws://{addr}/ws"), token },
     };
     let (conn, events) = pao_client::Connection::spawn_target(rt.handle(), target);
 
@@ -51,10 +52,10 @@ fn main() {
         if let Some(path) = std::env::var_os("PAO_SNAPSHOT") {
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
-                if let Some(view) = std::env::var("PAO_SNAPSHOT_VIEW").ok() {
+                if let Ok(view) = std::env::var("PAO_SNAPSHOT_VIEW") {
                     let _ = window.update(cx, |app, _, cx| app.show(&view, cx));
                 }
-                if let Some(draft) = std::env::var("PAO_SNAPSHOT_DRAFT").ok() {
+                if let Ok(draft) = std::env::var("PAO_SNAPSHOT_DRAFT") {
                     let _ = window.update(cx, |app, window, cx| app.set_draft(&draft, window, cx));
                 }
                 cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
