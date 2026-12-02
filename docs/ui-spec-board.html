@@ -1,0 +1,1861 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="light" data-role="owner" data-state="ready" data-view="fit">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PAO v2.1 — S1~S7 한 화면 통합 디자인 시안 보드 (UI_SPEC.md × DESIGN.md)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    /* =========================================================================
+       DESIGN.md (Coinbase-design-analysis) Semantic Token Layer
+       Every color maps 1:1 to root DESIGN.md (zero invented hex values)
+       ========================================================================= */
+    :root {
+      --cb-primary: #0052ff;
+      --cb-primary-active: #003ecc;
+      --cb-primary-disabled: #a8b8cc;
+      --cb-ink: #0a0b0d;
+      --cb-body: #5b616e;
+      --cb-muted: #7c828a;
+      --cb-muted-soft: #a8acb3;
+      --cb-hairline: #dee1e6;
+      --cb-hairline-soft: #eef0f3;
+      --cb-canvas: #ffffff;
+      --cb-surface-soft: #f7f7f7;
+      --cb-surface-strong: #eef0f3;
+      --cb-surface-dark: #0a0b0d;
+      --cb-surface-dark-elevated: #16181c;
+      --cb-on-primary: #ffffff;
+      --cb-on-dark: #ffffff;
+      --cb-on-dark-soft: #a8acb3;
+      --cb-semantic-up: #05b169;
+      --cb-semantic-down: #cf202f;
+      --cb-accent-yellow: #f4b000;
+
+      /* Light semantic mapping (UI_SPEC §5.2) */
+      --board-bg: var(--cb-surface-strong);
+      --surface-canvas: var(--cb-canvas);
+      --surface-panel: var(--cb-surface-soft);
+      --surface-elevated: var(--cb-canvas);
+      --surface-strong: var(--cb-surface-strong);
+      --surface-code: var(--cb-surface-strong);
+      --surface-sensitive: var(--cb-surface-dark);
+
+      --text-primary: var(--cb-ink);
+      --text-secondary: var(--cb-body);
+      --text-muted: var(--cb-body);
+      --text-disabled: var(--cb-muted);
+      --text-inverse: var(--cb-on-primary);
+
+      --accent-primary: var(--cb-primary);
+      --accent-active: var(--cb-primary-active);
+      --accent-disabled: var(--cb-primary-disabled);
+
+      --status-info: var(--cb-primary);
+      --status-ok: var(--cb-semantic-up);
+      --status-warn: var(--cb-accent-yellow);
+      --status-danger: var(--cb-semantic-down);
+
+      --border-subtle: var(--cb-hairline-soft);
+      --border-strong: var(--cb-hairline);
+      --border-on-dark: rgba(222, 225, 230, 0.22);
+      --border-focus: var(--cb-primary);
+
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Noto Sans KR', system-ui, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+      --r-xs: 4px;
+      --r-sm: 8px;
+      --r-md: 12px;
+      --r-lg: 16px;
+      --r-xl: 24px;
+      --r-pill: 100px;
+      --r-full: 9999px;
+      --shadow-hover: 0 4px 12px rgba(0, 0, 0, 0.04);
+    }
+
+    html[data-theme="dark"] {
+      --board-bg: var(--cb-surface-dark);
+      --surface-canvas: var(--cb-surface-dark);
+      --surface-panel: var(--cb-surface-dark-elevated);
+      --surface-elevated: var(--cb-surface-dark-elevated);
+      --surface-strong: rgba(238, 240, 243, 0.12);
+      --surface-code: var(--cb-surface-dark-elevated);
+
+      --text-primary: var(--cb-on-dark);
+      --text-secondary: var(--cb-on-dark-soft);
+      --text-muted: var(--cb-on-dark-soft);
+      --text-disabled: var(--cb-muted);
+
+      --border-subtle: rgba(238, 240, 243, 0.10);
+      --border-strong: rgba(222, 225, 230, 0.22);
+      --shadow-hover: none;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0;
+      width: 100%; height: 100%;
+      font-family: var(--font-sans);
+      color: var(--text-primary);
+      background: var(--board-bg);
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+    }
+    html[data-view="scroll"], html[data-view="scroll"] body {
+      overflow: auto;
+      height: auto;
+    }
+
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .min-w-0 { min-width: 0; }
+    .hidden { display: none !important; }
+
+    /* =========================================================================
+       TOP STUDIO TOOLBAR (Compact Single-Screen Control Strip)
+       ========================================================================= */
+    .studio-bar {
+      position: sticky; top: 0; z-index: 50;
+      height: 52px;
+      background: var(--surface-canvas);
+      border-bottom: 1px solid var(--border-strong);
+      padding: 0 16px;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      overflow-x: auto;
+    }
+    .studio-brand {
+      display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+    }
+    .brand-circle {
+      width: 26px; height: 26px; border-radius: var(--r-full);
+      background: var(--accent-primary); color: var(--text-inverse);
+      display: grid; place-items: center; font-weight: 700; font-size: 12px;
+    }
+    .studio-title { font-size: 13px; font-weight: 600; white-space: nowrap; }
+    .studio-meta { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+
+    .toolbar-groups {
+      display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+    }
+    .seg {
+      display: inline-flex; align-items: center;
+      background: var(--surface-strong);
+      border-radius: var(--r-pill); padding: 2px; gap: 2px;
+    }
+    .seg button {
+      border: 1px solid transparent; background: transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-sans); font-size: 11px; font-weight: 600;
+      padding: 5px 10px; border-radius: var(--r-pill); cursor: pointer;
+      white-space: nowrap;
+    }
+    .seg button.active {
+      background: var(--surface-canvas);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+    .seg button:focus-visible, .pill-btn:focus-visible, .mini-tab:focus-visible {
+      outline: 2px solid var(--border-focus); outline-offset: 1px;
+    }
+
+    /* =========================================================================
+       UNIFIED SINGLE-SCREEN ARTBOARD STAGE (Fit-to-Viewport Canvas)
+       ========================================================================= */
+    .stage-viewport {
+      width: 100vw;
+      height: calc(100vh - 52px);
+      overflow: hidden;
+      display: flex; align-items: center; justify-content: center;
+      position: relative;
+      background-image: radial-gradient(var(--border-strong) 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    html[data-view="scroll"] .stage-viewport {
+      height: auto; min-height: calc(100vh - 52px);
+      overflow: auto; align-items: flex-start;
+      padding: 20px;
+    }
+
+    /* Master Artboard (Fixed 1920 x 1060 design canvas auto-scaled to fit 100%) */
+    .artboard {
+      width: 1920px;
+      height: 1060px;
+      padding: 18px 22px 16px;
+      display: flex; flex-direction: column; gap: 14px;
+      transform-origin: center center;
+      position: relative;
+      flex-shrink: 0;
+    }
+    html[data-view="scroll"] .artboard {
+      transform: none !important;
+    }
+
+    /* Row Headers inside Artboard */
+    .row-strip {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 4px;
+    }
+    .row-label {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-size: 12px; font-weight: 600; color: var(--text-primary);
+    }
+    .eyebrow-chip {
+      background: var(--surface-canvas); border: 1px solid var(--border-strong);
+      border-radius: var(--r-pill); padding: 2px 10px;
+      font-size: 11px; font-weight: 600; color: var(--text-secondary);
+    }
+    .flow-hint {
+      font-size: 11px; color: var(--text-muted);
+      display: inline-flex; align-items: center; gap: 6px;
+    }
+
+    /* =========================================================================
+       ROW 1: 6 MOBILE ARTBOARDS (S1 ~ S6) SIDE BY SIDE
+       ========================================================================= */
+    .mobile-row {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 14px;
+      height: 586px;
+    }
+
+    .phone-wrap {
+      display: flex; flex-direction: column; gap: 6px; min-width: 0; height: 100%;
+    }
+    .artboard-cap {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 0 4px;
+    }
+    .cap-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .sid {
+      background: var(--cb-surface-dark); color: var(--cb-on-dark);
+      font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+      padding: 2px 8px; border-radius: var(--r-pill); flex-shrink: 0;
+    }
+    html[data-theme="dark"] .sid {
+      background: var(--accent-primary); color: var(--text-inverse);
+    }
+    .sname {
+      font-size: 12px; font-weight: 600;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .zoom-chip {
+      border: 1px solid var(--border-strong); background: var(--surface-canvas);
+      color: var(--accent-primary); font-size: 10px; font-weight: 600;
+      padding: 2px 8px; border-radius: var(--r-pill); cursor: pointer; flex-shrink: 0;
+    }
+
+    .phone-frame {
+      flex: 1; min-height: 0;
+      background: var(--surface-canvas);
+      border: 2px solid var(--border-strong);
+      border-radius: var(--r-xl);
+      display: flex; flex-direction: column;
+      overflow: hidden;
+      position: relative;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    .phone-frame:hover {
+      border-color: var(--accent-primary);
+      box-shadow: var(--shadow-hover);
+    }
+
+    /* iOS Safe Area Top + Dynamic Island */
+    .ios-top {
+      height: 28px; padding: 0 14px;
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 10px; font-weight: 600; color: var(--text-primary);
+      flex-shrink: 0;
+    }
+    .island {
+      width: 66px; height: 15px; border-radius: var(--r-pill);
+      background: var(--cb-surface-dark);
+    }
+    html[data-theme="dark"] .island { border: 1px solid var(--border-on-dark); }
+
+    /* Global App Status Bar (UI_SPEC §2.1) */
+    .app-status-bar {
+      padding: 4px 10px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--surface-panel);
+      display: flex; align-items: center; justify-content: space-between; gap: 4px;
+      font-size: 10px; color: var(--text-secondary); flex-shrink: 0;
+    }
+
+    /* Phone Body */
+    .phone-body {
+      flex: 1; min-height: 0;
+      padding: 9px 10px;
+      display: flex; flex-direction: column; gap: 7px;
+      overflow-y: auto;
+      scrollbar-width: thin;
+    }
+
+    /* Shared Mobile 4-Tab Bar (UI_SPEC §2.1) */
+    .phone-tabbar {
+      border-top: 1px solid var(--border-subtle);
+      background: var(--surface-canvas);
+      padding: 5px 6px 8px;
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px;
+      flex-shrink: 0;
+    }
+    .ptab {
+      text-align: center; padding: 4px 2px; border-radius: var(--r-sm);
+      font-size: 9.5px; font-weight: 600; color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .ptab.active {
+      color: var(--accent-primary);
+      background: var(--surface-panel);
+    }
+    .home-indicator {
+      width: 84px; height: 3.5px; border-radius: var(--r-pill);
+      background: var(--border-strong); margin: 0 auto 5px; flex-shrink: 0;
+    }
+
+    /* =========================================================================
+       SHARED COINBASE COMPONENT ATOMS (Compact Artboard Scale)
+       ========================================================================= */
+    .display-sm-local {
+      font-size: 16px; font-weight: 400; line-height: 1.2; letter-spacing: -0.3px;
+      margin: 0;
+    }
+    .t-head { font-size: 11.5px; font-weight: 600; line-height: 1.3; }
+    .t-body { font-size: 10.5px; line-height: 1.42; color: var(--text-secondary); }
+    .t-cap { font-size: 9.5px; line-height: 1.35; color: var(--text-muted); }
+
+    .panel {
+      background: var(--surface-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--r-lg);
+      padding: 8px 9px;
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .card-white {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--r-md);
+      padding: 7px 8px;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .banner {
+      border: 1px solid var(--border-strong);
+      background: var(--surface-panel);
+      border-radius: var(--r-md);
+      padding: 6px 8px;
+      display: flex; align-items: flex-start; gap: 6px;
+      font-size: 10px; line-height: 1.35;
+    }
+    .banner-dark {
+      background: var(--cb-surface-dark); color: var(--cb-on-dark);
+      border-color: var(--border-on-dark);
+    }
+    .on-dark-soft { color: var(--cb-on-dark-soft); }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      background: var(--surface-strong); color: var(--text-primary);
+      border-radius: var(--r-pill); padding: 2px 7px;
+      font-size: 9.5px; font-weight: 600; white-space: nowrap;
+    }
+    .pol {
+      font-family: var(--font-mono); font-size: 9px; font-weight: 500;
+      padding: 1px 5px; border-radius: var(--r-xs);
+      border: 1px solid var(--border-strong); color: var(--text-secondary);
+      background: var(--surface-canvas);
+    }
+
+    .dot-ok, .dot-warn, .dot-danger, .dot-info {
+      width: 7px; height: 7px; border-radius: var(--r-full); display: inline-block; flex-shrink: 0;
+    }
+    .dot-ok { background: var(--status-ok); }
+    .dot-warn { background: var(--status-warn); border: 1px solid var(--text-primary); }
+    .dot-danger { background: var(--status-danger); }
+    .dot-info { background: var(--status-info); }
+    .txt-ok { color: var(--status-ok); }
+    .txt-danger { color: var(--status-danger); }
+    .txt-info { color: var(--status-info); }
+
+    /* Coinbase Pill CTAs (Always 100px pill; status colors NEVER fill buttons) */
+    .pill-btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+      border-radius: var(--r-pill); border: 1px solid transparent;
+      font-family: var(--font-sans); font-size: 10.5px; font-weight: 600;
+      padding: 6px 10px; min-height: 28px; cursor: pointer; white-space: nowrap;
+    }
+    .pill-primary { background: var(--accent-primary); color: var(--text-inverse); }
+    .pill-primary:active { background: var(--accent-active); }
+    .pill-secondary { background: var(--surface-strong); color: var(--text-primary); }
+    .pill-outline { background: transparent; color: var(--text-primary); border-color: var(--border-strong); }
+    .pill-danger { background: transparent; color: var(--status-danger); border-color: var(--border-strong); }
+    .pill-btn:disabled { background: var(--accent-disabled); color: var(--cb-ink); opacity: 0.65; cursor: not-allowed; border-color: transparent; }
+    .pill-danger:disabled, .pill-secondary:disabled, .pill-outline:disabled {
+      background: var(--surface-strong); color: var(--text-disabled); border-color: var(--border-subtle);
+    }
+
+    .row-line {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 4px 0; border-bottom: 1px solid var(--border-subtle); font-size: 10px;
+    }
+    .row-line:last-child { border-bottom: none; padding-bottom: 0; }
+
+    .inp {
+      width: 100%; border: 1px solid var(--border-strong); border-radius: var(--r-md);
+      background: var(--surface-canvas); color: var(--text-primary);
+      font-family: var(--font-sans); font-size: 10px; padding: 5px 8px;
+    }
+
+    .mini-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+    .mini-tab {
+      border: 1px solid var(--border-subtle); background: transparent;
+      color: var(--text-secondary); border-radius: var(--r-pill);
+      font-family: var(--font-sans); font-size: 9.5px; font-weight: 600;
+      padding: 3px 7px; cursor: pointer;
+    }
+    .mini-tab.active {
+      background: var(--surface-strong); color: var(--text-primary); border-color: var(--border-strong);
+    }
+
+    /* Specific visual atoms */
+    .qr-box {
+      height: 82px; border-radius: var(--r-md);
+      background: var(--cb-surface-dark); color: var(--cb-on-dark);
+      border: 1px solid var(--border-on-dark);
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+    }
+    .qr-reticle {
+      width: 40px; height: 40px; border: 1.5px dashed var(--accent-primary);
+      border-radius: var(--r-sm); display: grid; place-items: center;
+      font-family: var(--font-mono); font-size: 9px;
+    }
+    .steps-5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; }
+    .step-chip {
+      text-align: center; padding: 4px 2px; border-radius: var(--r-xs);
+      background: var(--surface-strong); font-size: 8.5px; font-weight: 600; color: var(--text-secondary);
+    }
+    .step-chip.now { background: var(--cb-surface-dark); color: var(--cb-on-dark); }
+    html[data-theme="dark"] .step-chip.now { background: var(--accent-primary); color: var(--text-inverse); }
+
+    .quota-bar { height: 6px; border-radius: var(--r-pill); background: var(--surface-strong); overflow: hidden; }
+    .quota-fill { height: 100%; width: 60%; background: var(--accent-primary); border-radius: var(--r-pill); }
+
+    .eval-pill {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 5px 9px; border-radius: var(--r-pill);
+      border: 1px solid var(--border-strong); background: var(--surface-panel);
+      font-size: 9.5px; font-weight: 600; cursor: pointer; width: 100%;
+      color: var(--text-primary); font-family: var(--font-sans);
+    }
+    .eval-axes { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+    .axis-card {
+      border: 1px solid var(--border-strong); border-radius: var(--r-sm);
+      padding: 5px 6px; background: var(--surface-canvas); font-size: 9.5px;
+    }
+
+    .img-slot {
+      position: relative; height: 64px; border-radius: var(--r-sm);
+      background: var(--surface-strong); border: 1px solid var(--border-strong);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; padding: 6px; overflow: hidden;
+    }
+    .opaque-mask {
+      position: absolute; inset: 0;
+      background: var(--surface-sensitive); color: var(--cb-on-dark);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; padding: 8px; gap: 4px; z-index: 3;
+    }
+
+    .webrtc-stage {
+      position: relative; height: 148px; border-radius: var(--r-md);
+      background: var(--cb-surface-dark-elevated); color: var(--cb-on-dark);
+      border: 1px solid var(--border-on-dark);
+      padding: 8px; display: flex; flex-direction: column; justify-content: space-between;
+      overflow: hidden;
+    }
+
+    details.compact-acc {
+      border: 1px solid var(--border-strong); border-radius: var(--r-md);
+      background: var(--surface-panel);
+    }
+    details.compact-acc > summary {
+      cursor: pointer; list-style: none; padding: 5px 8px;
+      font-size: 10px; font-weight: 600;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    details.compact-acc > .acc-body {
+      padding: 6px 8px; border-top: 1px solid var(--border-subtle);
+      display: flex; flex-direction: column; gap: 4px; font-size: 9.5px;
+    }
+
+    /* Chat Timeline, Favorite Prompt Strip & Composer Card (S2/S3) */
+    .fav-strip {
+      display: flex; gap: 4px; overflow-x: auto; padding-bottom: 2px;
+      scrollbar-width: none; flex-shrink: 0;
+    }
+    .fav-strip::-webkit-scrollbar { display: none; }
+    .fav-chip {
+      border: 1px solid var(--border-strong);
+      background: var(--surface-canvas); color: var(--text-primary);
+      border-radius: var(--r-pill); padding: 3px 7px;
+      font-family: var(--font-sans); font-size: 9px; font-weight: 600;
+      white-space: nowrap; cursor: pointer; flex-shrink: 0;
+      display: inline-flex; align-items: center; gap: 3px;
+    }
+    .fav-chip:hover { border-color: var(--accent-primary); color: var(--accent-primary); }
+
+    .chat-timeline {
+      flex: 1; min-height: 0; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 6px; padding-right: 2px;
+    }
+    .bubble-row { display: flex; align-items: flex-end; gap: 4px; }
+    .bubble-row.user { justify-content: flex-end; }
+    .bubble-u {
+      max-width: 82%; background: var(--surface-strong); color: var(--text-primary);
+      border-radius: 12px 12px 3px 12px; padding: 6px 8px;
+      font-size: 10px; line-height: 1.38;
+    }
+    .bubble-a {
+      max-width: 88%; background: var(--surface-panel); color: var(--text-primary);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px 12px 12px 3px; padding: 6px 8px;
+      font-size: 10px; line-height: 1.38;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .save-star-btn {
+      border: 1px solid var(--border-strong); background: var(--surface-canvas);
+      color: var(--text-secondary); border-radius: var(--r-pill);
+      font-size: 8.5px; font-weight: 600; padding: 2px 6px; cursor: pointer; flex-shrink: 0;
+    }
+    .save-star-btn.saved { color: var(--accent-primary); border-color: var(--accent-primary); }
+
+    /* Unmistakable Chat Input Box (Composer) */
+    .composer-wrap {
+      display: flex; flex-direction: column; gap: 4px;
+      border-top: 1px solid var(--border-subtle); padding-top: 6px; margin-top: auto;
+      flex-shrink: 0;
+    }
+    .composer-card {
+      background: var(--surface-canvas);
+      border: 1.5px solid var(--border-strong);
+      border-radius: var(--r-lg);
+      padding: 6px 8px;
+      display: flex; flex-direction: column; gap: 5px;
+      transition: border-color 0.12s ease;
+    }
+    .composer-card:focus-within { border-color: var(--border-focus); border-width: 2px; padding: 5.5px 7.5px; }
+    .composer-top {
+      display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+    }
+    .composer-pill {
+      border: 1px solid var(--border-subtle); background: var(--surface-panel);
+      color: var(--text-primary); border-radius: var(--r-pill);
+      font-family: var(--font-sans); font-size: 8.5px; font-weight: 600;
+      padding: 2px 6px; cursor: pointer;
+    }
+    .composer-ta {
+      width: 100%; border: none; outline: none; resize: none;
+      background: transparent; color: var(--text-primary);
+      font-family: var(--font-sans); font-size: 10.5px; line-height: 1.4;
+      min-height: 30px; max-height: 76px; padding: 0;
+    }
+    .composer-ta::placeholder { color: var(--text-disabled); }
+    .composer-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 4px;
+      border-top: 1px solid var(--border-subtle); padding-top: 5px;
+    }
+    .composer-tools { display: flex; align-items: center; gap: 4px; }
+    .composer-icon-btn {
+      border: 1px solid var(--border-strong); background: var(--surface-panel);
+      color: var(--text-primary); border-radius: var(--r-pill);
+      font-family: var(--font-sans); font-size: 9px; font-weight: 600;
+      padding: 3px 7px; cursor: pointer;
+    }
+    .composer-send {
+      border: none; border-radius: var(--r-pill);
+      background: var(--accent-primary); color: var(--text-inverse);
+      font-family: var(--font-sans); font-size: 9.5px; font-weight: 600;
+      padding: 4px 11px; cursor: pointer; display: inline-flex; align-items: center; gap: 3px;
+    }
+    .composer-send:disabled { background: var(--accent-disabled); color: var(--cb-ink); cursor: not-allowed; }
+
+    /* Static high-contrast QR (ADR-023: ALWAYS white even in dark mode) */
+    .qr-static {
+      background: var(--cb-canvas) !important; color: var(--cb-ink) !important;
+      border: 1px solid var(--cb-hairline); border-radius: var(--r-sm);
+      padding: 7px; display: inline-flex; flex-direction: column; align-items: center; gap: 3px;
+      flex-shrink: 0;
+    }
+    .qr-matrix {
+      width: 58px; height: 58px;
+      background:
+        linear-gradient(90deg, var(--cb-ink) 50%, transparent 50%) 0 0 / 8px 8px,
+        linear-gradient(var(--cb-ink) 50%, transparent 50%) 0 0 / 8px 8px;
+      border: 4px solid var(--cb-canvas); outline: 2px solid var(--cb-ink);
+    }
+
+    /* =========================================================================
+       ROW 2: MACOS DESKTOP GPUI 3-PANE WINDOW (S7 + 3-PANE SHELL)
+       ========================================================================= */
+    .desktop-row {
+      flex: 1; min-height: 0;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .mac-window {
+      flex: 1; min-height: 0;
+      background: var(--surface-canvas);
+      border: 2px solid var(--border-strong);
+      border-radius: var(--r-xl);
+      overflow: hidden;
+      display: flex; flex-direction: column;
+    }
+    .mac-titlebar {
+      height: 32px; padding: 0 14px;
+      background: var(--surface-panel);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      flex-shrink: 0;
+    }
+    .traffic-lights { display: flex; gap: 6px; align-items: center; }
+    .tl { width: 10px; height: 10px; border-radius: var(--r-full); background: var(--border-strong); }
+    .tl.r { background: var(--status-danger); }
+    .tl.y { background: var(--status-warn); }
+    .tl.g { background: var(--status-ok); }
+
+    .mac-3pane {
+      flex: 1; min-height: 0;
+      display: grid;
+      grid-template-columns: 245px 1fr 370px;
+    }
+    .pane-left {
+      background: var(--surface-panel);
+      border-right: 1px solid var(--border-subtle);
+      padding: 10px;
+      display: flex; flex-direction: column; gap: 8px;
+      overflow-y: auto;
+    }
+    .pane-center {
+      background: var(--surface-canvas);
+      padding: 10px 14px;
+      display: flex; flex-direction: column; gap: 8px;
+      min-width: 0; overflow-y: auto;
+    }
+    .pane-right {
+      background: var(--surface-panel);
+      border-left: 1px solid var(--border-subtle);
+      padding: 10px;
+      display: flex; flex-direction: column; gap: 8px;
+      overflow-y: auto;
+    }
+    .nav-item {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 5px 9px; border-radius: var(--r-sm);
+      font-size: 11px; font-weight: 500; color: var(--text-secondary);
+    }
+    .nav-item.active {
+      background: var(--surface-canvas); color: var(--text-primary); font-weight: 600;
+      border: 1px solid var(--border-strong);
+    }
+    .s7-cols { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; flex: 1; min-height: 0; }
+
+    /* =========================================================================
+       6-STATE MATRIX VISIBILITY & RBAC ISOLATION
+       ========================================================================= */
+    .st-banner { display: none; }
+    .st-empty {
+      display: none; flex: 1;
+      flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; gap: 7px; padding: 14px 10px;
+      border: 1px dashed var(--border-strong); border-radius: var(--r-lg);
+    }
+    .st-skel { display: none; flex-direction: column; gap: 8px; flex: 1; }
+    .skel-bar { height: 14px; border-radius: var(--r-xs); background: var(--surface-strong); }
+    .skel-box { height: 74px; border-radius: var(--r-md); background: var(--surface-strong); }
+
+    html[data-state="initial"] [data-init="skeleton"] .st-ready { display: none !important; }
+    html[data-state="initial"] [data-init="skeleton"] .st-skel { display: flex !important; }
+    html[data-state="initial"] [data-init="actionable"] .st-initial-tag { display: flex !important; }
+
+    html[data-state="empty"] .st-ready { display: none !important; }
+    html[data-state="empty"] .st-empty { display: flex !important; }
+    html[data-state="loading"] .st-loading { display: flex !important; }
+    html[data-state="error"] .st-error { display: flex !important; }
+    html[data-state="offline"] .st-offline { display: flex !important; }
+
+    /* Role Isolation (POL-AUTH-01 & POL-DATA-01) */
+    html[data-role="author"] .owner-only { display: none !important; }
+    html[data-role="owner"] .author-only { display: none !important; }
+
+    /* =========================================================================
+       FLOW OVERLAY SVG & FOCUS MODAL
+       ========================================================================= */
+    .flow-svg {
+      position: absolute; inset: 0; width: 100%; height: 100%;
+      pointer-events: none; z-index: 20; display: none;
+    }
+    html[data-flow="on"] .flow-svg { display: block; }
+
+    .focus-backdrop {
+      position: fixed; inset: 0; z-index: 200;
+      background: rgba(10, 11, 13, 0.72);
+      display: none; align-items: center; justify-content: center;
+      padding: 24px;
+    }
+    .focus-backdrop.open { display: flex; }
+    .focus-shell {
+      background: var(--surface-canvas);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--r-xl);
+      max-width: 960px; width: 100%; max-height: 92vh;
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .focus-head {
+      padding: 12px 16px; border-bottom: 1px solid var(--border-subtle);
+      background: var(--surface-panel);
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .focus-content {
+      padding: 20px; overflow: auto; display: flex; justify-content: center;
+    }
+    .focus-content .phone-frame {
+      width: 390px; height: 740px; flex: none;
+    }
+    .focus-content .mac-window {
+      width: 100%; height: 640px;
+    }
+  </style>
+</head>
+<body>
+
+<!-- =========================================================================
+     COMPACT SINGLE-SCREEN STUDIO TOOLBAR
+     ========================================================================= -->
+<header class="studio-bar" role="banner">
+  <div class="studio-brand">
+    <div class="brand-circle" aria-hidden="true">P</div>
+    <div>
+      <div class="studio-title">PAO v2.1 — S1~S7 한 화면 디자인 시안 보드</div>
+      <div class="studio-meta">docs/UI_SPEC.md × DESIGN.md (Coinbase · #0052ff · Display 400 · Pill 100px)</div>
+    </div>
+  </div>
+
+  <div class="toolbar-groups">
+    <div class="seg" role="group" aria-label="보기 모드">
+      <button type="button" class="active" data-set-view="fit">한 화면 맞춤 (Fit)</button>
+      <button type="button" data-set-view="scroll">1:1 원본 스크롤</button>
+    </div>
+
+    <div class="seg" role="group" aria-label="테마">
+      <button type="button" class="active" data-set-theme="light">라이트</button>
+      <button type="button" data-set-theme="dark">다크</button>
+    </div>
+
+    <div class="seg" role="group" aria-label="역할">
+      <button type="button" class="active" data-set-role="owner">운영자 Owner</button>
+      <button type="button" data-set-role="author">지인 Author</button>
+    </div>
+
+    <div class="seg" role="group" aria-label="6대 상태">
+      <button type="button" class="active" data-set-state="ready">정상</button>
+      <button type="button" data-set-state="initial">초기</button>
+      <button type="button" data-set-state="loading">로딩</button>
+      <button type="button" data-set-state="empty">빈 상태</button>
+      <button type="button" data-set-state="error">오류</button>
+      <button type="button" data-set-state="offline">오프라인</button>
+    </div>
+
+    <div class="seg" role="group" aria-label="특수 시나리오">
+      <button type="button" id="toggleFlowBtn">플로우 선</button>
+      <button type="button" id="toggleSensitiveBtn">S6 민감가림</button>
+      <button type="button" id="toggleFactFailBtn">S3 사실실패</button>
+    </div>
+  </div>
+</header>
+
+<!-- =========================================================================
+     UNIFIED SINGLE-SCREEN ARTBOARD (1920x1060 Auto-Scaled to Fit 100vh)
+     ========================================================================= -->
+<main class="stage-viewport" id="stageViewport">
+  <div class="artboard" id="artboard">
+
+    <!-- Optional Flow Diagram Overlay -->
+    <svg class="flow-svg" viewBox="0 0 1920 1060" fill="none" aria-hidden="true">
+      <defs>
+        <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#0052ff" />
+        </marker>
+        <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#05b169" />
+        </marker>
+      </defs>
+      <!-- S7 QR -> S1 -->
+      <path d="M 480 650 C 480 620, 165 620, 165 600" stroke="#0052ff" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrowBlue)" />
+      <!-- S1 -> S2 -> S3 -> S4 -> S5 -> S6 horizontal chain -->
+      <path d="M 305 180 L 335 180" stroke="#0052ff" stroke-width="2.2" marker-end="url(#arrowBlue)" />
+      <path d="M 620 180 L 650 180" stroke="#0052ff" stroke-width="2.2" marker-end="url(#arrowBlue)" />
+      <path d="M 935 180 L 965 180" stroke="#05b169" stroke-width="2.2" marker-end="url(#arrowGreen)" />
+      <path d="M 1250 180 L 1280 180" stroke="#0052ff" stroke-width="2.2" marker-end="url(#arrowBlue)" />
+      <path d="M 1565 180 L 1595 180" stroke="#0052ff" stroke-width="2.2" marker-end="url(#arrowBlue)" />
+      <!-- S6 PausedSensitive -> S5 Auth Help -->
+      <path d="M 1640 595 C 1640 622, 1420 622, 1420 595" stroke="#cf202f" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrowBlue)" />
+    </svg>
+
+    <!-- ROW 1 HEADER -->
+    <div class="row-strip">
+      <div class="row-label">
+        <span class="eyebrow-chip">MOBILE SHELL · iOS SwiftUI / Android Jetpack Compose (UniFFI AppFacade)</span>
+        <span>S1 온보딩 → S2 홈·진행 → S3 원고·평가 → S4 루브릭 → S5 승인·게시 → S6 WebRTC 관전</span>
+      </div>
+      <div class="flow-hint">
+        <span>각 화면 우측 상단 <strong>[확대]</strong> 클릭 시 1:1 상세 모달 확인 · 상태 전환 시 위험 버튼 실제 Fail-Closed 잠금</span>
+      </div>
+    </div>
+
+    <!-- =====================================================================
+         ROW 1: S1 ~ S6 MOBILE DEVICE FRAMES (6-UP ON ONE SCREEN)
+         ===================================================================== -->
+    <section class="mobile-row" aria-label="모바일 화면 S1~S6">
+
+      <!-- ==================== S1: 온보딩 & QR 페어링 ==================== -->
+      <div class="phone-wrap" data-artboard="S1">
+        <div class="artboard-cap">
+          <div class="cap-left"><span class="sid">S1</span><span class="sname">지인 온보딩 &amp; QR 페어링</span></div>
+          <button class="zoom-chip" type="button" data-zoom="S1">확대</button>
+        </div>
+        <article class="phone-frame" data-init="actionable">
+          <div class="ios-top"><span>9:41</span><div class="island"></div><span>5G · 100%</span></div>
+          <div class="app-status-bar">
+            <span><span class="dot-info"></span> 미페어링 · KeyStore 대기</span>
+            <span class="pol">POL-SEC-03</span>
+          </div>
+
+          <div class="phone-body">
+            <div class="banner st-banner st-initial-tag"><span class="dot-ok"></span><span><strong>초기 (Initial)</strong> — PAO Relay 기본 경로로 1분 페어링</span></div>
+            <div class="banner st-banner st-loading"><span class="dot-info"></span><span><strong>Noise IK 핸드셰이크 중...</strong> (<span class="mono">10s</span>) · 중복 제출 잠금</span></div>
+            <div class="banner st-banner st-error"><span class="dot-danger"></span><span><strong class="txt-danger">초대 만료(5분) 또는 비검증 ws:// 차단</strong> — 새 QR 요청</span></div>
+            <div class="banner st-banner st-offline"><span class="dot-warn"></span><span><strong>오프라인</strong> — 1회용 초대 소진 방지 잠금</span></div>
+
+            <div class="st-empty">
+              <span class="badge">카메라 권한 거부</span>
+              <div class="t-head">초대 코드 붙여넣기로 연결</div>
+              <div class="t-cap">Owner에게 받은 초대 JSON으로 카메라 없이 연결할 수 있어요.</div>
+              <button class="pill-btn pill-primary" type="button">클립보드 붙여넣기</button>
+            </div>
+
+            <div class="st-ready" style="display:flex;flex-direction:column;gap:7px;">
+              <div>
+                <h2 class="display-sm-local">Personal Agent OS 연결</h2>
+                <div class="t-cap" style="margin-top:2px;">명령·승인만 전송하며, 비밀번호는 Mac Host 금고에만 보관됩니다.</div>
+              </div>
+
+              <div class="panel">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <span class="badge">기본 · PAO E2E Relay</span>
+                  <span class="t-cap mono">Noise IK</span>
+                </div>
+                <div class="qr-box">
+                  <div class="qr-reticle">QR SCAN</div>
+                  <div class="t-cap on-dark-soft">Owner Mac(S7) 1회용 QR (<span class="mono">5분</span>)</div>
+                </div>
+                <input class="inp" type="text" value="민수의 iPhone 16" aria-label="기기 이름" />
+                <button class="pill-btn pill-primary lock-load lock-off" type="button" style="width:100%;">QR 코드 스캔하기</button>
+                <button class="pill-btn pill-secondary lock-load lock-off" type="button" style="width:100%;">클립보드 초대 JSON 붙여넣기</button>
+              </div>
+
+              <details class="compact-acc">
+                <summary><span>▸ 고급: Tailscale 사설망 직접 연결</span><span class="t-cap">접힘</span></summary>
+                <div class="acc-body">
+                  <div class="t-cap"><strong class="txt-danger">Owner 토큰 입력 금지</strong> · 루프백/Tailnet 외 <code class="mono">wss://</code> 강제</div>
+                  <input class="inp mono" type="text" value="wss://mac-host.tailnet.ts.net:7878/ws" aria-label="Tailscale 주소" />
+                  <input class="inp mono" type="text" value="host_pk: 9f4c..e21a (핀닝)" aria-label="호스트 공개키" />
+                  <button class="pill-btn pill-outline lock-load lock-off" type="button">기기 키로 사설망 페어링</button>
+                </div>
+              </details>
+            </div>
+          </div>
+          <div class="home-indicator"></div>
+        </article>
+      </div>
+
+      <!-- ==================== S2: 홈 · 세션 & 작업 진행 대시보드 ==================== -->
+      <div class="phone-wrap" data-artboard="S2">
+        <div class="artboard-cap">
+          <div class="cap-left"><span class="sid">S2</span><span class="sname">홈 · 세션 &amp; 작업 진행</span></div>
+          <button class="zoom-chip" type="button" data-zoom="S2">확대</button>
+        </div>
+        <article class="phone-frame" data-init="skeleton">
+          <div class="ios-top"><span>9:41</span><div class="island"></div><span>5G · 100%</span></div>
+          <div class="app-status-bar">
+            <span><span class="dot-ok"></span> PAO Relay 연결</span>
+            <span class="mono author-only">author-a (Device)</span>
+            <span class="mono owner-only">Owner (Mac)</span>
+          </div>
+
+          <div class="phone-body">
+            <div class="st-skel"><span class="badge">HostMsg::Welcome 동기화 중</span><div class="skel-box"></div><div class="skel-bar"></div><div class="skel-box"></div></div>
+            <div class="st-empty">
+              <span class="badge">진행 중인 글 0건</span>
+              <div class="t-head">아직 작성 중인 글이 없습니다</div>
+              <div class="t-cap">내 글쓰기 평가서(S4)를 만들거나 첫 글을 바로 지시해 보세요.</div>
+              <button class="pill-btn pill-primary" type="button">+ 첫 글 지시하기</button>
+            </div>
+            <div class="banner st-banner st-loading"><span class="dot-info"></span><span>새 브리프 세션 생성 중 (<span class="mono">pending_create</span>)</span></div>
+            <div class="banner st-banner st-error"><span class="dot-danger"></span><span><strong class="txt-danger">Interrupted</strong> — Host 재시작으로 중단됨 (자동 재개 금지)</span></div>
+            <div class="banner st-banner st-offline"><span class="dot-warn"></span><span><strong>오프라인 재연결 중 (2s)</strong> — 대기 cmd <span class="mono">1</span>건</span></div>
+
+            <div class="st-ready" style="display:flex;flex-direction:column;gap:7px;">
+              <!-- Urgent Banner Slot (Uncertain / Auth Help) -->
+              <div class="banner banner-dark">
+                <span class="dot-warn" style="margin-top:3px;"></span>
+                <div class="min-w-0" style="flex:1;">
+                  <strong>결과 불명(Uncertain) <span class="mono">1</span>건 · 승인 <span class="mono">1</span>건</strong>
+                  <div class="t-cap on-dark-soft">중복 발행 잠금 · S5에서 증적 확인 필요</div>
+                </div>
+              </div>
+
+              <div class="banner owner-only">
+                <span class="dot-danger" style="margin-top:3px;"></span>
+                <div class="min-w-0" style="flex:1;"><strong class="txt-danger">지인 A Mac 인증 도움 요청 (2FA)</strong></div>
+              </div>
+
+              <!-- Quick Start & Favorite Prompt Chips (General ego-browser + Blog) -->
+              <div class="panel">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <span class="t-head">빠른 실행 &amp; ★ 즐겨찾기 프롬프트</span>
+                  <span class="pol">POL-UI-03</span>
+                </div>
+                <div style="display:flex;gap:4px;">
+                  <button class="pill-btn pill-primary lock-off" type="button" style="flex:1;min-height:24px;padding:3px 6px;font-size:9.5px;">+ 새 대화 · 웹작업</button>
+                  <button class="pill-btn pill-secondary lock-off" type="button" style="flex:1;min-height:24px;padding:3px 6px;font-size:9.5px;">+ 새 블로그 글</button>
+                </div>
+                <div class="fav-strip" aria-label="즐겨찾기 프롬프트 원탭 실행">
+                  <button class="fav-chip s2-fav-jump" type="button" data-prompt="ego-browser로 쿠팡에서 Sony WH-1000XM5 최저가와 배송일 비교해서 표로 정리해줘">★ 🌐 쿠팡 최저가</button>
+                  <button class="fav-chip s2-fav-jump" type="button" data-prompt="ego-browser로 사내 대시보드 일일 매출 차트 열어서 요약해줘">★ 🌐 대시보드 캡처</button>
+                  <button class="fav-chip s2-fav-jump" type="button" data-prompt="/naver-blog 영수증 메모 기반으로 과장 없이 맛집 리뷰 초안 써줘">★ ✍️ 맛집 리뷰</button>
+                </div>
+              </div>
+
+              <!-- 5-Stage Pipeline Card -->
+              <div class="panel">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+                  <div class="t-head min-w-0">성수동 로스터리 3곳 가이드</div>
+                  <span class="badge"><span class="dot-info"></span> 평가 중</span>
+                </div>
+                <div class="t-cap">네이버 · <span class="mono">author-a-naver</span> · Rubric <span class="mono">v3</span></div>
+                <div class="steps-5">
+                  <div class="step-chip">1.브리프✓</div>
+                  <div class="step-chip">2.작성✓</div>
+                  <div class="step-chip now">3.평가</div>
+                  <div class="step-chip">4.임시</div>
+                  <div class="step-chip">5.승인</div>
+                </div>
+                <div class="t-cap">담당: <code class="mono">blog-evaluator</code> (읽기 전용)</div>
+                <div style="display:flex;gap:5px;">
+                  <button class="pill-btn pill-primary" type="button" style="flex:1;">S3 원고 열기</button>
+                  <button class="pill-btn pill-secondary" type="button">S6 관전</button>
+                </div>
+              </div>
+
+              <!-- Author-friendly Quota vs Owner Raw Budget -->
+              <div class="card-white author-only">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <span class="t-head">오늘 작성 가능</span>
+                  <span class="badge"><span class="dot-ok"></span> <span class="mono">3/5</span>편 · 여유</span>
+                </div>
+                <div class="quota-bar"><div class="quota-fill"></div></div>
+                <div class="t-cap">원시 USD 대신 작성 횟수·여유 단계 표시</div>
+              </div>
+
+              <div class="card-white owner-only">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <span class="t-head">Root 예산 원장</span>
+                  <span class="mono t-cap">$1.85/$10 · CLI unknown</span>
+                </div>
+                <div class="t-cap">일/월 한도 정상 · Idle LLM <span class="mono">0</span>회</div>
+              </div>
+
+              <!-- Session & Workflow Row -->
+              <div class="card-white">
+                <div class="row-line">
+                  <div class="min-w-0"><div class="t-head">제주 동쪽 2박3일</div><div class="t-cap">티스토리 · <span class="mono">ReadyForApproval</span></div></div>
+                  <span class="badge mono">승인 1</span>
+                </div>
+                <div class="row-line">
+                  <div class="min-w-0"><div class="t-head">블로그 4역할 WF</div><div class="t-cap">진척 <span class="mono">3/4</span> · Running</div></div>
+                  <button class="pill-btn pill-outline lock-off" type="button" style="min-height:22px;padding:2px 8px;">취소</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="phone-tabbar">
+            <div class="ptab active">홈</div><div class="ptab">대화·원고</div><div class="ptab">평가서</div><div class="ptab">승인(1)</div>
+          </div>
+          <div class="home-indicator"></div>
+        </article>
+      </div>
+
+      <!-- ==================== S3: 대화 창 (일반·ego-browser) & 원고 검토 ==================== -->
+      <div class="phone-wrap" data-artboard="S3">
+        <div class="artboard-cap">
+          <div class="cap-left"><span class="sid">S3</span><span class="sname">대화 창 (웹작업·채팅) &amp; 원고</span></div>
+          <button class="zoom-chip" type="button" data-zoom="S3">확대</button>
+        </div>
+        <article class="phone-frame" data-init="skeleton">
+          <div class="ios-top"><span>9:41</span><div class="island"></div><span>5G · 100%</span></div>
+          <div class="app-status-bar">
+            <span class="t-head">← 대화 세션</span>
+            <span class="mono">Claude · Sonnet ▾</span>
+          </div>
+
+          <div class="phone-body">
+            <div class="st-skel"><span class="badge">대화 이력 · 세션 상태 동기화 중</span><div class="skel-box"></div><div class="skel-box"></div></div>
+            <div class="st-empty">
+              <span class="badge">새 대화 세션</span>
+              <div class="t-head">무엇을 도와드릴까요?</div>
+              <div class="t-cap">일반 질문, ego-browser 웹 작업, 블로그 작성을 바로 지시하거나 ★ 즐겨찾기를 선택하세요.</div>
+            </div>
+            <div class="banner st-banner st-loading"><span class="dot-info"></span><span>에이전트 응답 스트리밍 중 — 하단 [■ 중단] 활성</span></div>
+            <div class="banner st-banner st-error"><span class="dot-danger"></span><span><strong class="txt-danger">PolicyDeny / 사실성 Fail</strong> — 승인·임시저장 잠금</span></div>
+            <div class="banner st-banner st-offline"><span class="dot-warn"></span><span><strong>오프라인</strong> — 입력 초안 보존 · 전송 시 큐 대기</span></div>
+
+            <div class="st-ready" style="display:flex;flex-direction:column;gap:6px;flex:1;min-height:0;">
+              <!-- 1-Tap Switcher: General/Browser Chat vs Blog Draft Review -->
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;flex-shrink:0;">
+                <div class="mini-tabs">
+                  <button class="mini-tab active" type="button" data-s3-view="chat">💬 대화 · 웹작업</button>
+                  <button class="mini-tab" type="button" data-s3-view="draft">📄 원고 · 평가</button>
+                </div>
+                <span class="badge author-only mono">오늘 3/5편</span>
+              </div>
+
+              <!-- MODE A: General Chat & Generic ego-browser Task (DEFAULT VISIBLE!) -->
+              <div id="s3ModeChat" style="display:flex;flex-direction:column;gap:6px;flex:1;min-height:0;">
+                <div class="chat-timeline" id="s3ChatTimeline">
+                  <div class="bubble-row user">
+                    <button class="save-star-btn" type="button" id="s3SaveBubbleBtn" title="이 지시를 즐겨찾기 프롬프트로 저장">☆ 저장</button>
+                    <div class="bubble-u">ego-browser로 쿠팡에서 WH-1000XM5 최저가랑 배송일 비교해줘</div>
+                  </div>
+                  <div class="bubble-row">
+                    <div class="bubble-a">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+                        <strong>🌐 browser-operator</strong>
+                        <span class="badge mono">ego-tab #1</span>
+                      </div>
+                      <div class="t-cap mono">https://www.coupang.com/np/search</div>
+                      <div>고정 템플릿으로 상위 3개 판매처 가격·로켓배송 여부를 수집했습니다. (로그인·결제 미접근)</div>
+                      <div style="display:flex;gap:4px;margin-top:2px;">
+                        <span class="badge">최저 349,000원</span>
+                        <span class="badge txt-info">S6 실시간 관전 →</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- UNMISTAKABLE CHAT COMPOSER UI (Favorite Strip + Mode/Model + Textarea + Send) -->
+                <div class="composer-wrap">
+                  <div class="fav-strip" id="s3FavStrip" aria-label="★ 즐겨찾기 프롬프트 (탭 시 입력창 삽입)">
+                    <button class="fav-chip s3-fav-insert" type="button" data-prompt="ego-browser로 쿠팡에서 Sony WH-1000XM5 최저가와 배송일 비교해줘">★ 🌐 최저가</button>
+                    <button class="fav-chip s3-fav-insert" type="button" data-prompt="ego-browser로 사내 대시보드 열어서 오늘 지표 요약해줘">★ 🌐 대시보드</button>
+                    <button class="fav-chip s3-fav-insert" type="button" data-prompt="/browser-operator ">/browser</button>
+                    <button class="fav-chip" type="button" id="s3AddFavBtn">+ 현재글 저장</button>
+                  </div>
+
+                  <div class="composer-card">
+                    <div class="composer-top">
+                      <button class="composer-pill" type="button" id="s3ModePill">🌐 ego-browser ▾</button>
+                      <button class="composer-pill mono" type="button" id="s3ModelPill">Claude · Sonnet ▾</button>
+                      <span class="t-cap" style="margin-left:auto;">IME 보호</span>
+                    </div>
+                    <textarea id="s3ComposerInput" class="composer-ta" rows="2" placeholder="채팅이나 웹 작업 지시를 입력하세요... (★ 칩 클릭 시 삽입, 자동 전송 안 함)" aria-label="채팅 입력창"></textarea>
+                    <div class="composer-foot">
+                      <div class="composer-tools">
+                        <button class="composer-icon-btn" type="button" title="파일/URL/이미지 첨부">+ 첨부</button>
+                        <button class="composer-icon-btn" type="button" id="s3OpenFavHint" title="저장된 프롬프트 즐겨찾기 서랍">★ 즐겨찾기</button>
+                      </div>
+                      <button id="s3SendBtn" class="composer-send lock-off" type="button">↑ 전송</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- MODE B: Blog Draft Reading-First 80% + 1-Line EvalReport Pill -->
+              <div id="s3ModeDraft" class="hidden" style="display:flex;flex-direction:column;gap:6px;flex:1;min-height:0;">
+                <button class="eval-pill" type="button" id="s3EvalPill">
+                  <span id="s3EvalSummary"><span class="dot-ok"></span> 사실성 통과 12/12 · 문체 4/5 (v3)</span>
+                  <span>▾</span>
+                </button>
+
+                <div class="eval-axes" id="s3EvalAxes">
+                  <div class="axis-card">
+                    <div class="t-cap"><strong>축 A · 사실성</strong></div>
+                    <div id="s3AxisA" class="mono" style="font-size:9.5px;font-weight:600;"><span class="txt-ok">PASS</span> 12/12</div>
+                  </div>
+                  <div class="axis-card">
+                    <div class="t-cap"><strong>축 B · 저자 취향</strong></div>
+                    <div class="mono" style="font-size:9.5px;font-weight:600;">필수 5/5 · 합산금지</div>
+                  </div>
+                </div>
+
+                <div class="card-white" style="flex:1;justify-content:space-between;">
+                  <div style="display:flex;flex-direction:column;gap:5px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;">
+                      <span class="badge mono">5,420자 정본 · 9a4f..c2</span>
+                      <span class="t-cap txt-info">Diff 비교</span>
+                    </div>
+                    <div class="t-body" style="color:var(--text-primary);">
+                      성수역 3번 출구 도보 6분 거리의 A 로스터리는 평일 <span class="mono">09:00~20:00</span> 운영하며 싱글오리진 핸드드립을 <span class="mono">6,500</span>원에 제공합니다.
+                      <span class="txt-info" style="font-weight:600;">[근거 2건 ▾]</span>
+                    </div>
+                    <div class="panel" style="padding:5px 7px;">
+                      <div class="t-cap"><strong>1차 출처 #1</strong> (<span class="mono">2026-11-28</span> 방문 영수증): "핸드드립 6,500원 확인" · <span class="mono">supported</span></div>
+                    </div>
+                    <div class="img-slot">
+                      <div class="t-cap" style="font-weight:600;color:var(--text-primary);">첨부 사진 #1 (16:9 Contain)</div>
+                      <div class="t-cap mono">ImageInspector: pass</div>
+                      <div class="opaque-mask hidden" id="s3LeakMask">
+                        <strong style="font-size:10px;">🔒 sensitive_leak 차단</strong>
+                        <span class="t-cap on-dark-soft">쿠키/토큰 노출 탐지 — 이미지 가림</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div style="display:flex;gap:5px;">
+                  <button id="s3EditToChatBtn" class="pill-btn pill-secondary lock-load lock-off" type="button" style="flex:1;">✎ 대화로 수정 요청</button>
+                  <button id="s3DraftBtn" class="pill-btn pill-primary lock-pub lock-load lock-err lock-off" type="button" style="flex:1;">임시저장 요청</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="phone-tabbar">
+            <div class="ptab">홈</div><div class="ptab active">대화·원고</div><div class="ptab">평가서</div><div class="ptab">승인(1)</div>
+          </div>
+          <div class="home-indicator"></div>
+        </article>
+      </div>
+
+      <!-- ==================== S4: 저자 개인 평가서 (AuthorRubric) ==================== -->
+      <div class="phone-wrap" data-artboard="S4">
+        <div class="artboard-cap">
+          <div class="cap-left"><span class="sid">S4</span><span class="sname">저자 개인 평가서 (Rubric)</span></div>
+          <button class="zoom-chip" type="button" data-zoom="S4">확대</button>
+        </div>
+        <article class="phone-frame" data-init="skeleton">
+          <div class="ios-top"><span>9:41</span><div class="island"></div><span>5G · 100%</span></div>
+          <div class="app-status-bar">
+            <span class="t-head">AuthorRubric <span class="mono">v3</span></span>
+            <span class="pol">author-a 격리</span>
+          </div>
+
+          <div class="phone-body">
+            <div class="st-skel"><span class="badge">본인 평가서 조회 중</span><div class="skel-box"></div><div class="skel-bar"></div></div>
+            <div class="st-empty">
+              <span class="badge">신규 저자 3경로 시작</span>
+              <div class="t-head">설문 없이 바로 시작하세요</div>
+              <div class="t-cap">기본 기준으로 첫 글을 써보며 취향 후보를 만들 수 있어요.</div>
+              <button class="pill-btn pill-primary" type="button" style="width:100%;">기본 기준으로 첫 글 쓰기</button>
+              <button class="pill-btn pill-secondary" type="button" style="width:100%;">30초 3문항 A/B 선택</button>
+            </div>
+            <div class="banner st-banner st-loading"><span class="dot-info"></span><span>기존 글 특징 추출 중 (과거 사실오류 제외)</span></div>
+            <div class="banner st-banner st-error"><span class="dot-danger"></span><span><strong class="txt-danger">AuthorScopeViolation</strong> — 본인 평가서만 허용</span></div>
+            <div class="banner st-banner st-offline"><span class="dot-warn"></span><span><strong>오프라인</strong> — v3 읽기 전용 (승인·삭제 잠금)</span></div>
+
+            <div class="st-ready" style="display:flex;flex-direction:column;gap:6px;">
+              <div class="banner">
+                <span class="dot-info" style="margin-top:3px;"></span>
+                <span>공통 사실성·안전은 고정, 여기선 본인 문체 취향만 관리합니다.</span>
+              </div>
+
+              <!-- Active Rules -->
+              <div class="panel">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <span class="t-head">활성 규칙 (네이버 정보성)</span>
+                  <span class="badge mono">v1~v3</span>
+                </div>
+                <div class="row-line"><span class="min-w-0"><strong>[필수]</strong> 첫 문단에 결론·이용조건</span><span class="badge mono">근거3</span></div>
+                <div class="row-line"><span class="min-w-0"><strong>[선호]</strong> 과장 금지, 담백한 구어체</span><span class="badge mono">근거5</span></div>
+                <div class="row-line"><span class="min-w-0"><strong>[반례]</strong> 출처 없는 할인 홍보 금지</span><span class="badge">고정</span></div>
+              </div>
+
+              <!-- 3-Question 30s Quick A/B Preview -->
+              <div class="card-white">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <span class="t-head">30초 3문항 A/B 보정</span>
+                  <span class="badge mono">1/3 도입부</span>
+                </div>
+                <div class="eval-axes">
+                  <div class="axis-card"><strong>A 정보형</strong><div class="t-cap">성수역 6분 · 09시 오픈</div></div>
+                  <div class="axis-card"><strong>B 묘사형</strong><div class="t-cap">햇살 골목 · 원두 향기</div></div>
+                </div>
+              </div>
+
+              <!-- Personal Candidate-Only Approval -->
+              <div class="panel">
+                <div class="t-head">성찰 후보 <span class="mono">#12</span> <span class="badge"><span class="dot-ok"></span> Holdout 통과</span></div>
+                <div class="t-cap">"결론 불릿 3개 이내" (본인 AuthorProfile 한정)</div>
+                <div style="display:flex;gap:5px;">
+                  <button class="pill-btn pill-primary lock-load lock-off" type="button" style="flex:1;">승인</button>
+                  <button class="pill-btn pill-secondary lock-load lock-off" type="button" style="flex:1;">거절</button>
+                </div>
+              </div>
+
+              <button class="pill-btn pill-danger lock-load lock-off" type="button" style="width:100%;">동의 철회 · 파생 데이터 삭제 (POL-DATA-03)</button>
+            </div>
+          </div>
+
+          <div class="phone-tabbar">
+            <div class="ptab">홈</div><div class="ptab">대화·원고</div><div class="ptab active">평가서</div><div class="ptab">승인(1)</div>
+          </div>
+          <div class="home-indicator"></div>
+        </article>
+      </div>
+
+      <!-- ==================== S5: 승인 대기함 & 최종 게시 승인 ==================== -->
+      <div class="phone-wrap" data-artboard="S5">
+        <div class="artboard-cap">
+          <div class="cap-left"><span class="sid">S5</span><span class="sname">승인 대기함 &amp; 최종 게시</span></div>
+          <button class="zoom-chip" type="button" data-zoom="S5">확대</button>
+        </div>
+        <article class="phone-frame" data-init="skeleton">
+          <div class="ios-top"><span>9:41</span><div class="island"></div><span>5G · 100%</span></div>
+          <div class="app-status-bar">
+            <span class="t-head">외부 게시 최종 승인</span>
+            <span class="mono">TTL 03:48:12</span>
+          </div>
+
+          <div class="phone-body">
+            <div class="st-skel"><span class="badge">PublishIntent 동기화 중 (승인 잠금)</span><div class="skel-box"></div><div class="skel-bar"></div></div>
+            <div class="st-empty">
+              <span class="badge">대기 승인 0건</span>
+              <div class="t-head">확인할 승인 요청이 없습니다</div>
+              <div class="t-cap">미해결 Uncertain 항목도 모두 정리되었습니다.</div>
+            </div>
+            <div class="banner st-banner st-loading"><span class="dot-info"></span><span><strong>Dispatching...</strong> 중복 클릭 방지 잠금</span></div>
+            <div class="banner st-banner st-error"><span class="dot-danger"></span><span><strong class="txt-danger">draft-read 불일치</strong> — 기존 승인 무효화</span></div>
+            <div class="banner st-banner st-offline"><span class="dot-warn"></span><span><strong>오프라인</strong> — 게시/로그인 승인 전면 잠금</span></div>
+
+            <div class="st-ready" style="display:flex;flex-direction:column;gap:6px;">
+              <!-- Sub-mode switcher: Final Publish / Uncertain 2-Step / Expired Re-verify -->
+              <div class="mini-tabs">
+                <button class="mini-tab active" type="button" data-s5="publish">최종 게시</button>
+                <button class="mini-tab" type="button" data-s5="uncertain">Uncertain</button>
+                <button class="mini-tab" type="button" data-s5="expired">만료 재조회</button>
+              </div>
+
+              <!-- Mode 1: Final Publish Approval (Korean summary + draft-read + Progressive Tech Details) -->
+              <div id="s5-publish" style="display:flex;flex-direction:column;gap:6px;">
+                <div class="card-white">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <span class="badge"><span class="dot-danger"></span> 1회성 전용</span>
+                    <span class="pol">ApproveForSession 금지</span>
+                  </div>
+                  <div class="t-head" style="font-size:12px;">네이버 블로그(<code class="mono">내 맛집블로그</code>)에 <strong>전체 공개</strong>로 발행할까요?</div>
+                  <div class="t-cap">카테고리: 성수동 카페 · #성수동 #로스터리</div>
+                </div>
+
+                <div class="banner">
+                  <span class="dot-ok" style="margin-top:3px;"></span>
+                  <span><strong>draft-read 100% 일치</strong> — 서버 임시글 제목·본문·사진 대조 완료</span>
+                </div>
+
+                <details class="compact-acc" id="s5TechAcc">
+                  <summary><span>▸ 기술 상세 보기 (해시 · 레시피)</span><span class="mono t-cap">7c1e..90</span></summary>
+                  <div class="acc-body mono">
+                    <div>rev_003 · sha256: 9a4f8b..c2</div>
+                    <div>action_hash: 7c1e..90 · naver-blog v2.1</div>
+                  </div>
+                </details>
+
+                <div style="display:flex;gap:5px;">
+                  <button class="pill-btn pill-danger lock-load lock-off" type="button">거절</button>
+                  <button class="pill-btn pill-primary lock-pub lock-load lock-err lock-off" type="button" style="flex:1;">1회성 최종 발행 승인</button>
+                </div>
+              </div>
+
+              <!-- Mode 2: Uncertain 2-Step Recovery Wizard -->
+              <div id="s5-uncertain" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
+                <div class="banner banner-dark">
+                  <span class="dot-warn" style="margin-top:3px;"></span>
+                  <div><strong>⚠ 결과 불명 (Uncertain)</strong><div class="t-cap on-dark-soft">자동 재발행 영구 잠금 (POL-PUB-04)</div></div>
+                </div>
+                <div class="panel">
+                  <div class="t-head">Step 1 · 원격 증적 조회 (필수)</div>
+                  <button id="s5EvBtn" class="pill-btn pill-primary lock-load lock-off" type="button">원격 글 ID · draft-read 조회</button>
+                  <button class="pill-btn pill-primary" type="button" disabled>재발행 영구 잠김</button>
+                </div>
+                <div class="panel">
+                  <div class="t-head">Step 2 · 수동 확정</div>
+                  <div style="display:flex;gap:4px;">
+                    <button class="pill-btn pill-secondary s5-step2" type="button" disabled style="flex:1;">올라갔어요</button>
+                    <button class="pill-btn pill-outline s5-step2" type="button" disabled style="flex:1;">임시저장 복귀</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Mode 3: Expired TTL One-Click Re-verify -->
+              <div id="s5-expired" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
+                <div class="banner">
+                  <span class="dot-warn" style="margin-top:3px;"></span>
+                  <span><strong>승인 TTL 만료</strong> — 원격 임시저장(<span class="mono">DraftSaved</span>)은 안전 보존됨</span>
+                </div>
+                <button class="pill-btn pill-primary lock-load lock-off" type="button" style="width:100%;">Re-verify &amp; Reopen (재대조 새 승인)</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="phone-tabbar">
+            <div class="ptab">홈</div><div class="ptab">대화·원고</div><div class="ptab">평가서</div><div class="ptab active">승인(1)</div>
+          </div>
+          <div class="home-indicator"></div>
+        </article>
+      </div>
+
+      <!-- ==================== S6: 실시간 브라우저 관전 (WebRTC) ==================== -->
+      <div class="phone-wrap" data-artboard="S6">
+        <div class="artboard-cap">
+          <div class="cap-left"><span class="sid">S6</span><span class="sname">실시간 브라우저 관전</span></div>
+          <button class="zoom-chip" type="button" data-zoom="S6">확대</button>
+        </div>
+        <article class="phone-frame" data-init="actionable">
+          <div class="ios-top"><span>9:41</span><div class="island"></div><span>5G · 100%</span></div>
+          <div class="app-status-bar">
+            <span id="s6StatusBadge"><span class="dot-ok"></span> Streaming · 수신전용</span>
+            <span class="mono">720p 12fps</span>
+          </div>
+
+          <div class="phone-body">
+            <div class="banner st-banner st-initial-tag"><span class="dot-ok"></span><span><strong>초기 (Idle)</strong> — 단일 작업 탭 1개만 DTLS-SRTP 수신</span></div>
+            <div class="banner st-banner st-loading"><span class="dot-info"></span><span><strong>Negotiating</strong> — Noise 시그널링 · TURN 발급 중</span></div>
+            <div class="banner st-banner st-error"><span class="dot-danger"></span><span><strong class="txt-danger">Revoked / Failed</strong> — 전체 화면 대체 송출 금지</span></div>
+            <div class="banner st-banner st-offline"><span class="dot-warn"></span><span><strong>ICE 재협상 중</strong> — 단절 시 명령 재실행 없음</span></div>
+
+            <div class="st-empty">
+              <span class="badge">열린 Ego 탭 0개</span>
+              <div class="t-head">실행 중인 브라우저 탭 없음</div>
+              <button class="pill-btn pill-secondary" type="button">S3로 돌아가기</button>
+            </div>
+
+            <div class="st-ready" style="display:flex;flex-direction:column;gap:6px;flex:1;">
+              <div class="banner">
+                <span class="dot-warn" style="margin-top:3px;"></span>
+                <span><code class="mono">author-a-naver</code> 세션 만료 임박 — 사전 갱신 권장</span>
+              </div>
+
+              <!-- Isolated Single-Tab WebRTC Stage + PausedSensitive Overlay -->
+              <div class="webrtc-stage">
+                <div style="display:flex;justify-content:space-between;font-size:9px;" class="on-dark-soft mono">
+                  <span>ego-tab #1 · editor.blog.naver</span>
+                  <span>AI호출 0회</span>
+                </div>
+                <div style="text-align:center;">
+                  <div style="font-size:11.5px;font-weight:600;">네이버 스마트에디터 임시저장 중</div>
+                  <div class="t-cap on-dark-soft">전용 프로필: <span class="mono">author-a/naver</span></div>
+                </div>
+                <div style="display:flex;justify-content:space-between;font-size:9px;" class="on-dark-soft mono">
+                  <span>ICE Direct · 180ms</span><span>DTLS-SRTP</span>
+                </div>
+
+                <!-- Mandatory Opaque PausedSensitive Overlay -->
+                <div class="opaque-mask hidden" id="s6SensitiveOverlay">
+                  <strong style="font-size:11px;">🔒 민감 화면 보호 중 (PausedSensitive)</strong>
+                  <div class="t-cap on-dark-soft">2FA·로그인 화면은 영상·녹화·원격제어 즉시 차단</div>
+                  <button class="pill-btn pill-primary author-only lock-off" type="button" style="margin-top:3px;">Owner에게 Mac 인증 도움 요청</button>
+                  <button class="pill-btn pill-primary owner-only lock-off" type="button" style="margin-top:3px;" id="s6ResumeBtn">Mac 인증 완료 · 작업 재개</button>
+                </div>
+              </div>
+
+              <!-- Controls (hidden during PausedSensitive) -->
+              <div id="s6Controls" style="display:flex;gap:5px;">
+                <button class="pill-btn pill-secondary" type="button" style="flex:1;">일시정지</button>
+                <button class="pill-btn pill-secondary" type="button" style="flex:1;">Preview 강등</button>
+              </div>
+
+              <!-- Phase 2 BrowserLease Reserved Slot -->
+              <div class="panel">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <span class="t-head">Phase 2 BrowserLease</span>
+                  <span class="badge mono">OFF · gen#4</span>
+                </div>
+                <div class="t-cap">원격 제어권 인계 예약 슬롯 (1단계 수신 전용)</div>
+              </div>
+
+              <!-- Always-Visible Escape Bar -->
+              <div style="display:flex;gap:5px;margin-top:auto;">
+                <button class="pill-btn pill-outline" type="button" style="flex:1;">관전 종료 → S3</button>
+                <button class="pill-btn pill-secondary" type="button">S5 상태</button>
+              </div>
+            </div>
+          </div>
+          <div class="home-indicator"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ROW 2 HEADER -->
+    <div class="row-strip">
+      <div class="row-label">
+        <span class="eyebrow-chip">DESKTOP SHELL · macOS GPUI 3-Pane (≥ 720px)</span>
+        <span>S7 운영자(Owner) 관리 콘솔 + 좌측 네비/세션 사이드바 + 우측 컨텍스트 인스펙터</span>
+      </div>
+      <div class="flow-hint">
+        <span>Role::Owner 전용 쓰기 제어 · Author 모드 전환 시 타 저자 데이터·QR·원시 USD 완전 격리</span>
+      </div>
+    </div>
+
+    <!-- =====================================================================
+         ROW 2: MACOS DESKTOP GPUI 3-PANE SHELL (S7 FULL CONSOLE)
+         ===================================================================== -->
+    <section class="desktop-row" data-artboard="S7" aria-label="macOS Desktop GPUI 3-Pane S7">
+      <article class="mac-window" data-init="skeleton">
+        <div class="mac-titlebar">
+          <div style="display:flex;align-items:center;gap:12px;">
+            <div class="traffic-lights"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span></div>
+            <span class="sid">S7</span>
+            <span class="t-head">Personal Agent OS — macOS Desktop GPUI 3-Pane Shell (Host Single Actor)</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="badge"><span class="dot-ok"></span> Local Direct (127.0.0.1:7878)</span>
+            <span class="pol">POL-AUTH-01</span>
+            <span class="pol">POL-DATA-05</span>
+            <span class="pol">POL-BUDGET-05</span>
+            <button class="zoom-chip" type="button" data-zoom="S7">확대</button>
+          </div>
+        </div>
+
+        <div class="mac-3pane">
+          <!-- LEFT PANE: Navigation & Sessions (UI_SPEC §2.1) -->
+          <aside class="pane-left">
+            <div class="panel" style="padding:7px 8px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span class="t-head owner-only">Role::Owner (로컬)</span>
+                <span class="t-head author-only">Role::Device (격리)</span>
+                <span class="dot-ok"></span>
+              </div>
+              <div class="t-cap mono">Mac mini Host · v2.1</div>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:3px;">
+              <div class="t-cap" style="padding:0 4px;">섹션 메뉴 (AppSection)</div>
+              <div class="nav-item"><span>홈 · 진행 (S2)</span><span class="badge mono">2</span></div>
+              <div class="nav-item"><span>대화 · 원고 (S3)</span><span class="t-cap mono">rev_003</span></div>
+              <div class="nav-item"><span>평가서 (S4)</span><span class="t-cap mono">v3</span></div>
+              <div class="nav-item"><span>승인 대기함 (S5)</span><span class="badge mono">1</span></div>
+              <div class="nav-item active"><span>운영자 관리 (S7)</span><span class="dot-info"></span></div>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:4px;margin-top:auto;">
+              <div class="t-cap" style="padding:0 4px;">활성 세션</div>
+              <div class="card-white" style="padding:6px 8px;">
+                <div class="t-head">성수동 로스터리 3곳</div>
+                <div class="t-cap mono">blog-evaluator · Running</div>
+              </div>
+              <button class="pill-btn pill-primary lock-off" type="button" style="width:100%;">+ 새 세션</button>
+            </div>
+          </aside>
+
+          <!-- CENTER PANE: S7 Owner Admin Console (All 6 Tabs) -->
+          <div class="pane-center">
+            <div class="st-skel"><span class="badge">RefreshAdmin(Devices|Accounts|Skills|Stats) 로딩 중</span><div class="skel-box"></div><div class="skel-bar"></div></div>
+            <div class="st-empty">
+              <span class="badge">관리 리소스 0건</span>
+              <div class="t-head">지인 기기 초대 QR을 생성하거나 테스트 계정을 금고에 등록하세요</div>
+              <button class="pill-btn pill-primary owner-only" type="button">+ 1회용 초대 QR 생성</button>
+            </div>
+            <div class="banner st-banner st-loading"><span class="dot-info"></span><span>관리 요청 처리 중 — 비밀번호는 전송 직후 메모리 소거</span></div>
+            <div class="banner st-banner st-error"><span class="dot-danger"></span><span><strong class="txt-danger">UnauthorizedOwnerOnly / SHA-256 변조 차단</strong> — ADR-020 Keychain 보호</span></div>
+            <div class="banner st-banner st-offline"><span class="dot-warn"></span><span><strong>Mac Host 데몬 연결 대기 중</strong> — 모든 관리 쓰기 버튼 잠금</span></div>
+
+            <!-- Author Read-Only Scoped View -->
+            <div class="st-ready author-only" style="display:flex;flex-direction:column;gap:10px;flex:1;">
+              <div class="banner">
+                <span class="dot-danger" style="margin-top:3px;"></span>
+                <div><strong class="txt-danger">Author (Role::Device) 쓰기 차단 및 격리 (POL-AUTH-01 · POL-DATA-01)</strong> — 타 저자 데이터, 초대 QR, 계정 금고 쓰기, 공용 레시피 승격, 원시 USD 원장은 숨김 및 Host 거부됩니다.</div>
+              </div>
+              <div class="s7-cols" style="grid-template-columns:1fr 1fr;">
+                <div class="panel">
+                  <div class="t-head">내 허용 계정 별칭 (읽기 전용)</div>
+                  <div class="row-line"><span class="mono">author-a-naver</span><span class="badge">전용 Ego 프로필</span></div>
+                </div>
+                <div class="panel">
+                  <div class="t-head">활성 스킬 요약 (읽기 전용)</div>
+                  <div class="row-line"><span class="mono">naver-blog v2.1</span><span class="badge">검증됨</span></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Owner Full 6-Tab Console (3-Column Overview Grid so everything is visible at once!) -->
+            <div class="st-ready owner-only" style="display:flex;flex-direction:column;gap:8px;flex:1;min-height:0;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <div class="mini-tabs">
+                  <button class="mini-tab active" type="button" data-s7="overview">한눈에 전체 (6탭 요약)</button>
+                  <button class="mini-tab" type="button" data-s7="devices">1. 기기·QR</button>
+                  <button class="mini-tab" type="button" data-s7="accounts">2. 금고·프로필</button>
+                  <button class="mini-tab" type="button" data-s7="skills">3. 스킬·PbD</button>
+                  <button class="mini-tab" type="button" data-s7="models">4. 모델·agy·예산</button>
+                  <button class="mini-tab" type="button" data-s7="audit">5-6. WF·감사</button>
+                </div>
+                <span class="t-cap mono">7 Built-in Runtime Skills · Idle LLM 0</span>
+              </div>
+
+              <div class="s7-cols" id="s7Grid">
+                <!-- Col 1: Devices & High-Contrast QR + Vault Accounts -->
+                <div class="panel" data-s7-col="devices accounts">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <span class="t-head">1. 기기·QR &amp; 2. 계정 금고</span>
+                    <button class="pill-btn pill-primary lock-load lock-off" type="button" style="min-height:24px;padding:3px 9px;">+ 5분 QR</button>
+                  </div>
+                  <div style="display:flex;gap:8px;align-items:center;">
+                    <div class="qr-static" aria-label="정적 고대비 QR">
+                      <div class="qr-matrix"></div>
+                      <span class="mono" style="font-size:8.5px;">05:00 QR</span>
+                    </div>
+                    <div style="flex:1;min-width:0;">
+                      <div class="row-line"><span class="min-w-0"><strong>민수 iPhone</strong> <span class="mono">author-a</span></span><button class="pill-btn pill-danger lock-off" type="button" style="min-height:20px;padding:1px 6px;font-size:9px;">폐기</button></div>
+                      <div class="row-line"><span class="min-w-0"><strong>지현 Galaxy</strong> <span class="mono">author-b</span></span><button class="pill-btn pill-danger lock-off" type="button" style="min-height:20px;padding:1px 6px;font-size:9px;">폐기</button></div>
+                      <div class="t-cap" style="margin-top:3px;">금고(<code class="mono">vault.enc</code>): <code class="mono">author-a-naver</code> · <code class="mono">qa-sandbox</code> (계정별 Ego 프로필 격리)</div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Col 2: Multi-Model Providers (Claude / agy / Codex / Direct API) & Budget TTL -->
+                <div class="panel" data-s7-col="models">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <span class="t-head">4. 멀티 모델(CLI·agy·API) &amp; 예산</span>
+                    <span class="badge mono">TTL 4h</span>
+                  </div>
+                  <div class="row-line"><span>Claude Code CLI · <code class="mono">writer</code></span><span class="mono t-cap">unknown (CLI)</span></div>
+                  <div class="row-line"><span><strong>Antigravity CLI (<code class="mono">agy</code>)</strong></span><span class="badge mono">stream-json · Spike</span></div>
+                  <div class="row-line"><span>Direct API (Hard-Cap 원장)</span><span class="mono t-cap">$1.85 / $10.00</span></div>
+                  <div class="row-line"><span><code class="mono">PublishIntent</code> 분리 TTL</span><span class="mono t-cap">2h~24h (기본 4h)</span></div>
+                  <div class="row-line"><span>루프 <code class="mono">fingerprint</code> 감시</span><span class="t-cap"><span class="dot-ok"></span> 0/2 · 승격 ≤ 1</span></div>
+                </div>
+
+                <!-- Col 3: Skills / PbD Test Whitelist + Workflows & Audit Log -->
+                <div class="panel" data-s7-col="skills audit">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <span class="t-head">3. 스킬·PbD &amp; 5-6. 감사 로그</span>
+                    <span class="badge"><span class="dot-ok"></span> Holdout PASS</span>
+                  </div>
+                  <div class="row-line"><span><code class="mono">naver-blog v2.1</code> (PbD 테스트 전용)</span><button class="pill-btn pill-secondary lock-off" type="button" style="min-height:20px;padding:1px 7px;font-size:9px;">롤백</button></div>
+                  <div class="row-line"><span>공용 후보 <span class="mono">#19</span> (<code class="mono">SiteMemory</code>)</span><button class="pill-btn pill-primary lock-off" type="button" style="min-height:20px;padding:1px 7px;font-size:9px;">승격</button></div>
+                  <div class="row-line"><span class="mono t-cap">00:02 PolicyDeny</span><span class="txt-danger mono t-cap">writer→browser</span></div>
+                  <div class="row-line"><span class="mono t-cap">00:01 PublishIntent</span><span class="mono t-cap">Ready (7c1e..90)</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT PANE: Context Inspector (UI_SPEC §2.1) -->
+          <aside class="pane-right">
+            <div class="mini-tabs">
+              <button class="mini-tab active" type="button">1. 근거·Eval</button>
+              <button class="mini-tab" type="button">2. 승인(1)</button>
+              <button class="mini-tab" type="button">3. 결과물</button>
+              <button class="mini-tab" type="button">4. 관전</button>
+            </div>
+            <div class="card-white">
+              <div class="t-head">우측 컨텍스트 인스펙터</div>
+              <div class="row-line"><span>축 A 사실성 게이트</span><span class="mono txt-ok" style="font-weight:600;">PASS 12/12</span></div>
+              <div class="row-line"><span>축 B Rubric v3</span><span class="mono">필수 5/5 · 합산금지</span></div>
+              <div class="row-line"><span>원고 정본</span><span class="mono">rev_003 (5,420자)</span></div>
+            </div>
+            <div class="card-white owner-only" style="margin-top:auto;">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span class="t-head">Root 예산 · 긴급 정지</span>
+                <span class="mono t-cap">$1.85 / $10</span>
+              </div>
+              <button class="pill-btn pill-danger lock-off" type="button" style="width:100%;">EmergencyStop (호스트 전역 중단)</button>
+            </div>
+          </aside>
+        </div>
+      </article>
+    </section>
+  </div>
+</main>
+
+<!-- =========================================================================
+     1:1 FOCUS INSPECTOR MODAL (Click any screen's [확대] button)
+     ========================================================================= -->
+<div class="focus-backdrop" id="focusModal" role="dialog" aria-modal="true" aria-label="화면 확대 보기">
+  <div class="focus-shell">
+    <div class="focus-head">
+      <strong id="focusTitle">화면 1:1 확대 보기</strong>
+      <button class="pill-btn pill-secondary" type="button" id="closeFocusBtn">닫기 (Esc)</button>
+    </div>
+    <div class="focus-content" id="focusContent"></div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const root = document.documentElement;
+  const artboard = document.getElementById('artboard');
+  const viewport = document.getElementById('stageViewport');
+
+  /* 1. Auto-Fit Master Artboard (1920x1060) onto ANY Desktop Screen in ONE View */
+  function fitArtboard() {
+    if (root.getAttribute('data-view') !== 'fit') {
+      artboard.style.transform = '';
+      return;
+    }
+    const vw = viewport.clientWidth - 16;
+    const vh = viewport.clientHeight - 12;
+    const scale = Math.min(vw / 1920, vh / 1060, 1);
+    artboard.style.transform = `scale(${scale.toFixed(4)})`;
+  }
+  window.addEventListener('resize', fitArtboard);
+
+  /* 2. Fail-Closed Lock Sync across ALL 7 Screens */
+  let factFailed = false;
+  let uncertainEvidence = false;
+
+  function syncLocks() {
+    const st = root.getAttribute('data-state');
+    const role = root.getAttribute('data-role');
+
+    document.querySelectorAll('.lock-load, .lock-err, .lock-off, .lock-pub').forEach(btn => {
+      let locked = false;
+      if (st === 'loading' && btn.classList.contains('lock-load')) locked = true;
+      if (st === 'error' && btn.classList.contains('lock-err')) locked = true;
+      if (st === 'offline' && btn.classList.contains('lock-off')) locked = true;
+      if (btn.id === 's3DraftBtn' && factFailed) locked = true;
+      btn.disabled = locked;
+    });
+
+    document.querySelectorAll('.s5-step2').forEach(btn => {
+      btn.disabled = !uncertainEvidence || st === 'offline' || st === 'loading';
+    });
+
+    const acc = document.getElementById('s5TechAcc');
+    if (acc) acc.open = (role === 'owner');
+  }
+
+  function bindGroup(attr, targetAttr, onChange) {
+    document.querySelectorAll(`[${attr}]`).forEach(btn => {
+      btn.addEventListener('click', () => {
+        root.setAttribute(targetAttr, btn.getAttribute(attr));
+        document.querySelectorAll(`[${attr}]`).forEach(b => b.classList.toggle('active', b === btn));
+        if (onChange) onChange();
+        syncLocks();
+      });
+    });
+  }
+
+  bindGroup('data-set-view', 'data-view', fitArtboard);
+  bindGroup('data-set-theme', 'data-theme');
+  bindGroup('data-set-role', 'data-role');
+  bindGroup('data-set-state', 'data-state');
+
+  /* 3. Special Scenario Toggles */
+  const flowBtn = document.getElementById('toggleFlowBtn');
+  flowBtn.addEventListener('click', () => {
+    const on = root.getAttribute('data-flow') === 'on';
+    root.setAttribute('data-flow', on ? 'off' : 'on');
+    flowBtn.classList.toggle('active', !on);
+  });
+
+  const sensBtn = document.getElementById('toggleSensitiveBtn');
+  function setSensitive(on) {
+    document.getElementById('s6SensitiveOverlay').classList.toggle('hidden', !on);
+    document.getElementById('s6Controls').classList.toggle('hidden', on);
+    document.getElementById('s6StatusBadge').innerHTML = on
+      ? '<span class="dot-danger"></span> PausedSensitive'
+      : '<span class="dot-ok"></span> Streaming · 수신전용';
+    sensBtn.classList.toggle('active', on);
+  }
+  sensBtn.addEventListener('click', () => setSensitive(!sensBtn.classList.contains('active')));
+  document.getElementById('s6ResumeBtn').addEventListener('click', () => setSensitive(false));
+
+  const factBtn = document.getElementById('toggleFactFailBtn');
+  factBtn.addEventListener('click', () => {
+    factFailed = !factFailed;
+    factBtn.classList.toggle('active', factFailed);
+    if (factFailed) switchS3View('draft');
+    document.getElementById('s3LeakMask').classList.toggle('hidden', !factFailed);
+    document.getElementById('s3EvalSummary').innerHTML = factFailed
+      ? '<span class="dot-danger"></span> <span class="txt-danger">사실성 미충족 1건 · 잠금</span>'
+      : '<span class="dot-ok"></span> 사실성 통과 12/12 · 문체 4/5 (v3)';
+    document.getElementById('s3AxisA').innerHTML = factFailed
+      ? '<span class="txt-danger">FAIL</span> 확인불가 1'
+      : '<span class="txt-ok">PASS</span> 12/12';
+    syncLocks();
+  });
+
+  /* 4. S3 Chat/Draft Switcher, Favorite Prompt Insert (POL-UI-03), Interactive Composer */
+  function switchS3View(mode) {
+    document.querySelectorAll('[data-s3-view]').forEach(b => b.classList.toggle('active', b.getAttribute('data-s3-view') === mode));
+    document.getElementById('s3ModeChat').classList.toggle('hidden', mode !== 'chat');
+    document.getElementById('s3ModeDraft').classList.toggle('hidden', mode !== 'draft');
+  }
+  document.querySelectorAll('[data-s3-view]').forEach(btn => {
+    btn.addEventListener('click', () => switchS3View(btn.getAttribute('data-s3-view')));
+  });
+  document.getElementById('s3EditToChatBtn').addEventListener('click', () => {
+    switchS3View('chat');
+    const ta = document.getElementById('s3ComposerInput');
+    ta.value = 'rev_003 도입부 영업시간을 표로 정리하고 과장 표현을 빼줘';
+    ta.focus();
+  });
+
+  const composerTa = document.getElementById('s3ComposerInput');
+  const chatTimeline = document.getElementById('s3ChatTimeline');
+
+  function insertPromptToComposer(text) {
+    switchS3View('chat');
+    composerTa.value = text;
+    composerTa.focus();
+  }
+  document.querySelectorAll('.s3-fav-insert, .s2-fav-jump').forEach(btn => {
+    btn.addEventListener('click', () => insertPromptToComposer(btn.getAttribute('data-prompt')));
+  });
+
+  // Cycle Session Mode (ego-browser / 일반 대화 / 블로그) & CLI/Model pills
+  const s3Modes = ['🌐 ego-browser ▾', '💬 일반 대화 ▾', '✍️ 블로그 작성 ▾'];
+  let s3ModeIdx = 0;
+  document.getElementById('s3ModePill').addEventListener('click', (e) => {
+    s3ModeIdx = (s3ModeIdx + 1) % s3Modes.length;
+    e.currentTarget.textContent = s3Modes[s3ModeIdx];
+  });
+  const s3Models = ['Claude · Sonnet ▾', 'Claude · Opus ▾', 'agy (Spike 후) ▾'];
+  let s3ModelIdx = 0;
+  document.getElementById('s3ModelPill').addEventListener('click', (e) => {
+    s3ModelIdx = (s3ModelIdx + 1) % s3Models.length;
+    e.currentTarget.textContent = s3Models[s3ModelIdx];
+  });
+
+  // Save bubble or current composer text as Favorite Prompt chip
+  function addFavoriteChip(label, body) {
+    const strip = document.getElementById('s3FavStrip');
+    const chip = document.createElement('button');
+    chip.className = 'fav-chip s3-fav-insert';
+    chip.type = 'button';
+    chip.textContent = `★ ${label.slice(0, 10)}`;
+    chip.addEventListener('click', () => insertPromptToComposer(body));
+    strip.insertBefore(chip, document.getElementById('s3AddFavBtn'));
+  }
+  document.getElementById('s3SaveBubbleBtn').addEventListener('click', (e) => {
+    const saved = e.currentTarget.classList.toggle('saved');
+    e.currentTarget.textContent = saved ? '★ 저장됨' : '☆ 저장';
+  });
+  document.getElementById('s3AddFavBtn').addEventListener('click', () => {
+    const txt = composerTa.value.trim();
+    if (!txt) {
+      composerTa.placeholder = '먼저 저장할 프롬프트를 입력창에 적어주세요!';
+      composerTa.focus();
+      return;
+    }
+    addFavoriteChip(txt, txt);
+  });
+
+  // Real Send with Korean IME isComposing Guard
+  let composing = false;
+  composerTa.addEventListener('compositionstart', () => { composing = true; });
+  composerTa.addEventListener('compositionend', () => { composing = false; });
+  function sendChatMessage() {
+    const txt = composerTa.value.trim();
+    if (!txt) return;
+    const row = document.createElement('div');
+    row.className = 'bubble-row user';
+    row.innerHTML = `<button class="save-star-btn" type="button">☆ 저장</button><div class="bubble-u"></div>`;
+    row.querySelector('.bubble-u').textContent = txt;
+    row.querySelector('.save-star-btn').addEventListener('click', (e) => {
+      e.currentTarget.classList.add('saved');
+      e.currentTarget.textContent = '★ 저장됨';
+      addFavoriteChip(txt, txt);
+    });
+    chatTimeline.appendChild(row);
+    chatTimeline.scrollTop = chatTimeline.scrollHeight;
+    composerTa.value = '';
+  }
+  document.getElementById('s3SendBtn').addEventListener('click', sendChatMessage);
+  composerTa.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !composing && !e.isComposing) {
+      e.preventDefault();
+      sendChatMessage();
+    }
+  });
+
+  /* 5. S3 Collapsible Eval Pill, S5 Sub-Tabs, S7 Column Filter */
+  document.getElementById('s3EvalPill').addEventListener('click', () => {
+    document.getElementById('s3EvalAxes').classList.toggle('hidden');
+  });
+
+  document.querySelectorAll('[data-s5]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const m = btn.getAttribute('data-s5');
+      document.querySelectorAll('[data-s5]').forEach(b => b.classList.toggle('active', b === btn));
+      ['publish', 'uncertain', 'expired'].forEach(k => {
+        document.getElementById(`s5-${k}`).classList.toggle('hidden', k !== m);
+      });
+      syncLocks();
+    });
+  });
+
+  document.getElementById('s5EvBtn').addEventListener('click', (e) => {
+    uncertainEvidence = true;
+    e.currentTarget.textContent = '✓ 원격 ID · 증적 수집 완료';
+    syncLocks();
+  });
+
+  document.querySelectorAll('[data-s7]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const t = btn.getAttribute('data-s7');
+      document.querySelectorAll('[data-s7]').forEach(b => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('[data-s7-col]').forEach(col => {
+        const match = t === 'overview' || col.getAttribute('data-s7-col').includes(t);
+        col.style.opacity = match ? '1' : '0.32';
+      });
+    });
+  });
+
+  /* 6. Focus 1:1 Modal (With S3 Composer UI Anatomy Guide when zooming S3) */
+  const modal = document.getElementById('focusModal');
+  const modalContent = document.getElementById('focusContent');
+  const modalTitle = document.getElementById('focusTitle');
+
+  document.querySelectorAll('[data-zoom]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-zoom');
+      const wrap = document.querySelector(`[data-artboard="${id}"]`);
+      const frame = wrap.querySelector('.phone-frame, .mac-window');
+      modalTitle.textContent = `${id} — 1:1 상세 시안 (${root.getAttribute('data-role').toUpperCase()} · ${root.getAttribute('data-state').toUpperCase()})`;
+      modalContent.innerHTML = '';
+      modalContent.style.gap = '20px';
+      modalContent.style.alignItems = 'flex-start';
+      modalContent.appendChild(frame.cloneNode(true));
+      if (id === 'S3') {
+        const guide = document.createElement('div');
+        guide.className = 'panel';
+        guide.style.maxWidth = '340px';
+        guide.style.padding = '16px';
+        guide.style.gap = '10px';
+        guide.innerHTML = `
+          <div class="t-head" style="font-size:14px;">S3 채팅 입력창(Composer) UI 구성</div>
+          <div class="row-line"><span><strong>1. 상단 모드 전환</strong></span><span class="t-cap">💬 대화·웹작업 / 📄 원고·평가</span></div>
+          <div class="row-line"><span><strong>2. ★ 즐겨찾기 칩 바</strong></span><span class="t-cap">탭 시 입력창 삽입 (자동전송 금지)</span></div>
+          <div class="row-line"><span><strong>3. 작업 모드·모델 필</strong></span><span class="t-cap">🌐 ego-browser · Claude/agy</span></div>
+          <div class="row-line"><span><strong>4. 멀티라인 입력란</strong></span><span class="t-cap">최대 6줄 · 한글 IME 조합 보호</span></div>
+          <div class="row-line"><span><strong>5. 하단 액션 바</strong></span><span class="t-cap">[+ 첨부] [★ 즐겨찾기] [↑ 전송/■ 중단]</span></div>
+          <div class="row-line"><span><strong>6. 말풍선 [☆ 저장]</strong></span><span class="t-cap">보낸 지시 원탭 즐겨찾기 등록</span></div>
+          <div class="t-cap" style="margin-top:4px;">※ 블로그뿐 아니라 일반 웹사이트 탐색·입력도 <code>ego-browser</code> 고정 템플릿 + <code>S6</code> 실시간 관전으로 동일하게 동작합니다 (<code>POL-UI-03</code>).</div>
+        `;
+        modalContent.appendChild(guide);
+      }
+      modal.classList.add('open');
+    });
+  });
+
+  const closeModal = () => modal.classList.remove('open');
+  document.getElementById('closeFocusBtn').addEventListener('click', closeModal);
+  modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+
+  fitArtboard();
+  syncLocks();
+})();
+</script>
+</body>
+</html>

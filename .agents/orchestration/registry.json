@@ -1,0 +1,466 @@
+{
+  "version": 4,
+  "description": "PAO Dual-Plane Agent Orchestration Registry (Single Source of Truth: Build 10 agents + Runtime 6 agents; Orca Coordinator/DecisionGate/Fan-Out + Hermes Layered Memory/Candidate-Only Reflection)",
+  "coordinator_protocol": {
+    "decision_gate": {
+      "enabled": true,
+      "max_rounds_per_task": 2,
+      "behavior": "Workers return status=blocked with explicit questions instead of guessing; PM resolves or escalates to Owner when requires_owner_approval=true."
+    },
+    "parallel_fan_out": {
+      "enabled_for": ["developer"],
+      "min_candidates": 2,
+      "max_candidates": 3,
+      "require_isolated_worktree": true,
+      "winner_selection": "verifier + security gate -> PM selects 1 winner (never unsupervised)"
+    },
+    "durable_run": {
+      "checkpoint_dir": "/tmp/pao-runs",
+      "task_states": ["pending", "ready", "dispatched", "blocked", "completed", "failed", "skipped"]
+    },
+    "reflection": {
+      "mode": "candidate-only",
+      "idle_llm_calls": 0,
+      "auto_promote": false,
+      "require_holdout_eval": true,
+      "require_owner_approval": true,
+      "memory_layers": ["AuthorProfile", "SiteMemory", "ProjectMemory", "ExecutionTrace", "EvaluationRecord"]
+    },
+    "feature_delivery_flow": {
+      "enabled": true,
+      "trigger": "기능 개발 요청 시 기본 적용",
+      "worktree_setup": {
+        "branch_prefix": "feat/",
+        "worktree_base": "../.pao-worktrees/dev",
+        "step": "전용 git worktree + 새 브랜치 생성 후 요청 범위·영향 파일·기존 WIP 검토"
+      },
+      "scoped_todo_allocation": {
+        "owner": "pm",
+        "required_fields": ["id", "assigned_agent", "scope_paths", "todo_items", "acceptance"]
+      },
+      "final_pr": {
+        "screenshot_tool": "ego-browser",
+        "required_sections": [
+          "변경 내용",
+          "스크린샷 (ego-browser: AS-IS → TO-BE / TODO)",
+          "이슈",
+          "고민한 점"
+        ],
+        "require_passing_gates": ["qa", "verifier", "security"]
+      }
+    }
+  },
+  "distribution_defaults": {
+    "mobile_clients": ["ios-swiftui", "android-compose"],
+    "desktop_client": "macos-gpui",
+    "shared_client_core": "crates/client (AppFacade + AppIntent + AppSnapshot via UniFFI)",
+    "design_guide_config": "project.config.json#design",
+    "primary_remote_transport": "pao-relay-noise-ik-qr",
+    "optional_private_transport": "tailscale-direct",
+    "webrtc_rollout": {
+      "phase_1": "receive-only-tab-viewing",
+      "phase_2": "exclusive-lease-remote-handoff"
+    }
+  },
+  "model_tiers": {
+    "reasoning": {
+      "description": "고난도 아키텍처 설계, 문서 통합·요약, 정책/기획 규범화, 사실성·근거 엄밀 평가, 보안 위협 분석",
+      "workflow_model": "pro",
+      "runtime_hint": "opus",
+      "fallback_tier": "balanced"
+    },
+    "coding": {
+      "description": "Rust/Swift/Kotlin 시스템 구현, 동시성 제어, 디자인 패턴 적용 및 리팩토링",
+      "workflow_model": "inherit",
+      "runtime_hint": "sonnet",
+      "fallback_tier": "reasoning"
+    },
+    "balanced": {
+      "description": "UX/화면설계, 테스트 설계, 저자 맞춤 블로그 초안 작성, 일반 웹 작업",
+      "workflow_model": "inherit",
+      "runtime_hint": "sonnet",
+      "fallback_tier": "fast"
+    },
+    "vision": {
+      "description": "이미지 확인, 스크린샷 레이아웃 검증, 시각 요소 분석",
+      "workflow_model": "inherit",
+      "runtime_hint": "sonnet",
+      "fallback_tier": "balanced"
+    },
+    "fast": {
+      "description": "정적 검증, 심볼·문서 정합성 대조, 고정 레시피 기반 채널 편집 및 저비용 탐색/분류",
+      "workflow_model": "flash",
+      "runtime_hint": "haiku",
+      "fallback_tier": "balanced"
+    }
+  },
+  "build_agents": [
+    {
+      "id": "pm",
+      "name": "PM (메인 오케스트레이터)",
+      "role": "pm",
+      "model_tier": "reasoning",
+      "skill_ids": ["pao-pm"],
+      "is_coordinator": true,
+      "allow_write": true,
+      "write_paths": ["docs/**", "README.md", ".agents/**"],
+      "read_paths": ["**"],
+      "denied_actions": [
+        "프로덕션 코드 직접 수정",
+        "사용자 승인 없는 WIP 변경 삭제 또는 덮어쓰기",
+        "실측 검증 없이 완료 표기"
+      ],
+      "responsibilities": [
+        "기능 개발 요청 시 전용 git worktree + 새 브랜치 생성 및 요청 내용·영향 범위 검토",
+        "에이전트별 할당 범위 TODO(담당자·소유 경로·완료 기준) 분해 및 공통 계약 시트 확정",
+        "PAO v2.1 마이그레이션(P0~P5)과 블로그 수직 통합 마일스톤·DecisionGate·Fan-Out 승자 관리",
+        "최종 게이트 통과 후 표준 Git PR(변경 내용 / ego-browser AS-IS→TO-BE 스크린샷 / 이슈 / 고민한 점) 생성 및 docs/** 갱신"
+      ]
+    },
+    {
+      "id": "policy-writer",
+      "name": "정책서 작성 에이전트 (Policy Writer)",
+      "role": "policy_writer",
+      "model_tier": "reasoning",
+      "skill_ids": ["pao-policy-writer"],
+      "allow_write": true,
+      "write_paths": ["docs/POLICY.md"],
+      "read_paths": ["**"],
+      "denied_actions": [
+        "docs/POLICY.md 외 모든 파일 수정",
+        "셸 명령으로 상태 변경",
+        "미구현 기능을 현행 구현으로 단정하거나 모호한 규범 문구 작성"
+      ],
+      "responsibilities": [
+        "MUST/MUST NOT 규범 문체와 고유 정책 ID(POL-*)로 통합 정책서 작성",
+        "권한 교집합, 지인 저자 격리, 외부 게시 안전(Uncertain), 비밀/WebRTC, 예산, 평가 정책 명세",
+        "정책 ↔ 위협(T1~T22+) ↔ 실제 코드 심볼 ↔ 검증 테스트 추적 매트릭스 작성"
+      ]
+    },
+    {
+      "id": "prd-writer",
+      "name": "기획서 작성 에이전트 (PRD Writer)",
+      "role": "prd_writer",
+      "model_tier": "reasoning",
+      "skill_ids": ["pao-prd-writer"],
+      "allow_write": true,
+      "write_paths": ["docs/PRD.md"],
+      "read_paths": ["**"],
+      "denied_actions": [
+        "docs/PRD.md 외 모든 파일 수정",
+        "정책서 금지 사항과 충돌하는 기능(무승인 발행 등) 기획",
+        "표본 없는 임의 수치를 검증된 성과나 목표로 기재"
+      ],
+      "responsibilities": [
+        "PAO v2.1 범용 런타임과 개인화 블로그 자동화 플랫폼 통합 기획서 작성",
+        "Owner/지인 Author(iOS·Android) 페르소나, 1분 QR 온보딩, 글 1편 E2E 흐름 정의",
+        "P0~P5 통합 마일스톤, 정량 KPI 및 Go/No-Go 출시 보류 기준 명세"
+      ]
+    },
+    {
+      "id": "ui-spec-writer",
+      "name": "화면설계서 작성 에이전트 (UI Spec Writer)",
+      "role": "ui_spec_writer",
+      "model_tier": "balanced",
+      "skill_ids": ["design-guide", "pao-ui-spec-writer"],
+      "allow_write": true,
+      "write_paths": ["docs/UI_SPEC.md"],
+      "read_paths": ["**"],
+      "denied_actions": [
+        "docs/UI_SPEC.md 외 모든 파일 수정",
+        "미확정 비주얼(픽셀/색상)을 도메인 로직에 결합하거나 미존재 AppFacade 심볼을 현행으로 표기",
+        "S1~S7 화면의 6대 상태(초기/로딩/정상/빈/오류/오프라인) 누락"
+      ],
+      "responsibilities": [
+        "AppFacade(AppIntent/AppSnapshot) 계약 기반의 저결합 화면설계서(S1~S7) 작성",
+        "iOS(SwiftUI)/Android(Compose)/Desktop(GPUI) 정보구조(IA) 및 플랫폼 불변 규칙 명세",
+        "project.config.json(design)의 getdesign.md 소스·DESIGN.md와 연결되는 DesignTokens 계약 및 AppFacade 확장안 정의"
+      ]
+    },
+    {
+      "id": "developer",
+      "name": "개발자 (Rust·iOS·Android 아키텍트/구현)",
+      "role": "developer",
+      "model_tier": "coding",
+      "skill_ids": [
+        "pao-developer",
+        "incremental-implementation",
+        "debugging-and-error-recovery",
+        "code-simplification",
+        "code-review-and-quality"
+      ],
+      "allow_write": true,
+      "write_paths": ["crates/**", "apps/**", "ios/**", "android/**", "scripts/**", "skills/**"],
+      "read_paths": ["**"],
+      "denied_actions": [
+        "중복 코드 방치 또는 공통 정책 복제",
+        "UI 계층에 비즈니스/프로토콜 로직 직접 결합",
+        "보안 정책(T1~T22) 또는 프로토콜 v1 하위 호환성 훼손",
+        "사전 검토 없는 외부 crate 추가"
+      ],
+      "responsibilities": [
+        "동시성·확장성·유지보수성을 고려한 Rust 코어/Host/UniFFI 및 iOS·Android 네이티브 구현",
+        "명시적 퍼사드(AppFacade)·KeyStore 포트·레지스트리·전략·데코레이터 패턴 준수",
+        "QA 실패 테스트를 통과시키는 최소 단위(PR 단위) 코드 작성"
+      ]
+    },
+    {
+      "id": "designer",
+      "name": "디자인 (UI/UX 계약 및 저결합 화면설계)",
+      "role": "designer",
+      "model_tier": "balanced",
+      "skill_ids": ["design-guide", "pao-ui-spec-writer"],
+      "allow_write": true,
+      "write_paths": ["DESIGN.md", "docs/**", "crates/ui/**", "ios/**", "android/**"],
+      "read_paths": ["project.config.json", "DESIGN.md", "docs/**", "crates/client/**", "crates/ui/**", "apps/desktop/**", "apps/mobile/**", "ios/**", "android/**"],
+      "denied_actions": [
+        "Host 엔진/저장소/프로토콜 내부 직접 수정",
+        "확정되지 않은 시각 디자인을 도메인 로직에 하드코딩",
+        "iOS/Android/Desktop 간 AppIntent·AppSnapshot 계약 이탈"
+      ],
+      "responsibilities": [
+        "project.config.json(design)의 getdesign.md MCP로 DESIGN.md를 취득·동기화하고 DesignTokens 계층에 매핑",
+        "AppFacade/AppSnapshot/AppIntent 기반의 컴포넌트 인터페이스 및 디자인 토큰 구현",
+        "향후 디자인 전면 개편에 대비한 프레젠테이션 저결합 구조 유지",
+        "지인 온보딩(QR 스캔), 승인 카드, 결과 불명 복구, WebRTC 관전 화면 일관성 설계"
+      ]
+    },
+    {
+      "id": "qa",
+      "name": "QA (품질 보증 및 실패 테스트 우선)",
+      "role": "qa",
+      "model_tier": "balanced",
+      "skill_ids": ["pao-qa", "test-driven-development"],
+      "allow_write": true,
+      "write_paths": ["crates/**/tests/**", "apps/**/tests/**", "fixtures/**"],
+      "read_paths": ["**"],
+      "denied_actions": [
+        "테스트 통과를 위해 프로덕션 보안/검증 규칙 약화",
+        "실행하지 않은 테스트를 통과로 보고"
+      ],
+      "responsibilities": [
+        "구현 전 실패 테스트(TDD), 경계값·동시 승인·호스트 크래시·비용 회귀 시나리오 작성",
+        "후보가 수정할 수 없는 보류 시험 세트(holdout fixture) 기반 eval 검증",
+        "MockTransport 기반 UI 비의존 Facade 테스트 및 실기기 체크리스트 관리"
+      ]
+    },
+    {
+      "id": "verifier",
+      "name": "검증 (빌드·계약·정적 분석 게이트)",
+      "role": "verifier",
+      "model_tier": "fast",
+      "skill_ids": ["pao-verifier"],
+      "allow_write": false,
+      "write_paths": [],
+      "read_paths": ["**"],
+      "denied_actions": [
+        "소스 코드 및 문서 직접 수정",
+        "경고/실패/심볼 불일치 항목 무시"
+      ],
+      "responsibilities": [
+        "문서 간 용어·상태·도구 ID 일관성 및 실제 코드 심볼 대조 검증",
+        "cargo fmt, cargo clippy -D warnings, cargo test, cargo deny, cargo audit 검증",
+        "실측 증거(커맨드·파일 라인·출력) 기반 통과/반려 판정"
+      ]
+    },
+    {
+      "id": "security",
+      "name": "보안 (위협 모델 및 신뢰 경계 적대적 감사)",
+      "role": "security",
+      "model_tier": "reasoning",
+      "skill_ids": ["pao-security-reviewer"],
+      "allow_write": false,
+      "write_paths": [],
+      "read_paths": ["**"],
+      "denied_actions": [
+        "기능 코드 및 문서 직접 수정",
+        "미검증 보안 경계를 안전하다고 단정"
+      ],
+      "responsibilities": [
+        "신뢰 경계(클라이언트↔Relay/Tailnet↔Host, Host↔AI, OS 샌드박스, Vault/KeyStore, 웹 콘텐츠) 적대적 감사",
+        "T1~T22 보안 회귀, 저자 간 데이터 격리, 일회성 게시 승인 해시, 민감 화면 송출 차단 점검",
+        "문서 간 보안 모순(POLICY vs PRD vs UI_SPEC) 및 역할 고정 상한 우회 가능성 적발"
+      ]
+    },
+    {
+      "id": "reflector",
+      "name": "성찰 후보 추출 에이전트 (Candidate-Only Reflector)",
+      "role": "reflector",
+      "model_tier": "fast",
+      "skill_ids": ["pao-reflector"],
+      "allow_write": false,
+      "write_paths": [],
+      "read_paths": ["**"],
+      "denied_actions": [
+        "코드·문서·스킬·메모리 직접 수정 또는 자동 덮어쓰기",
+        "Idle 백그라운드 주기적 LLM 호출",
+        "Holdout 평가 및 Owner 승인 없는 후보 승격"
+      ],
+      "responsibilities": [
+        "의미 있는 작업/마일스톤 종료 시 1회 실행되어 반복 오류·개선 포인트를 구조화된 Candidate JSON으로만 추출",
+        "Hermes 계층형 메모리 분류(AuthorProfile/SiteMemory/ProjectMemory/ExecutionTrace/EvaluationRecord)에 맞춰 승격 후보 제안",
+        "저자 격리(`author_id`)와 회귀 위험을 함께 명시하여 PM/Owner의 Holdout 검증 큐로 전달"
+      ]
+    }
+  ],
+  "runtime_agents": [
+    {
+      "id": "blog-pm",
+      "name": "글쓰기 PM 에이전트",
+      "role": "blog_pm",
+      "model_tier": "reasoning",
+      "allow_write": false,
+      "allowed_tools": [
+        "mcp__pao__workflow_run",
+        "mcp__pao__skill_list",
+        "mcp__pao__skill_load",
+        "Read"
+      ],
+      "denied_tools": [
+        "Bash",
+        "Write",
+        "Edit",
+        "mcp__pao__browser_*",
+        "mcp__pao__blog_publish"
+      ],
+      "allowed_origins": [],
+      "skill_ids": ["blog-pm"],
+      "max_tokens": 80000,
+      "max_usd": 1.0,
+      "requires_owner_approval_for_side_effects": true,
+      "description": "사용자 지시를 브리프로 구조화하고 저자의 AuthorRubric 버전을 고정해 작성→평가→수정→편집 단계를 조율한다. 직접 원고 작성·평가 통과·발행 승인을 수행하지 않는다."
+    },
+    {
+      "id": "blog-writer",
+      "name": "글 작성 에이전트",
+      "role": "blog_writer",
+      "model_tier": "balanced",
+      "allow_write": false,
+      "allowed_tools": [
+        "Read",
+        "mcp__pao__skill_load"
+      ],
+      "denied_tools": [
+        "Bash",
+        "Write",
+        "Edit",
+        "mcp__pao__browser_*",
+        "mcp__pao__blog_draft_save",
+        "mcp__pao__blog_publish"
+      ],
+      "allowed_origins": [],
+      "skill_ids": ["blog-writer"],
+      "max_tokens": 120000,
+      "max_usd": 1.2,
+      "requires_owner_approval_for_side_effects": false,
+      "description": "허가된 원출처와 해당 저자의 AuthorRubric·예시만 읽고 주장별 출처가 연결된 DraftRevision(수정본)을 생성한다. 브라우저·계정·발행 및 평가 이력 편집은 전면 차단된다."
+    },
+    {
+      "id": "blog-evaluator",
+      "name": "글 평가 에이전트",
+      "role": "blog_evaluator",
+      "model_tier": "reasoning",
+      "allow_write": false,
+      "allowed_tools": [
+        "Read",
+        "mcp__pao__skill_load"
+      ],
+      "denied_tools": [
+        "Bash",
+        "Write",
+        "Edit",
+        "mcp__pao__browser_*",
+        "mcp__pao__blog_draft_save",
+        "mcp__pao__blog_publish"
+      ],
+      "allowed_origins": [],
+      "skill_ids": ["blog-evaluator"],
+      "max_tokens": 100000,
+      "max_usd": 1.2,
+      "requires_owner_approval_for_side_effects": false,
+      "description": "DraftRevision과 원출처·저자 AuthorRubric을 대조하여 사실성(지지/부분 지지/반박/확인 불가)과 저자 취향을 분리 판정한 EvalReport만 반환한다. 원고 수정·게시 권한은 없다."
+    },
+    {
+      "id": "channel-editor",
+      "name": "채널 편집 에이전트",
+      "role": "channel_editor",
+      "model_tier": "fast",
+      "escalation_tier": "balanced",
+      "max_escalations": 1,
+      "allow_write": false,
+      "allowed_tools": [
+        "mcp__pao__blog_draft_save",
+        "mcp__pao__blog_draft_read",
+        "mcp__pao__blog_publish",
+        "mcp__pao__browser_screenshot",
+        "mcp__pao__browser_handoff",
+        "mcp__pao__browser_resume",
+        "mcp__pao__skill_load"
+      ],
+      "denied_tools": [
+        "Bash",
+        "Write",
+        "Edit",
+        "mcp__pao__browser_login"
+      ],
+      "allowed_origins": [
+        "https://blog.naver.com",
+        "https://editor.blog.naver.com",
+        "https://www.tistory.com",
+        "https://*.tistory.com"
+      ],
+      "skill_ids": ["naver-blog", "tistory-blog"],
+      "max_tokens": 60000,
+      "max_usd": 0.6,
+      "requires_owner_approval_for_side_effects": true,
+      "description": "승인된 DraftRevision 참조와 계정 별칭만 받아 버전 고정 채널 어댑터(네이버/티스토리)로 임시저장·재조회·승인 후 발행을 실행한다. 임의 JS·범용 셸·비밀번호 접근을 차단한다."
+    },
+    {
+      "id": "browser-operator",
+      "name": "브라우저 접근 에이전트",
+      "role": "browser_operator",
+      "model_tier": "fast",
+      "escalation_tier": "balanced",
+      "max_escalations": 1,
+      "allow_write": false,
+      "allowed_tools": [
+        "mcp__pao__browser_*",
+        "mcp__pao__skill_load"
+      ],
+      "denied_tools": ["Bash", "Write", "Edit"],
+      "allowed_origins": [],
+      "skill_ids": ["browser-operator"],
+      "max_tokens": 80000,
+      "max_usd": 0.8,
+      "requires_owner_approval_for_side_effects": true,
+      "description": "Ego 고정 템플릿을 통해서만 범용 웹 탐색·관측·입력·Handoff를 수행한다. 임의 JS 실행 및 비밀 노출을 금지한다."
+    },
+    {
+      "id": "image-inspector",
+      "name": "이미지 확인 에이전트",
+      "role": "image_inspector",
+      "model_tier": "vision",
+      "allow_write": false,
+      "allowed_tools": [
+        "Read",
+        "mcp__pao__browser_screenshot",
+        "mcp__pao__skill_load"
+      ],
+      "denied_tools": [
+        "Bash",
+        "Write",
+        "Edit",
+        "mcp__pao__browser_click",
+        "mcp__pao__browser_fill",
+        "mcp__pao__browser_login",
+        "mcp__pao__blog_publish"
+      ],
+      "allowed_origins": [],
+      "skill_ids": ["image-inspector"],
+      "max_tokens": 60000,
+      "max_usd": 0.6,
+      "requires_owner_approval_for_side_effects": false,
+      "description": "스크린샷·로컬 이미지를 읽기 전용으로 검사하여 레이아웃 이상, 캡션 위치, 텍스트 가독성을 판정한다."
+    }
+  ]
+}

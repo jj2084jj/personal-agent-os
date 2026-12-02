@@ -1,0 +1,12 @@
+{
+  "name": "personal-agent-os",
+  "findingPrefixes": [],
+  "design": {
+    "provider": "getdesign.md",
+    "mcpServerName": "getdesign",
+    "mcpUrl": "https://getdesign.md/api/mcp",
+    "guidePath": "DESIGN.md",
+    "style": "coinbase",
+    "sourceUrl": "https://getdesign.md/coinbase/design-md"
+  }
+}
