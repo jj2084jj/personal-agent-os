@@ -22,6 +22,7 @@
 | 기획·명세 | 통합 정책서 | `docs/POLICY.md` | 규범적 통합 보안·운영 정책서 | 있음 |
 | 기획·명세 | 화면설계서 | `docs/UI_SPEC.md` | AppFacade 계약 기반 저결합 화면설계서 | 있음 |
 | 기획·명세 | 화면 디자인 시안·플로우 보드 | `docs/design-preview.html` | DESIGN.md(Coinbase) 기반 S1~S7 6대 상태 시안, E2E 플로우 맵, 상시 정책·빈곳 체커 | 있음 |
+| 기획·명세 | 한 화면 통합 디자인 시안 보드 | `docs/ui-spec-board.html` | `docs/UI_SPEC.md` × `DESIGN.md` 기준 S1~S6 모바일 프레임 + S7 macOS 3-Pane을 1개 캔버스에 Fit 표시 | 있음 |
 | 아키텍처 | 기술 결정(ADR) | `docs/DECISIONS.md` | 아키텍처·기술 의사결정 기록(ADR-001~) | 있음 |
 | 아키텍처 | 오케스트레이션 | `docs/ORCHESTRATION.md` | 멀티 에이전트 구축 체계, 역할·모델·게이트 | 있음 |
 | 아키텍처 | 프로토콜 | `docs/PROTOCOL.md` | Host-Client WebSocket v1 와이어 규약 | 있음 |
