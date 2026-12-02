@@ -644,6 +644,7 @@
   <a class="nav-anchor" href="#tokens">1. 디자인 토큰</a>
   <a class="nav-anchor" href="#flow-map">2. E2E 플로우 맵</a>
   <a class="nav-anchor" href="#screens">3. 전 화면 시안 (S1~S7)</a>
+  <a class="nav-anchor" href="#sheet-personal-settings">개인 설정 시트</a>
   <a class="nav-anchor" href="#audit">4. 상시 체커 &amp; 적대적 리뷰</a>
   <a class="audit-pill-live" href="#audit" id="liveAuditPill">검증 실행 중...</a>
 </nav>
@@ -1876,6 +1877,48 @@
             <a class="jump-chip" href="#screen-S1">QR 발급 → S1</a>
             <a class="jump-chip" href="#screen-S2">→ S2 전체 세션</a>
             <a class="jump-chip" href="#screen-S5">→ S5 승인 감사</a>
+          </div>
+        </article>
+
+        <!-- ===================================================================
+             SHARED SHEET: 개인 설정 (Personal Settings — 모바일 설정 / 데스크톱 개인 환경)
+             =================================================================== -->
+        <article class="screen-card wide" id="sheet-personal-settings">
+          <div class="screen-meta-bar">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span class="screen-id">SHEET</span>
+              <span class="screen-name">개인 설정 시트 (Personal Settings · S2~S5 공용 진입 / 데스크톱 좌측 하단)</span>
+            </div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              <span class="badge">Author / Owner 공용</span>
+              <span class="pol-tag">POL-UI-03</span>
+              <span class="pol-tag">POL-DATA-01</span>
+            </div>
+          </div>
+          <div class="screen-body" style="min-height:auto;">
+            <div class="mock-banner">
+              <span class="status-info-txt">i</span>
+              <span class="body-sm">Host 운영 설정(기기 초대·계정 금고 쓰기·예산 정책)은 <strong>S7 Owner 콘솔</strong>에 분리되어 있으며, 이 시트에서는 개인 앱 환경·저장 프롬프트·본인 허용 계정 요약만 안전하게 관리합니다(비밀·토큰 저장 금지).</span>
+            </div>
+            <div class="s7-grid">
+              <div class="mock-panel" style="display:flex;flex-direction:column;gap:6px;">
+                <strong>1. 화면 · 기본 실행 · 관전 데이터 절약</strong>
+                <div class="mock-row"><span>앱 외관 테마</span><span class="badge">시스템 / 라이트 / 다크</span></div>
+                <div class="mock-row"><span>새 세션 기본 모드</span><span class="badge">웹(ego-browser) / 일반 / 블로그</span></div>
+                <div class="mock-row"><span>정책 허용 기본 CLI · 모델</span><span class="mono caption">Claude Code · Sonnet</span></div>
+                <div class="mock-row"><span>S6 셀룰러 연결 시 저대역폭 PreviewFallback</span><span class="badge"><span class="dot-ok"></span> 켜짐</span></div>
+              </div>
+              <div class="mock-panel" style="display:flex;flex-direction:column;gap:6px;">
+                <strong>2. 내 저장 프롬프트(PromptFavorite) &amp; 연결 요약</strong>
+                <div class="mock-row"><span>[웹] 쿠팡 최저가 확인 · [블로그] 맛집 리뷰 초안</span><span class="badge">핀 · 편집 · 삭제</span></div>
+                <div class="mock-row"><span>내 저자 ID · 허용 계정 별칭 (읽기 전용)</span><span class="mono caption">author-a · author-a-naver</span></div>
+                <div class="mock-row"><span>연결 경로</span><span class="badge"><span class="dot-ok"></span> PAO E2E Relay (Noise IK)</span></div>
+                <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;">
+                  <a class="btn btn-secondary btn-compact" href="#screen-S3">S3 대화창으로</a>
+                  <a class="btn btn-danger-outline btn-compact" href="#screen-S1">호스트 연결 해제 / 재페어링 (S1)</a>
+                </div>
+              </div>
+            </div>
           </div>
         </article>
       </div>
