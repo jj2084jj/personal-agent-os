@@ -13,8 +13,8 @@
 2. **엄격한 중복 제거 (Strict DRY)**
    - 구축용 에이전트(Build Plane)와 사용자 상호작용 에이전트(Runtime Plane)는 서로 다른 역할을 수행하지만, **프로필·권한·모델 라우팅·정책 평가 계약은 하나의 도메인 모델(`pao_core::orchestration`)과 단일 선언 파일(`.agents/orchestration/registry.json`)** 을 공유한다.
    - 기존 Host 정책 엔진(`pao_core::evaluate`)을 복제하지 않고, 에이전트 권한 필터를 감싸는 **데코레이터 합성(`evaluate_agent_action`)** 으로 확장한다.
-3. **디자인 변경에 강한 저결합 구조 (Explicit Facade + Headless ViewModel)**
-   - 현재 앱 화면 디자인은 확정되지 않았으며 향후 전면 개편될 가능성이 크다.
+3. **디자인 변경에 강한 저결합 구조 (Explicit Facade + Headless ViewModel + `DesignTokens`)**
+   - 비주얼 디자인 가이드(`project.config.json#design` → `DESIGN.md`, 현재 `coinbase`)가 향후 전면 교체되더라도 도메인 로직이 흔들리지 않도록 설계한다.
    - 앱의 모든 비즈니스 기능은 **명시적 퍼사드(`pao_client::facade::AppFacade`)** 뒤에 숨기고, 화면 계층(`crates/ui`)은 **불변 스냅샷(`AppSnapshot`)과 의도(`AppIntent`)** 만 주고받는다.
    - 디자인 개편 시 교체되는 범위는 프레젠테이션(렌더러·디자인 토큰)으로 한정되며, 프로토콜·상태 동기화·권한 검증 로직은 수정하지 않는다.
 4. **동시성과 안전성 (Single Actor + Bounded Workers)**
@@ -154,9 +154,9 @@ personal-agent-os/
 ├── docs/                             # 설계 및 의사결정 문서 (PM이 최신화·요약 관리)
 │   ├── ARCHITECTURE.md               # Host·클라이언트 전체 아키텍처
 │   ├── ORCHESTRATION.md              # (본 문서) 이중 오케스트레이션 기획·패턴 명세
-│   ├── DECISIONS.md                  # ADR 기록 (ADR-001 ~ ADR-025+)
+│   ├── DECISIONS.md                  # ADR 기록 (ADR-001 ~ ADR-027+)
 │   ├── PROTOCOL.md                   # v1 와이어 계약 및 하위 호환 규칙
-│   ├── SECURITY.md                   # 위협 모델 T1~T22 및 신뢰 경계
+│   ├── SECURITY.md                   # 위협 모델 T1~T22 (POLICY.md에서 T1~T31 통합 추적)
 │   └── ROADMAP.md                    # 단계별 진척 및 검증 기준
 │
 ├── crates/                           # [도메인 & 공통 라이브러리 — 하위→상위 단방향 의존]

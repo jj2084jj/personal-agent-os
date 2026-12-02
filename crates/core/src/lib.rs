@@ -69,8 +69,13 @@ const DENY_FRAGMENTS: &[&str] = &[
 /// Our own MCP tools that only read (no side effects outside the host's control).
 const AUTO_ALLOW: &[&str] =
     &["mcp__pao__browser_snapshot", "mcp__pao__browser_accounts", "mcp__pao__skill_list", "mcp__pao__skill_load"];
-/// Never covered by "approve for session": each use needs its own approval.
-const ALWAYS_ASK: &[&str] = &["mcp__pao__browser_login"];
+/// Never covered by "approve for session": each use needs its own one-time approval.
+pub const ALWAYS_ASK: &[&str] = &["mcp__pao__browser_login", "mcp__pao__browser_resume", "mcp__pao__blog_publish"];
+
+/// Single source of truth for tools that MUST NEVER be granted via `ApproveForSession`.
+pub fn is_always_ask(tool: &str) -> bool {
+    ALWAYS_ASK.contains(&tool)
+}
 
 pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
     let raw = input.to_string();
@@ -93,12 +98,17 @@ pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
     if matches!(tool, "Read" | "Glob" | "Grep" | "LS") && reads_inside(input, ctx.workspace) {
         return Decision::Allow("read inside workspace".into());
     }
-    if ctx.session_allowed.contains(tool) && !ALWAYS_ASK.contains(&tool) {
+    if ctx.session_allowed.contains(tool) && !is_always_ask(tool) {
         return Decision::Allow("approved for session".into());
     }
     Decision::Ask(match tool {
         "Read" | "Glob" | "Grep" | "LS" | "mcp__pao__browser_screenshot" => Risk::Low,
-        "Bash" | "WebFetch" | "WebSearch" | "mcp__pao__browser_login" => Risk::High,
+        "Bash"
+        | "WebFetch"
+        | "WebSearch"
+        | "mcp__pao__browser_login"
+        | "mcp__pao__browser_resume"
+        | "mcp__pao__blog_publish" => Risk::High,
         _ => Risk::Medium,
     })
 }
@@ -397,8 +407,10 @@ mod tests {
 
     #[test]
     fn credential_use_always_asks() {
-        let login = "mcp__pao__browser_login";
-        assert_eq!(ctx_eval(login, json!({"account_id": "gh"}), &[login]), Decision::Ask(Risk::High));
+        for tool in ALWAYS_ASK {
+            assert!(is_always_ask(tool));
+            assert_eq!(ctx_eval(tool, json!({"account_id": "gh"}), &[tool]), Decision::Ask(Risk::High));
+        }
         assert!(matches!(ctx_eval("mcp__pao__browser_snapshot", json!({}), &[]), Decision::Allow(_)));
     }
 

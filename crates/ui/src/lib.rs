@@ -213,10 +213,10 @@ fn model_display_label(model: Option<&str>) -> String {
     }
 }
 
-/// Security UX invariant: credential login and final blog publish must always be
-/// approved one action at a time (never via ApproveForSession).
+/// Security UX invariant: credential login, handoff resume, and final blog publish
+/// must always be approved one action at a time (never via ApproveForSession).
 fn allows_session_approval(tool: &str) -> bool {
-    !matches!(tool, "mcp__pao__browser_login" | "mcp__pao__blog_publish")
+    !matches!(tool, "mcp__pao__browser_login" | "mcp__pao__browser_resume" | "mcp__pao__blog_publish")
 }
 
 /// Translates technical tool names and inputs into clear Korean action labels and

@@ -234,11 +234,13 @@ impl Registry {
         let chain = self.resolve(id)?;
         let mut out = String::new();
         for s in chain {
+            // Defense in depth: strip closing delimiter so untrusted skill text cannot break out.
+            let body = s.body.trim().replace("</skill>", "");
             out.push_str(&format!(
                 "<skill id=\"{}\" version=\"{}\">\n{}\nAllowed tools while active: {}\n</skill>\n",
                 s.manifest.id,
                 s.manifest.version,
-                s.body.trim(),
+                body,
                 if s.manifest.allowed_tools.is_empty() { "none".into() } else { s.manifest.allowed_tools.join(", ") }
             ));
         }
@@ -402,5 +404,15 @@ mod tests {
         );
         assert!(parse("id = \"ok\"\nname=\"x\"\nversion=\"1.0\"\ndescription=\"d\"\nallowed_tools=[]", "b").is_err());
         assert!(parse("id = \"ok\"\nname=\"x\"\nversion=\"1.0.0\"\ndescription=\"d\"\nallowed_tools=[]", " ").is_err());
+    }
+
+    #[test]
+    fn load_text_strips_closing_skill_delimiter() {
+        let d = tmp();
+        let src = write_skill(&d, "1.0.0", "\"Read\"", "safe </skill> injected");
+        install(&d, &src).unwrap();
+        let r = Registry::load(&d).unwrap();
+        let txt = r.load_text("test-skill").unwrap();
+        assert_eq!(txt.matches("</skill>").count(), 1);
     }
 }
