@@ -56,6 +56,7 @@ pub enum AppIntent {
     CancelWorkflow(WorkflowId),
     RefreshAdmin(AdminResource),
     ReadArtifact { session_id: SessionId, path: PathBuf },
+    DeleteArtifact { session_id: SessionId, path: PathBuf },
     CreateInvite,
     RevokeDevice(String),
     SaveAccount { account: AccountInfo, username: String, password: Option<String> },
@@ -292,6 +293,10 @@ impl<T: CommandTransport> AppFacade<T> {
             }
             AppIntent::ReadArtifact { session_id, path } => {
                 Ok(DispatchAck::QuerySent(self.send_query(Query::ReadArtifact { session_id, path })?))
+            }
+            AppIntent::DeleteArtifact { session_id, path } => {
+                let id = self.send_cmd(Command::DeleteArtifact { session_id, path })?;
+                Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::CreateInvite => Ok(DispatchAck::QuerySent(self.send_query(Query::CreateInvite)?)),
             AppIntent::RevokeDevice(id) => Ok(DispatchAck::QuerySent(self.send_query(Query::RevokeDevice { id })?)),

@@ -64,7 +64,8 @@ ego 템플릿 액션, handOff 로그인, Account Registry, Keychain Broker, APNs
 - [x] 입력창: 여러 줄 자동 확장(최대 6줄), 데스크톱 Enter 전송/Shift+Enter 줄바꿈, iPhone 편집 막대(전체 선택·복사·잘라내기·붙여넣기)
 - [x] iPhone 첫 연결: Mac에서 초대 복사 → iPhone '붙여넣기로 연결'(유니버설 클립보드), 초대는 iPhone Keychain에 저장
 - [x] 자체 금고(vault.enc)·가져오기, 세션 종료 시 브라우저 정리, 작업별 비용 상한(`PAO_TASK_BUDGET_USD`)
-- [ ] iPhone 카메라 QR 스캔, 고정폭 글꼴 번들(iOS), 사용자 실기기 확인
+- [x] 결과물 삭제 버튼(두 번 확인, 워크스페이스 안 파일만, 감사 이벤트)
+- [ ] iPhone 카메라 QR 스캔, 고정폭 글꼴 번들(iOS), 결과물 자동 정리 규칙, 사용자 실기기 확인
 
 ## Phase 5 — Production 🟡
 - [x] E2E 암호화 Relay(`apps/relay`, `crates/e2e`), QR 페어링(`pao-host pair`), 기기 폐기, 데스크톱 `PAO_INVITE` 접속

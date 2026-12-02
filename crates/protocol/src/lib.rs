@@ -198,6 +198,11 @@ pub enum Command {
         session_id: SessionId,
         model: Option<String>,
     },
+    /// Deletes a file the session produced. Only files inside its workspace.
+    DeleteArtifact {
+        session_id: SessionId,
+        path: PathBuf,
+    },
     EmergencyStop,
     RunWorkflow {
         workflow: WorkflowSpec,
@@ -380,6 +385,11 @@ pub enum EventBody {
     /// Model changed for an existing session.
     ModelChanged {
         model: Option<String>,
+    },
+    /// `requested` is the path as the client knew it, `path` the resolved one.
+    ArtifactDeleted {
+        requested: PathBuf,
+        path: PathBuf,
     },
     /// Workflow events use the workflow id as `session_id`.
     WorkflowStarted {
