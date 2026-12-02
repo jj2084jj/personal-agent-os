@@ -14,6 +14,7 @@ trigger: always_on
 ## 2. 디자인 저결합과 명시적 퍼사드
 - 구체적인 비주얼 디자인 가이드(`DESIGN.md`)는 `project.config.json`의 `design` 설정(`getdesign.md` MCP 등)과 프로젝트 중립 `design-guide` 스킬을 통해 주입·교체한다.
 - `DESIGN.md`의 구체 값(색상·폰트·간격·반경)은 오직 프레젠테이션 토큰/테마 계층(`DesignTokens`)에만 매핑하며, 도메인 로직·`AppFacade`·상태 전이에 하드코딩하지 않는다.
+- **UI 이모지 전면 금지:** 모든 UI 컴포넌트, 화면 시안, 상태 배지·배너·버튼·안내 문구에는 이모지(장식용 픽토그램 포함)를 사용하지 않으며, 기하학적 벡터 아이콘(SVG / SF Symbols / Material Symbols)과 명시적 텍스트 레이블만 사용한다.
 - 신규 앱 기능은 반드시 `pao_client::facade::AppFacade` (`AppIntent` / `AppSnapshot`)를 명시적 퍼사드로 먼저 정의한다.
 - `crates/ui`는 프레젠테이션(렌더링·레이아웃·디자인 토큰)만 담당하며, 프로토콜 조립·네트워크 상태·비즈니스 규칙을 뷰 코드 안에 직접 작성하지 않는다.
 

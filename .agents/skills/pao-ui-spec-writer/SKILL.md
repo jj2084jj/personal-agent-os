@@ -50,10 +50,11 @@ description: >-
 5. **디자인 교체용 `DesignTokens` 추상 계약 및 `DESIGN.md` 매핑·플랫폼 불변 규칙:**
    - 시맨틱 토큰(Surface, Text, Accent, Status[Info/Ok/Warn/Danger/Uncertain], Typography Scale, Spacing, Radius) 정의.
    - `DESIGN.md`가 존재하면(`design-guide` 스킬로 `getdesign.md` MCP에서 취득), 출처·스타일명과 `DESIGN.md → DesignTokens` 매핑 표를 명시한다. 아직 `DESIGN.md`가 없으면 임의 색상·폰트를 지어내지 말고 "비주얼 미확정(`DESIGN.md` 대기)"과 추상 `DesignTokens` 계약만 유지한다.
-   - 플랫폼 공통 불변 규칙(ADR-023 포함): Safe Area, 다크/라이트 대응, 한글 IME 조합 중 Enter 전송 방지, `min_w_0` 줄바꿈, 접근성(동적 폰트/포커스/스크린리더 레이블).
+   - 플랫폼 공통 불변 규칙(ADR-023 포함): Safe Area, 다크/라이트 대응, 한글 IME 조합 중 Enter 전송 방지, `min_w_0` 줄바꿈, 접근성(동적 폰트/포커스/스크린리더 레이블), **UI 이모지 전면 금지(기하학적 SVG·SF Symbols·Material Symbols 아이콘 + 텍스트 라벨만 사용)**.
 
 ## 4. 완료 전 자가 점검
 - `crates/client/src/facade.rs`의 실제 타입·변형명과 100% 일치하는가?
 - S1~S7 모든 화면에 6대 상태(초기/로딩/정상/빈/오류/오프라인)가 빠짐없이 정의되었는가?
 - 정책서의 안전 장치(재조회 대조, `Uncertain` 재클릭 금지, 민감 화면 가림, Owner 전용 기능 분리)가 화면 흐름에 그대로 반영되었는가?
 - `project.config.json` (`design`)과 `DESIGN.md` 출처를 준수하고, 구체 비주얼 값을 `DesignTokens` 밖(IA·AppFacade·상태 전이)에 하드코딩하지 않았는가?
+- 화면설계서·시안·상태 표시·버튼 레이블에 이모지(장식용 픽토그램 포함)를 제거하고 기하학적 아이콘과 명시적 텍스트만 사용했는가?

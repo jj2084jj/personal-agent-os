@@ -718,6 +718,13 @@
     .focus-content {
       padding: 20px; overflow: auto; display: flex; justify-content: center;
     }
+    .gear-btn {
+      border: 1px solid var(--border-strong); background: var(--surface-canvas);
+      color: var(--text-primary); border-radius: var(--r-pill);
+      font-size: 10px; line-height: 1; padding: 2px 6px; cursor: pointer; flex-shrink: 0;
+    }
+    .gear-btn:hover { border-color: var(--accent-primary); color: var(--accent-primary); }
+
     .focus-content .phone-frame {
       width: 390px; height: 740px; flex: none;
     }
@@ -769,6 +776,7 @@
       <button type="button" id="toggleFlowBtn">플로우 선</button>
       <button type="button" id="toggleSensitiveBtn">S6 민감가림</button>
       <button type="button" id="toggleFactFailBtn">S3 사실실패</button>
+      <button type="button" class="open-settings-trigger"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg> 내 설정</button>
     </div>
   </div>
 </header>
@@ -888,8 +896,11 @@
           <div class="ios-top"><span>9:41</span><div class="island"></div><span>5G · 100%</span></div>
           <div class="app-status-bar">
             <span><span class="dot-ok"></span> PAO Relay 연결</span>
-            <span class="mono author-only">author-a (Device)</span>
-            <span class="mono owner-only">Owner (Mac)</span>
+            <span style="display:inline-flex;align-items:center;gap:4px;">
+              <span class="mono author-only">author-a</span>
+              <span class="mono owner-only">Owner</span>
+              <button class="gear-btn open-settings-trigger" type="button" title="개인 설정 (Personal Settings)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg></button>
+            </span>
           </div>
 
           <div class="phone-body">
@@ -922,7 +933,7 @@
               <!-- Quick Start & Favorite Prompt Chips (General ego-browser + Blog) -->
               <div class="panel">
                 <div style="display:flex;justify-content:space-between;align-items:center;">
-                  <span class="t-head">빠른 실행 &amp; ★ 즐겨찾기 프롬프트</span>
+                  <span class="t-head">빠른 실행 &amp; 즐겨찾기 프롬프트</span>
                   <span class="pol">POL-UI-03</span>
                 </div>
                 <div style="display:flex;gap:4px;">
@@ -930,9 +941,9 @@
                   <button class="pill-btn pill-secondary lock-off" type="button" style="flex:1;min-height:24px;padding:3px 6px;font-size:9.5px;">+ 새 블로그 글</button>
                 </div>
                 <div class="fav-strip" aria-label="즐겨찾기 프롬프트 원탭 실행">
-                  <button class="fav-chip s2-fav-jump" type="button" data-prompt="ego-browser로 쿠팡에서 Sony WH-1000XM5 최저가와 배송일 비교해서 표로 정리해줘">★ 🌐 쿠팡 최저가</button>
-                  <button class="fav-chip s2-fav-jump" type="button" data-prompt="ego-browser로 사내 대시보드 일일 매출 차트 열어서 요약해줘">★ 🌐 대시보드 캡처</button>
-                  <button class="fav-chip s2-fav-jump" type="button" data-prompt="/naver-blog 영수증 메모 기반으로 과장 없이 맛집 리뷰 초안 써줘">★ ✍️ 맛집 리뷰</button>
+                  <button class="fav-chip s2-fav-jump" type="button" data-prompt="ego-browser로 쿠팡에서 Sony WH-1000XM5 최저가와 배송일 비교해서 표로 정리해줘">웹 · 쿠팡 최저가</button>
+                  <button class="fav-chip s2-fav-jump" type="button" data-prompt="ego-browser로 사내 대시보드 일일 매출 차트 열어서 요약해줘">웹 · 대시보드 캡처</button>
+                  <button class="fav-chip s2-fav-jump" type="button" data-prompt="/naver-blog 영수증 메모 기반으로 과장 없이 맛집 리뷰 초안 써줘">블로그 · 맛집 리뷰</button>
                 </div>
               </div>
 
@@ -944,8 +955,8 @@
                 </div>
                 <div class="t-cap">네이버 · <span class="mono">author-a-naver</span> · Rubric <span class="mono">v3</span></div>
                 <div class="steps-5">
-                  <div class="step-chip">1.브리프✓</div>
-                  <div class="step-chip">2.작성✓</div>
+                  <div class="step-chip">1.브리프완료</div>
+                  <div class="step-chip">2.작성완료</div>
                   <div class="step-chip now">3.평가</div>
                   <div class="step-chip">4.임시</div>
                   <div class="step-chip">5.승인</div>
@@ -1006,7 +1017,10 @@
           <div class="ios-top"><span>9:41</span><div class="island"></div><span>5G · 100%</span></div>
           <div class="app-status-bar">
             <span class="t-head">← 대화 세션</span>
-            <span class="mono">Claude · Sonnet ▾</span>
+            <span style="display:inline-flex;align-items:center;gap:4px;">
+              <span class="mono">Claude · Sonnet</span>
+              <button class="gear-btn open-settings-trigger" type="button" title="개인 설정 (Personal Settings)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg></button>
+            </span>
           </div>
 
           <div class="phone-body">
@@ -1014,7 +1028,7 @@
             <div class="st-empty">
               <span class="badge">새 대화 세션</span>
               <div class="t-head">무엇을 도와드릴까요?</div>
-              <div class="t-cap">일반 질문, ego-browser 웹 작업, 블로그 작성을 바로 지시하거나 ★ 즐겨찾기를 선택하세요.</div>
+              <div class="t-cap">일반 질문, ego-browser 웹 작업, 블로그 작성을 바로 지시하거나 즐겨찾기를 선택하세요.</div>
             </div>
             <div class="banner st-banner st-loading"><span class="dot-info"></span><span>에이전트 응답 스트리밍 중 — 하단 [■ 중단] 활성</span></div>
             <div class="banner st-banner st-error"><span class="dot-danger"></span><span><strong class="txt-danger">PolicyDeny / 사실성 Fail</strong> — 승인·임시저장 잠금</span></div>
@@ -1024,8 +1038,8 @@
               <!-- 1-Tap Switcher: General/Browser Chat vs Blog Draft Review -->
               <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;flex-shrink:0;">
                 <div class="mini-tabs">
-                  <button class="mini-tab active" type="button" data-s3-view="chat">💬 대화 · 웹작업</button>
-                  <button class="mini-tab" type="button" data-s3-view="draft">📄 원고 · 평가</button>
+                  <button class="mini-tab active" type="button" data-s3-view="chat">대화 · 웹작업</button>
+                  <button class="mini-tab" type="button" data-s3-view="draft">원고 · 평가</button>
                 </div>
                 <span class="badge author-only mono">오늘 3/5편</span>
               </div>
@@ -1034,13 +1048,13 @@
               <div id="s3ModeChat" style="display:flex;flex-direction:column;gap:6px;flex:1;min-height:0;">
                 <div class="chat-timeline" id="s3ChatTimeline">
                   <div class="bubble-row user">
-                    <button class="save-star-btn" type="button" id="s3SaveBubbleBtn" title="이 지시를 즐겨찾기 프롬프트로 저장">☆ 저장</button>
+                    <button class="save-star-btn" type="button" id="s3SaveBubbleBtn" title="이 지시를 즐겨찾기 프롬프트로 저장">저장</button>
                     <div class="bubble-u">ego-browser로 쿠팡에서 WH-1000XM5 최저가랑 배송일 비교해줘</div>
                   </div>
                   <div class="bubble-row">
                     <div class="bubble-a">
                       <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
-                        <strong>🌐 browser-operator</strong>
+                        <strong>웹 · browser-operator</strong>
                         <span class="badge mono">ego-tab #1</span>
                       </div>
                       <div class="t-cap mono">https://www.coupang.com/np/search</div>
@@ -1055,24 +1069,24 @@
 
                 <!-- UNMISTAKABLE CHAT COMPOSER UI (Favorite Strip + Mode/Model + Textarea + Send) -->
                 <div class="composer-wrap">
-                  <div class="fav-strip" id="s3FavStrip" aria-label="★ 즐겨찾기 프롬프트 (탭 시 입력창 삽입)">
-                    <button class="fav-chip s3-fav-insert" type="button" data-prompt="ego-browser로 쿠팡에서 Sony WH-1000XM5 최저가와 배송일 비교해줘">★ 🌐 최저가</button>
-                    <button class="fav-chip s3-fav-insert" type="button" data-prompt="ego-browser로 사내 대시보드 열어서 오늘 지표 요약해줘">★ 🌐 대시보드</button>
+                  <div class="fav-strip" id="s3FavStrip" aria-label="즐겨찾기 프롬프트 (탭 시 입력창 삽입)">
+                    <button class="fav-chip s3-fav-insert" type="button" data-prompt="ego-browser로 쿠팡에서 Sony WH-1000XM5 최저가와 배송일 비교해줘">웹 · 최저가</button>
+                    <button class="fav-chip s3-fav-insert" type="button" data-prompt="ego-browser로 사내 대시보드 열어서 오늘 지표 요약해줘">웹 · 대시보드</button>
                     <button class="fav-chip s3-fav-insert" type="button" data-prompt="/browser-operator ">/browser</button>
                     <button class="fav-chip" type="button" id="s3AddFavBtn">+ 현재글 저장</button>
                   </div>
 
                   <div class="composer-card">
                     <div class="composer-top">
-                      <button class="composer-pill" type="button" id="s3ModePill">🌐 ego-browser ▾</button>
+                      <button class="composer-pill" type="button" id="s3ModePill">웹 · ego-browser ▾</button>
                       <button class="composer-pill mono" type="button" id="s3ModelPill">Claude · Sonnet ▾</button>
                       <span class="t-cap" style="margin-left:auto;">IME 보호</span>
                     </div>
-                    <textarea id="s3ComposerInput" class="composer-ta" rows="2" placeholder="채팅이나 웹 작업 지시를 입력하세요... (★ 칩 클릭 시 삽입, 자동 전송 안 함)" aria-label="채팅 입력창"></textarea>
+                    <textarea id="s3ComposerInput" class="composer-ta" rows="2" placeholder="채팅이나 웹 작업 지시를 입력하세요... (칩 클릭 시 삽입, 자동 전송 안 함)" aria-label="채팅 입력창"></textarea>
                     <div class="composer-foot">
                       <div class="composer-tools">
                         <button class="composer-icon-btn" type="button" title="파일/URL/이미지 첨부">+ 첨부</button>
-                        <button class="composer-icon-btn" type="button" id="s3OpenFavHint" title="저장된 프롬프트 즐겨찾기 서랍">★ 즐겨찾기</button>
+                        <button class="composer-icon-btn" type="button" id="s3OpenFavHint" title="저장된 프롬프트 즐겨찾기 서랍">즐겨찾기</button>
                       </div>
                       <button id="s3SendBtn" class="composer-send lock-off" type="button">↑ 전송</button>
                     </div>
@@ -1115,7 +1129,7 @@
                       <div class="t-cap" style="font-weight:600;color:var(--text-primary);">첨부 사진 #1 (16:9 Contain)</div>
                       <div class="t-cap mono">ImageInspector: pass</div>
                       <div class="opaque-mask hidden" id="s3LeakMask">
-                        <strong style="font-size:10px;">🔒 sensitive_leak 차단</strong>
+                        <strong style="font-size:10px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg> sensitive_leak 차단</strong>
                         <span class="t-cap on-dark-soft">쿠키/토큰 노출 탐지 — 이미지 가림</span>
                       </div>
                     </div>
@@ -1123,7 +1137,7 @@
                 </div>
 
                 <div style="display:flex;gap:5px;">
-                  <button id="s3EditToChatBtn" class="pill-btn pill-secondary lock-load lock-off" type="button" style="flex:1;">✎ 대화로 수정 요청</button>
+                  <button id="s3EditToChatBtn" class="pill-btn pill-secondary lock-load lock-off" type="button" style="flex:1;">대화로 수정 요청</button>
                   <button id="s3DraftBtn" class="pill-btn pill-primary lock-pub lock-load lock-err lock-off" type="button" style="flex:1;">임시저장 요청</button>
                 </div>
               </div>
@@ -1147,7 +1161,10 @@
           <div class="ios-top"><span>9:41</span><div class="island"></div><span>5G · 100%</span></div>
           <div class="app-status-bar">
             <span class="t-head">AuthorRubric <span class="mono">v3</span></span>
-            <span class="pol">author-a 격리</span>
+            <span style="display:inline-flex;align-items:center;gap:4px;">
+              <span class="pol">author-a</span>
+              <button class="gear-btn open-settings-trigger" type="button" title="개인 설정"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg></button>
+            </span>
           </div>
 
           <div class="phone-body">
@@ -1223,7 +1240,10 @@
           <div class="ios-top"><span>9:41</span><div class="island"></div><span>5G · 100%</span></div>
           <div class="app-status-bar">
             <span class="t-head">외부 게시 최종 승인</span>
-            <span class="mono">TTL 03:48:12</span>
+            <span style="display:inline-flex;align-items:center;gap:4px;">
+              <span class="mono">TTL 03:48</span>
+              <button class="gear-btn open-settings-trigger" type="button" title="개인 설정"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg></button>
+            </span>
           </div>
 
           <div class="phone-body">
@@ -1279,7 +1299,7 @@
               <div id="s5-uncertain" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
                 <div class="banner banner-dark">
                   <span class="dot-warn" style="margin-top:3px;"></span>
-                  <div><strong>⚠ 결과 불명 (Uncertain)</strong><div class="t-cap on-dark-soft">자동 재발행 영구 잠금 (POL-PUB-04)</div></div>
+                  <div><strong>[주의] 결과 불명 (Uncertain)</strong><div class="t-cap on-dark-soft">자동 재발행 영구 잠금 (POL-PUB-04)</div></div>
                 </div>
                 <div class="panel">
                   <div class="t-head">Step 1 · 원격 증적 조회 (필수)</div>
@@ -1360,7 +1380,7 @@
 
                 <!-- Mandatory Opaque PausedSensitive Overlay -->
                 <div class="opaque-mask hidden" id="s6SensitiveOverlay">
-                  <strong style="font-size:11px;">🔒 민감 화면 보호 중 (PausedSensitive)</strong>
+                  <strong style="font-size:11px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg> 민감 화면 보호 중 (PausedSensitive)</strong>
                   <div class="t-cap on-dark-soft">2FA·로그인 화면은 영상·녹화·원격제어 즉시 차단</div>
                   <button class="pill-btn pill-primary author-only lock-off" type="button" style="margin-top:3px;">Owner에게 Mac 인증 도움 요청</button>
                   <button class="pill-btn pill-primary owner-only lock-off" type="button" style="margin-top:3px;" id="s6ResumeBtn">Mac 인증 완료 · 작업 재개</button>
@@ -1453,6 +1473,7 @@
                 <div class="t-cap mono">blog-evaluator · Running</div>
               </div>
               <button class="pill-btn pill-primary lock-off" type="button" style="width:100%;">+ 새 세션</button>
+              <button class="pill-btn pill-secondary open-settings-trigger" type="button" style="width:100%;"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg> 내 설정 (개인 환경)</button>
             </div>
           </aside>
 
@@ -1575,6 +1596,100 @@
     </section>
   </div>
 </main>
+
+<!-- =========================================================================
+     PERSONAL SETTINGS SHEET MODAL (모바일 설정 / 데스크톱 [<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg> 내 설정])
+     ========================================================================= -->
+<div class="focus-backdrop" id="settingsModal" role="dialog" aria-modal="true" aria-label="개인 설정 시트">
+  <div class="focus-shell" style="max-width:560px;">
+    <div class="focus-head">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="sid"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg></span>
+        <strong>내 설정 (Personal Settings · 개인 환경)</strong>
+      </div>
+      <button class="pill-btn pill-secondary" type="button" id="closeSettingsBtn">닫기 (Esc)</button>
+    </div>
+    <div style="padding:16px 20px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;">
+      <div class="banner">
+        <span class="dot-info" style="margin-top:3px;"></span>
+        <span>Host 운영 설정(기기 초대·계정 금고·예산 정책)은 <strong>S7 Owner 콘솔</strong>에서 관리하며, 여기서는 내 개인 환경·저장 프롬프트·연결 요약만 안전하게 관리합니다.</span>
+      </div>
+
+      <!-- 1. Appearance & Notifications -->
+      <div class="panel" style="padding:12px;">
+        <div class="t-head" style="font-size:12.5px;">1. 화면 · 알림</div>
+        <div class="row-line">
+          <span>앱 테마 (OS 외관 연동)</span>
+          <div class="seg">
+            <button type="button" class="settings-theme-btn active" data-st-theme="light">라이트</button>
+            <button type="button" class="settings-theme-btn" data-st-theme="dark">다크</button>
+          </div>
+        </div>
+        <div class="row-line">
+          <span>승인 요청 · 완료 알림</span>
+          <label class="t-cap" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" checked /> 알림 켜짐
+          </label>
+        </div>
+      </div>
+
+      <!-- 2. Default Execution Preferences -->
+      <div class="panel" style="padding:12px;">
+        <div class="t-head" style="font-size:12.5px;">2. 기본 실행 설정 (정책 허용 범위 내)</div>
+        <div class="row-line">
+          <span>새 세션 기본 모드</span>
+          <select id="stDefaultMode" class="inp" style="width:auto;min-width:160px;">
+            <option value="0" selected>웹 · ego-browser 웹 작업</option>
+            <option value="1">일반 대화</option>
+            <option value="2">블로그 · 블로그 작성</option>
+          </select>
+        </div>
+        <div class="row-line">
+          <span>기본 CLI · 모델</span>
+          <select id="stDefaultModel" class="inp mono" style="width:auto;min-width:160px;">
+            <option value="0" selected>Claude · Sonnet</option>
+            <option value="1">Claude · Opus</option>
+            <option value="2">agy (Spike 검증 후)</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- 3. PromptFavorite Full Manager -->
+      <div class="panel" style="padding:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span class="t-head" style="font-size:12.5px;">3. 내 저장 프롬프트 · 즐겨찾기 (<code class="mono">PromptFavorite</code>)</span>
+          <span class="pol">POL-UI-03 · 비밀 금지</span>
+        </div>
+        <div id="stFavList" style="display:flex;flex-direction:column;gap:2px;">
+          <div class="row-line"><span><strong>[웹] 쿠팡 최저가 확인</strong> <span class="t-cap">· ego-browser</span></span><button class="pill-btn pill-danger st-del-fav" type="button" style="min-height:22px;padding:2px 8px;font-size:9.5px;">삭제</button></div>
+          <div class="row-line"><span><strong>[웹] 사내 대시보드 캡처</strong> <span class="t-cap">· ego-browser</span></span><button class="pill-btn pill-danger st-del-fav" type="button" style="min-height:22px;padding:2px 8px;font-size:9.5px;">삭제</button></div>
+          <div class="row-line"><span><strong>[블로그] 맛집 리뷰 초안</strong> <span class="t-cap">· 블로그</span></span><button class="pill-btn pill-danger st-del-fav" type="button" style="min-height:22px;padding:2px 8px;font-size:9.5px;">삭제</button></div>
+        </div>
+        <div style="display:flex;gap:6px;margin-top:6px;">
+          <input id="stNewFavInput" class="inp" type="text" placeholder="새 즐겨찾기 프롬프트 입력 (비밀번호·토큰 입력 금지)" />
+          <button id="stAddFavBtn" class="pill-btn pill-primary" type="button">추가</button>
+        </div>
+      </div>
+
+      <!-- 4. S6 WebRTC Data Saver -->
+      <div class="panel" style="padding:12px;">
+        <div class="t-head" style="font-size:12.5px;">4. 브라우저 관전(S6) 데이터 절약</div>
+        <label class="row-line" style="cursor:pointer;">
+          <span>셀룰러 연결 시 저대역폭 <code class="mono">PreviewFallback</code> 기본 사용</span>
+          <input type="checkbox" checked />
+        </label>
+      </div>
+
+      <!-- 5. Allowed Accounts & Host Connection Summary -->
+      <div class="panel" style="padding:12px;">
+        <div class="t-head" style="font-size:12.5px;">5. 내 허용 계정 · 연결 정보 (읽기 전용)</div>
+        <div class="row-line"><span>내 저자 ID · 허용 계정 별칭</span><span class="mono">author-a · author-a-naver</span></div>
+        <div class="row-line"><span>연결 경로</span><span class="badge"><span class="dot-ok"></span> PAO E2E Relay (Noise IK)</span></div>
+        <button class="pill-btn pill-danger lock-off" type="button" style="width:100%;margin-top:4px;">호스트 연결 해제 / 다른 호스트 재페어링 (→ S1)</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <!-- =========================================================================
      1:1 FOCUS INSPECTOR MODAL (Click any screen's [확대] button)
@@ -1713,7 +1828,7 @@
   });
 
   // Cycle Session Mode (ego-browser / 일반 대화 / 블로그) & CLI/Model pills
-  const s3Modes = ['🌐 ego-browser ▾', '💬 일반 대화 ▾', '✍️ 블로그 작성 ▾'];
+  const s3Modes = ['웹 · ego-browser ▾', '일반 대화 ▾', '블로그 · 블로그 작성 ▾'];
   let s3ModeIdx = 0;
   document.getElementById('s3ModePill').addEventListener('click', (e) => {
     s3ModeIdx = (s3ModeIdx + 1) % s3Modes.length;
@@ -1732,13 +1847,13 @@
     const chip = document.createElement('button');
     chip.className = 'fav-chip s3-fav-insert';
     chip.type = 'button';
-    chip.textContent = `★ ${label.slice(0, 10)}`;
+    chip.textContent = `${label.slice(0, 10)}`;
     chip.addEventListener('click', () => insertPromptToComposer(body));
     strip.insertBefore(chip, document.getElementById('s3AddFavBtn'));
   }
   document.getElementById('s3SaveBubbleBtn').addEventListener('click', (e) => {
     const saved = e.currentTarget.classList.toggle('saved');
-    e.currentTarget.textContent = saved ? '★ 저장됨' : '☆ 저장';
+    e.currentTarget.textContent = saved ? '저장됨' : '저장';
   });
   document.getElementById('s3AddFavBtn').addEventListener('click', () => {
     const txt = composerTa.value.trim();
@@ -1759,11 +1874,11 @@
     if (!txt) return;
     const row = document.createElement('div');
     row.className = 'bubble-row user';
-    row.innerHTML = `<button class="save-star-btn" type="button">☆ 저장</button><div class="bubble-u"></div>`;
+    row.innerHTML = `<button class="save-star-btn" type="button">저장</button><div class="bubble-u"></div>`;
     row.querySelector('.bubble-u').textContent = txt;
     row.querySelector('.save-star-btn').addEventListener('click', (e) => {
       e.currentTarget.classList.add('saved');
-      e.currentTarget.textContent = '★ 저장됨';
+      e.currentTarget.textContent = '저장됨';
       addFavoriteChip(txt, txt);
     });
     chatTimeline.appendChild(row);
@@ -1796,7 +1911,7 @@
 
   document.getElementById('s5EvBtn').addEventListener('click', (e) => {
     uncertainEvidence = true;
-    e.currentTarget.textContent = '✓ 원격 ID · 증적 수집 완료';
+    e.currentTarget.textContent = '[완료] 원격 ID · 증적 수집 완료';
     syncLocks();
   });
 
@@ -1834,12 +1949,12 @@
         guide.style.gap = '10px';
         guide.innerHTML = `
           <div class="t-head" style="font-size:14px;">S3 채팅 입력창(Composer) UI 구성</div>
-          <div class="row-line"><span><strong>1. 상단 모드 전환</strong></span><span class="t-cap">💬 대화·웹작업 / 📄 원고·평가</span></div>
-          <div class="row-line"><span><strong>2. ★ 즐겨찾기 칩 바</strong></span><span class="t-cap">탭 시 입력창 삽입 (자동전송 금지)</span></div>
-          <div class="row-line"><span><strong>3. 작업 모드·모델 필</strong></span><span class="t-cap">🌐 ego-browser · Claude/agy</span></div>
+          <div class="row-line"><span><strong>1. 상단 모드 전환</strong></span><span class="t-cap">대화·웹작업 / 원고·평가</span></div>
+          <div class="row-line"><span><strong>2. 즐겨찾기 칩 바</strong></span><span class="t-cap">탭 시 입력창 삽입 (자동전송 금지)</span></div>
+          <div class="row-line"><span><strong>3. 작업 모드·모델 필</strong></span><span class="t-cap">웹 · ego-browser · Claude/agy</span></div>
           <div class="row-line"><span><strong>4. 멀티라인 입력란</strong></span><span class="t-cap">최대 6줄 · 한글 IME 조합 보호</span></div>
-          <div class="row-line"><span><strong>5. 하단 액션 바</strong></span><span class="t-cap">[+ 첨부] [★ 즐겨찾기] [↑ 전송/■ 중단]</span></div>
-          <div class="row-line"><span><strong>6. 말풍선 [☆ 저장]</strong></span><span class="t-cap">보낸 지시 원탭 즐겨찾기 등록</span></div>
+          <div class="row-line"><span><strong>5. 하단 액션 바</strong></span><span class="t-cap">[+ 첨부] [즐겨찾기] [↑ 전송/■ 중단]</span></div>
+          <div class="row-line"><span><strong>6. 말풍선 [저장]</strong></span><span class="t-cap">보낸 지시 원탭 즐겨찾기 등록</span></div>
           <div class="t-cap" style="margin-top:4px;">※ 블로그뿐 아니라 일반 웹사이트 탐색·입력도 <code>ego-browser</code> 고정 템플릿 + <code>S6</code> 실시간 관전으로 동일하게 동작합니다 (<code>POL-UI-03</code>).</div>
         `;
         modalContent.appendChild(guide);
@@ -1851,7 +1966,55 @@
   const closeModal = () => modal.classList.remove('open');
   document.getElementById('closeFocusBtn').addEventListener('click', closeModal);
   modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
-  window.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+
+  /* 7. Personal Settings Sheet Modal (설정) */
+  const settingsModal = document.getElementById('settingsModal');
+  const closeSettings = () => settingsModal.classList.remove('open');
+  document.querySelectorAll('.open-settings-trigger').forEach(btn => {
+    btn.addEventListener('click', () => settingsModal.classList.add('open'));
+  });
+  document.getElementById('s3OpenFavHint').addEventListener('click', () => settingsModal.classList.add('open'));
+  document.getElementById('closeSettingsBtn').addEventListener('click', closeSettings);
+  settingsModal.addEventListener('click', (e) => { if (e.target === settingsModal) closeSettings(); });
+
+  document.querySelectorAll('.settings-theme-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const th = btn.getAttribute('data-st-theme');
+      root.setAttribute('data-theme', th);
+      document.querySelectorAll('[data-set-theme]').forEach(b => b.classList.toggle('active', b.getAttribute('data-set-theme') === th));
+      document.querySelectorAll('.settings-theme-btn').forEach(b => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  document.getElementById('stDefaultMode').addEventListener('change', (e) => {
+    s3ModeIdx = Number(e.target.value);
+    document.getElementById('s3ModePill').textContent = s3Modes[s3ModeIdx];
+  });
+  document.getElementById('stDefaultModel').addEventListener('change', (e) => {
+    s3ModelIdx = Number(e.target.value);
+    document.getElementById('s3ModelPill').textContent = s3Models[s3ModelIdx];
+  });
+
+  document.querySelectorAll('.st-del-fav').forEach(btn => {
+    btn.addEventListener('click', (e) => e.currentTarget.closest('.row-line').remove());
+  });
+  document.getElementById('stAddFavBtn').addEventListener('click', () => {
+    const inp = document.getElementById('stNewFavInput');
+    const txt = inp.value.trim();
+    if (!txt) return;
+    const row = document.createElement('div');
+    row.className = 'row-line';
+    row.innerHTML = `<span><strong>[즐겨찾기] </strong></span><button class="pill-btn pill-danger" type="button" style="min-height:22px;padding:2px 8px;font-size:9.5px;">삭제</button>`;
+    row.querySelector('strong').textContent = txt;
+    row.querySelector('button').addEventListener('click', () => row.remove());
+    document.getElementById('stFavList').appendChild(row);
+    addFavoriteChip(txt, txt);
+    inp.value = '';
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { closeModal(); closeSettings(); }
+  });
 
   fitArtboard();
   syncLocks();
