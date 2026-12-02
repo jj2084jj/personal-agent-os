@@ -1,4 +1,4 @@
-# Personal Agent OS
+# Personal Agent OS (PAO)
 
 **A security-first Rust runtime for controlling Claude Code running on your Mac from Desktop and iPhone — with event-sourced state, mandatory human approvals, OS sandboxing, and Noise IK end-to-end encryption.**
 
