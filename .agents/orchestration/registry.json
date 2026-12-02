@@ -406,7 +406,8 @@
       "allowed_origins": [
         "https://blog.naver.com",
         "https://editor.blog.naver.com",
-        "https://www.tistory.com"
+        "https://www.tistory.com",
+        "https://*.tistory.com"
       ],
       "skill_ids": ["naver-blog", "tistory-blog"],
       "max_tokens": 60000,

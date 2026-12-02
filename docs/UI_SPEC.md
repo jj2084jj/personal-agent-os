@@ -22,7 +22,7 @@
 - **명시적 퍼사드 (`[부분 구현]`):** `crates/client/src/facade.rs` (`CommandTransport`, `AppSection`, `AppIntent` 19종, `AdminResource` 4종, `DispatchAck`, `FacadeError` 4종, `SessionSummaryVm`, `ActiveSessionVm`, `ApprovalCardVm`, `AppSnapshot`, `AppFacade`). `crates/ui/src/lib.rs`의 `ChatApp`(Desktop·iOS 공용)은 이미 `AppFacade<Connection>`, `attach_transport`, `on_event`, `dispatch(AppIntent::...)`, `snapshot()`, `has_transport()`를 사용 중이며(`crates/ui/src/lib.rs:12, 153, 396, 430-536, 2138-2141`), 잔여 이관 대상은 `self.facade.state()`/`admin()` 직접 참조와 로컬 `View`/`AdminTab` 내비게이션(및 온보딩 `Connector`)을 단일 `AppSnapshot`/`AppSection` 경계로 통합하는 작업이다.
 - **클라이언트 전송·상태 (`[현행 구현]`):** `crates/client/src/lib.rs` (`ClientEvent`, `Target::Direct|Relay`, `Connection`, `device_keypair`, `target_from_invite`, `Item`, `Session`, `WorkflowView`, `Admin`, `State`). 오프라인 명령 `cmd_id` 재전송, 지수 백오프(500ms→10s), `last_seq` 중복 제거 구현. 단, `device_keypair`는 Apple Keychain(`dev.pao.device`)을 직접 호출.
 - **와이어 프로토콜 v1 (`[현행 구현]`):** `crates/protocol/src/lib.rs` (`PROTOCOL_VERSION = 1`, `MIN_PROTOCOL_VERSION = 1`, `ClientMsg`, `Query`, `QueryResult`, `HostMsg`, `Command`, `WorkflowSpec`, `StepSpec`, `StepState`, `ApprovalResponse`, `AgentKind`, `Outcome`, `ErrorCode`, `Event`, `EventBody` 18종, `TaskState` 12종, `ApprovalRequest`, `Risk`, `Resolution` 5종).
-- **현행 공유 UI (`[현행 구현]`):** `crates/ui/src/lib.rs` (`ChatApp`, 내부 `Theme`, `View::Chat|Artifacts|Admin`, `AdminTab::Devices|Workflows|Accounts|Skills|Stats|Audit`, `onboarding()`, `qr()`, `sized_img()`), `crates/ui/src/input.rs` (`TextInput` 한글 IME `marked_range` 조합 보호, `single_line`, `masked`), `apps/desktop/src/main.rs` (macOS GPUI), `apps/mobile/src/main.rs` (현행 iOS GPUI + 클립보드 붙여넣기 온보딩).
+- **현행 공유 UI (`[현행 구현]`):** `crates/ui/src/lib.rs` (`ChatApp`, 내부 `Theme`, `MODELS` 모델 칩 + `model_input` → `AppIntent::SetModel`, 메모리 `favorite_skills` 빠른 삽입 바, `View::Chat|Artifacts|Admin`, `AdminTab::Devices|Workflows|Accounts|Skills|Stats|Audit`, `onboarding()`, `qr()`, `sized_img()`), `crates/ui/src/input.rs` (`TextInput` 한글 IME `marked_range` 조합 보호, `single_line`, `masked`), `apps/desktop/src/main.rs` (macOS GPUI), `apps/mobile/src/main.rs` (현행 iOS GPUI + 클립보드 붙여넣기 온보딩).
 - **권한 분리 (`[현행 구현]`):** `apps/host/src/server.rs` (`Gateway`, `Role::Owner` 로컬 파일 토큰 vs `Role::Device` 브리지 메모리 토큰). `CreateInvite`, `RevokeDevice`, `SaveAccount`, `DeleteAccount`, `InstallSkill`, `SetSkillEnabled`는 `Role::Owner` 전용으로 Host가 강제 거부.
 
 ---
@@ -126,7 +126,7 @@
 │ [세션 목록]   │ [컴포저 (S3 전용, 최대 6줄, IME 보호)] │                          │
 │  + 새 세션    │                                       │                          │
 └──────────────┴───────────────────────────────────────┴──────────────────────────┘
-* S7 관리는 Owner 토큰(macOS 로컬)일 때 전체 쓰기 제어 노출; Device 역할은 읽기 전용 요약만 제한 노출.
+* S7 관리는 Owner 토큰(macOS 로컬) 전용 콘솔이며, Device 역할에는 S7 전체 쓰기·타인 정보를 숨기고 본인 범위 읽기 요약(계정 별칭·허용 모델·스킬 목록)만 제한 노출한다.
 ```
 
 ### 2.2 `AppSection` · 현행 UI · S1~S7 매핑
@@ -147,12 +147,12 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 
 | 기능 영역 | Owner (Mac Host 로컬 토큰) | Author / Device (모바일 Noise IK 기기 토큰) | 비고 (보안 불변식) |
 | --- | --- | --- | --- |
-| **S1 온보딩·페어링** | Mac에서 초대 QR 생성(`CreateInvite`) | QR 스캔/붙여넣기(기본 PAO Relay) · Tailscale 고급 토글(기기 키 기반 Noise IK/서명 챌린지, Owner 토큰 금지) | 1회용 `pair_code` 5분 만료·핸드셰이크 후 즉시 파기; 루프백·검증된 Tailnet(`100.64.0.0/10`, `*.ts.net`) 외 평문 `ws://` 차단 및 `wss://` 강제 (`POL-SEC-03`) |
+| **S1 온보딩·페어링** | Mac에서 초대 QR 생성(`CreateInvite`) | QR 스캔/붙여넣기(기본 PAO Relay) · Tailscale 고급 토글(기기 키 기반 Noise IK 또는 `wss://` + 활성 VPN 인터페이스 검증 필수, Owner 토큰·원격 평문 `ws://` 금지) | 1회용 `pair_code` 5분 만료·핸드셰이크 후 즉시 파기; 루프백(`127.0.0.1`/`localhost`/`[::1]`) 외 모든 원격 경로에서 평문 `ws://` 전면 금지 (`wss://` 또는 Noise IK 종단간 암호화 강제, `POL-SEC-03`) |
 | **S2/S3 세션·원고·평가** | 전체 세션 관리 및 본인 작업 수행 | **본인 `author_id` 세션·원고·근거·평가 이력만** 조회/지시 | 타 저자 원고·검색 범위·`AuthorProfile` 노출 전면 금지 |
 | **S4 `AuthorRubric`** | 본인 루브릭 관리 + 정책 감사 | **본인 `author_id` 루브릭 및 `AuthorProfile` 후보만** 생성·수정·승인·동의 철회 | `SiteMemory`/`ProjectMemory` 등 공용 `MemoryEntry` 후보는 S4 노출·승인 금지(S7 Owner 전용); 철회 시 원문+파생 예시 제거 범위 추적 |
-| **S5 도구/게시 승인** | 전체 승인 응답 + Owner 전용 작업 승인 | 본인 세션의 허용 범위 승인(`blog_publish` 1회성 포함) | `browser_login`·`blog_publish`는 `ApproveForSession` 금지 |
+| **S5 도구/게시 승인** | 전체 승인 응답 + Owner 전용 작업 승인 | 본인 세션의 허용 범위 승인(`blog_publish`·`browser_resume` 1회성 포함); Host Owner 전용 도구(`Bash`/`Write`/`Edit`/`MultiEdit`/`NotebookEdit`/`browser_login`)는 Author 단말에서 `'Host Owner 승인 대기'` 잠금 표시 | `browser_login`·`browser_resume`·`blog_publish`는 `ApproveForSession` 금지 (클라이언트+Host 이중 차단) |
 | **S6 브라우저 관전** | 작업 탭 관전 + Mac 직접 로그인/PbD 시연 | **본인 작업 탭 1개만** 1단계 수신 전용 관전 | 전체 화면 송출·타 저자 탭 접근·민감 화면 송출 금지 |
-| **S7 기기/금고/스킬/모델·예산** | **전체 읽기·쓰기** (`CreateInvite`, `RevokeDevice`, `SaveAccount`, `DeleteAccount`, `InstallSkill`, `SetSkillEnabled`, 모델·예산·레시피 승격/롤백, 공용 `SkillPrompt`/`ChannelRecipe`/`SiteMemory`/`ProjectMemory` 후보 승격, 정확한 USD·토큰·`unknown (CLI)` 원장) | **쓰기 전면 숨김 + Host 거부** (읽기 전용: 본인 허용 계정 별칭·활성 스킬 요약·정책 허용 모델 선택; `S2`/`S3`에는 친화적 쿼터 바 `오늘 작성 가능 N/M편` · `여유/주의/한도 도달`로 추상화 표시) | `apps/host/src/server.rs:150-155` Owner 전용 강제 + 확장 정책(`POL-EVAL-04` 호출자 역할 `is_owner` 검증 포함) 동일 적용 |
+| **S7 기기/금고/스킬/모델·예산** | **전체 읽기·쓰기** (`CreateInvite`, `RevokeDevice`, `SaveAccount`, `DeleteAccount`, `InstallSkill`, `SetSkillEnabled`, 모델·예산·레시피 승격/롤백, 공용 `SkillPrompt`/`ChannelRecipe`/`SiteMemory`/`ProjectMemory`/`ExecutionTrace`/`EvaluationRecord` 후보 승격, 정확한 USD·토큰·`unknown (CLI)` 원장) | **쓰기·타인/호스트 전역 정보 전면 숨김 + Host 거부** (읽기 전용 요약: 본인 허용 계정 별칭·활성 스킬 요약·정책 허용 모델 선택; `S2`/`S3`에는 친화적 쿼터 바 `오늘 작성 가능 N/M편` · `여유/주의/한도 도달`로 추상화 표시) | 현행 `apps/host/src/server.rs:183-193`은 Query 6종만 Owner 차단(`[부분 구현]`); `Command`·`Devices`/`Accounts`/`Stats`/`ReadArtifact` 격리 및 `POL-EVAL-04` `is_owner` 검증은 P0 필수 과제 |
 | **긴급 정지 (`EmergencyStop`)** | 호스트 전역 모든 활성 작업 즉시 중단 | 본인 활성 작업 취소(`CancelActiveTask`); 전역 정지는 Owner 권한 정책 준수 | 취소 직후 외부 발행 상태는 `Uncertain` 점검 |
 
 ---
@@ -196,9 +196,9 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 │ ┌────────────────────────────────────────────────────┐ │
 │ │ ▸ 고급 접속 옵션: Tailscale 사설망 직접 연결 (접힘)   │ │
 │ │   (펼침 시 표시)                                     │ │
-│ │   • Host 주소 (기본 wss:// 강제; 평문 ws://는 루프백  │ │
-│ │     127.0.0.1/localhost/[::1] 또는 활성 검증 Tailnet │ │
-│ │     100.64.0.0/10·*.ts.net만 허용)                  │ │
+│ │   • Host 주소 (원격은 wss:// 또는 Noise IK 종단간 암호화 강제;│
+│ │     평문 ws://는 오직 루프백 127.0.0.1/localhost/[::1]만 허용,│
+│ │     Tailnet 접속 시 활성 VPN 인터페이스 + Host 공개키 핀닝 필수)│
 │ │     예: wss://mac-host.tailnet.ts.net:7878/ws        │ │
 │ │   • Host 공개키 핀닝 + 1회용 페어링 코드/QR 스캔     │ │
 │ │     (최초 페어링 시; 기페어링 기기는 KeyStore 장기    │ │
@@ -233,7 +233,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 - **`[확장 예정 AppIntent]`:**
   - `StartQrScan` / `SubmitInviteJson { json: String, device_name: String }` (Noise IK 핸드셰이크 시작, `room_of(&host_public) == inv.room` 검증 후 `KeyStore` 포트에 장기 키 저장 및 `pair_code` 성공 즉시 파기)
   - `ToggleAdvancedTailscale(bool)`
-  - `SubmitDirectPairing { endpoint_url: String, host_public_key: String, pair_code: Option<String>, device_name: String }` (Tailscale 사설망 Direct 접속 — **Owner 토큰(`~/.pao/token`) 입력 금지**; PAO Relay와 동일하게 `KeyStore` 장기 기기 키 기반 Noise IK 핸드셰이크 또는 per-device/per-author 서명 챌린지 인증을 수행하며, 최초 페어링 시 1회용 `pair_code`/QR을 포함하고 성공 즉시 파기한다(`POL-SEC-03` 준수). **전송 프로토콜 불변식:** 평문 `ws://`는 루프백(`127.0.0.1`, `localhost`, `[::1]`) 또는 활성화된 검증된 Tailscale CGNAT(`100.64.0.0/10`)·도메인(`*.ts.net`)으로 엄격 제한하며, 그 외 주소에서는 `wss://`를 강제하고 비검증 `ws://`를 즉시 거부(`FacadeError::InsecureTransportRejected`)한다.)
+  - `SubmitDirectPairing { endpoint_url: String, host_public_key: String, pair_code: Option<String>, device_name: String }` (Tailscale 사설망 Direct 접속 — **Owner 토큰(`~/.pao/token`) 입력 금지**; PAO Relay와 동일하게 `KeyStore` 장기 기기 키 기반 **Noise IK 종단간 암호화** 또는 **`wss://` + 활성 VPN 인터페이스 검증 + 기기 키 서명 챌린지**만 허용하며, 최초 페어링 시 1회용 `pair_code`/QR을 포함하고 성공 즉시 파기한다(`POL-SEC-03` 준수). **전송 프로토콜 불변식:** 평문 `ws://`는 오직 루프백(`127.0.0.1`, `localhost`, `[::1]`)에만 허용하며, Tailnet(`100.64.0.0/10`, `*.ts.net`)을 포함한 모든 원격 주소의 평문 `ws://`는 CGNAT/DNS 스푸핑 방지를 위해 즉시 거부(`FacadeError::InsecureTransportRejected`)한다.)
   - `CancelPairing` / `RetryPairing`
 
 #### (e) 6대 상태 전이표
@@ -244,7 +244,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 | **로딩 (Loading)** | QR 인식, 초대 제출, 또는 Tailscale 사설망 페어링 요청 후 Noise IK 핸드셰이크·기기 키 서명 챌린지·`Hello` 협상 중 (타임아웃 10초, `client/src/lib.rs:172`) | 스캔 뷰파인더 일시 정지, 진행 스피너 + "Host와 기기 키 종단간 암호화 인증을 검증하는 중..." 표시. 중복 제출 비활성화, 취소 버튼만 활성 | `HostMsg::Welcome` 수신 → 정상(S2 이동) / 타임아웃·거부 → 오류 |
 | **정상 (Ready)** | Noise IK 핸드셰이크(또는 기기 키 서명 챌린지) 완료, `pair_code` 파기 및 `HostMsg::Welcome` 수신 | "종단간 암호화 페어링 완료" 짧은 확인 배너 후 자동으로 **S2(홈)** 또는 **S4(최초 AuthorRubric 온보딩)**로 전환 | 자동 전환 → S2 / S4 |
 | **빈 상태 (Empty)** | 카메라 권한 거부 또는 클립보드가 비어 있음 | 카메라 영역에 "카메라 권한이 없어도 Owner에게 받은 초대 코드를 붙여넣어 연결할 수 있습니다" 빈 상태 안내 + 설정 이동 / 붙여넣기 CTA 제공 | 권한 허용 또는 붙여넣기 → 로딩 |
-| **오류 (Error)** | 잘못된 초대 JSON, `room`/`host_public_key` 불일치, 5분 만료된 1회용 `pair_code`, `FacadeError::InsecureTransportRejected`(루프백·검증된 Tailnet `100.64.0.0/10`·`*.ts.net` 외 평문 `ws://` 시도), `ErrorCode::Unauthorized` / `UnsupportedProtocol`, 폐기된 기기 키 | 구체 원인(예: "초대 코드가 만료되었습니다. Mac Host에서 새 QR을 생성해 주세요", "검증된 Tailnet/루프백 외 주소는 wss:// 보안 연결만 허용됩니다")을 `Status.Danger` 배너로 표시. 키·페어링 코드는 오류 메시지에 절대 미노출 | 재스캔 / 주소·초대 수정 후 재시도 → 초기 또는 로딩 |
+| **오류 (Error)** | 잘못된 초대 JSON, `room`/`host_public_key` 불일치, 5분 만료된 1회용 `pair_code`, `FacadeError::InsecureTransportRejected`(루프백 외 평문 `ws://` 시도 또는 비활성 VPN 인터페이스), `ErrorCode::Unauthorized` / `UnsupportedProtocol`, 폐기된 기기 키 | 구체 원인(예: "초대 코드가 만료되었습니다. Mac Host에서 새 QR을 생성해 주세요", "원격 주소는 wss:// 또는 Noise IK 보안 연결만 허용됩니다")을 `Status.Danger` 배너로 표시. 키·페어링 코드는 오류 메시지에 절대 미노출 | 재스캔 / 주소·초대 수정 후 재시도 → 초기 또는 로딩 |
 | **오프라인·재연결 (Offline/Reconnecting)** | 네트워크 단절 상태에서 페어링 시도 또는 Relay/Tailscale 도달 불가 | "네트워크 연결을 확인해 주세요(Relay/사설망 응답 없음)" `Status.Warn` 배너 표시. 오프라인 상태에서는 무의미한 초대 소진을 막기 위해 연결 확인 후 재시도 버튼 제공 | 네트워크 복구 후 재시도 → 로딩 |
 
 ---
@@ -278,8 +278,11 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 │  ※ 상태 단계: 여유 · 주의 · 한도 도달 (원시 USD/토큰은   │
 │    Owner S7 원장에서만 상세 노출; POL-BUDGET-05 연동)   │
 ├────────────────────────────────────────────────────────┤
-│ [빠른 실행 영역]                                        │
-│  [ + 새 블로그 글 지시하기 ]   [ 내 평가서(S4) 확인 ]    │
+│ [빠른 실행 & ★ 즐겨찾기 프롬프트 (POL-UI-03)]           │
+│  [ + 새 대화 · 웹 작업 ]  [ + 새 블로그 글 ]  [ 평가서 ]│
+│  ★ [🌐 쿠팡 최저가 확인] [🌐 사내 대시보드 캡처]        │
+│    [✍️ 맛집 리뷰 초안]   [+ 즐겨찾기 관리]              │
+│  ※ 탭 시 S3 채팅 입력창에 삽입(자동 전송 금지)          │
 ├────────────────────────────────────────────────────────┤
 │ [세션 & 워크플로 목록 (min_w_0, 스크롤)]                 │
 │  ┌──────────────────────────────────────────────────┐  │
@@ -338,14 +341,51 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 ### S3. 대화 & 원고 검토
 
 #### (a) 화면 목적 및 접근 주체
-- **목적:** 저자(또는 Owner)가 에이전트와 대화하며 브리프를 구체화하고, **4,000자 절단 없는 원고 정본(`DraftRevision`)**, **문장별 1차 원출처 근거(`claim_citations`)**, **사실성과 저자 취향이 엄격히 분리된 `EvalReport`**, **이미지 검수(`ImageInspector`) 결과**를 한 흐름에서 검토한다.
+- **목적:** 저자(또는 Owner)가 에이전트와 직접 대화하며 **일반 질문·범용 `ego-browser` 웹 작업(`browser-operator`)·블로그 브리프 구체화**를 수행하고, 블로그 세션에서는 **4,000자 절단 없는 원고 정본(`DraftRevision`)**, **문장별 1차 원출처 근거(`claim_citations`)**, **사실성과 저자 취향이 엄격히 분리된 `EvalReport`**, **이미지 검수(`ImageInspector`) 결과**를 한 흐름에서 검토한다.
 - **접근 주체:** Owner / Author (해당 `author_id` 소유 세션만 열람·지시).
 
 #### (b) 와이어프레임 구조
 
-**① 컴팩트 모바일 레이아웃 (iOS SwiftUI / Android Compose — 읽기 우선 Reading-First 기본)**
+**① 컴팩트 모바일 레이아웃 — 모드 A: 일반 대화 & 범용 `ego-browser` 웹 작업 (`SessionMode::GeneralChat | BrowserTask` 기본)**
 
-> 컴팩트 뷰포트에서는 **세로 뷰포트의 약 80%를 `DraftRevision` 원고 읽기 영역에 기본 할당**한다. `EvalReport`(축 A·B 분리)는 상단 **1줄 요약 필(pill)** 로 접어 두고(탭 시 상세 바텀 시트 열림), 수정 지시 입력창은 하단 **액션 바(`수정 요청하기`)** 로 접어 두어 원고 검토 몰입도를 최대화한다. Author 모바일에서는 원시 USD/토큰 대신 친화적 쿼터 배지(`오늘 작성 가능 3/5편 · 여유`)를 표시한다.
+> 일반 대화 및 블로그 외 `ego-browser` 웹 탐색/입력 세션에서는 **대화 타임라인과 채팅 입력창(Composer)을 상시 전면 표시**한다. 블로그 세션(`SessionMode::BlogPost`)에서는 상단 `[💬 대화 | 📄 원고·평가]` 1탭 전환으로 아래 **모드 B(원고 읽기 80% 우선)** 와 즉시 오갈 수 있다.
+
+```text
+┌────────────────────────────────────────────────────────┐
+│ [상단 컴팩트 헤더]                                       │
+│  ← 목록 │ 세션 제목 · [CLI/모델 ▾] · [관전 S6] · [중단] │
+│  [💬 대화 · 웹작업] [📄 원고·평가(블로그 시)]  [오늘 3/5]│
+├────────────────────────────────────────────────────────┤
+│ [대화 타임라인 (말풍선 max 85% 폭, min_w_0, 스크롤)]     │
+│                                                        │
+│   ┌──────────────────────────────────────────┐         │
+│   │ 쿠팡에서 Sony WH-1000XM5 최저가 찾아줘    │ [☆ 저장]│
+│   └──────────────────────────────────────────┘         │
+│  ┌─────────────────────────────────────────────┐       │
+│  │ browser-operator · ego-tab #1 탐색 중       │       │
+│  │ • https://www.coupang.com/np/search...      │       │
+│  │ • [ S6 실시간 브라우저 화면 보기 ]           │       │
+│  └─────────────────────────────────────────────┘       │
+│  ┌─────────────────────────────────────────────┐       │
+│  │ ⚠ 승인 요청 (S5 연동) · browser_login (1회)  │       │
+│  └─────────────────────────────────────────────┘       │
+│                                                        │
+├────────────────────────────────────────────────────────┤
+│ [채팅 입력창 (Composer) — 상시 노출, Safe Area 준수]     │
+│  ★ [🌐 최저가 검색] [🌐 대시보드 캡처] [/browser] [+저장]│  ← 탭 시 입력창 삽입
+│  ┌──────────────────────────────────────────────────┐  │
+│  │ [🌐 ego-browser ▾] [Claude · Sonnet ▾] [📎 첨부칩]│  │  ← 모드·런타임·첨부
+│  │ 메시지나 웹 작업 지시를 입력하세요...              │  │  ← 멀티라인(최대 6줄)
+│  │ (/ 입력 시 스킬·저장 프롬프트 자동완성)            │  │    IME 조합 Enter 차단
+│  │ ──────────────────────────────────────────────── │  │
+│  │ [ + 첨부 ] [ ★ 즐겨찾기 ]         [ ↑ 전송 / ■ ] │  │  ← 실행 중 ■ 중단
+│  └──────────────────────────────────────────────────┘  │
+└────────────────────────────────────────────────────────┘
+```
+
+**② 컴팩트 모바일 레이아웃 — 모드 B: 블로그 원고 검토 (`SessionMode::BlogPost` · 읽기 우선 Reading-First)**
+
+> 블로그 원고 검토 탭에서는 **세로 뷰포트의 약 80%를 `DraftRevision` 원고 읽기 영역에 할당**한다. `EvalReport`(축 A·B 분리)는 상단 **1줄 요약 필(pill)** 로 접어 두고(탭 시 상세 바텀 시트 열림), 하단 `[✎ 수정 요청하기]`를 탭하면 위 ①과 동일한 IME 보호 컴포저가 펼쳐진다. Author 모바일에서는 원시 USD/토큰 대신 친화적 쿼터 배지(`오늘 작성 가능 3/5편 · 여유`)를 표시한다.
 
 ```text
 ┌────────────────────────────────────────────────────────┐
@@ -381,12 +421,13 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 └────────────────────────────────────────────────────────┘
 ```
 
-**② 와이드 데스크톱 레이아웃 (macOS GPUI ≥ 720px — 분할 패인 + 우측 컨텍스트 인스펙터)**
+**③ 와이드 데스크톱 레이아웃 (macOS GPUI ≥ 720px — 분할 패인 + 우측 컨텍스트 인스펙터)**
 
 ```text
 ┌────────────────────────────────────────────────────────┐
 │ [상단 헤더]                                             │
-│  ← 목록 │ 브리프/세션 제목 · 모델(선택) · [관전 S6] · [중단]│
+│  ← 목록 │ 브리프/세션 제목 · [CLI 런타임 ▾] · [모델 ▾]  │
+│         │ [관전 S6] · [중단]                            │
 │  [분할 패인(데스크톱)]:                                  │
 │   (대화 타임라인) │ (원고 정본 & 근거) │ (평가서 EvalReport)│
 ├────────────────────────────────────────────────────────┤
@@ -417,6 +458,8 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 │  Approval 인라인 카드(→ S5 상세) / Notice(정책 차단 등)  │
 ├────────────────────────────────────────────────────────┤
 │ [하단 컴포저] (내용 높이 자동 성장, 최대 6줄 스크롤)      │
+│  ★ 즐겨찾기 프롬프트 · 스킬 칩 바 (클릭 시 입력창 삽입)  │
+│   [★ 과장 빼고 사실만] [★ 도입부 요약 표] [/naver-blog] [+저장]│
 │  [ 텍스트 입력창 (한글 IME 조합 중 Enter 전송 금지) ]    │
 │  [ 전송 ] / 실행 중 시 [ 작업 취소 ]                     │
 └────────────────────────────────────────────────────────┘
@@ -431,7 +474,9 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
   - `draft_revisions: Vec<DraftRevisionMetaVm>` (버전 전환 목록 + diff 대상)
   - `active_eval_report: Option<EvalReportVm>` (`revision_id`, `factuality_gate: Pass | Fail`, `claims: Vec<FactClaimVerdictVm>` [`supported | partially_supported | contradicted | unverifiable`, 원문 인용구·기준일], `style_report: StyleEvalVm` [`rubric_version`, 필수/선호 항목별 근거], `overall_verdict: Pass | Revise | Fail`)
   - `image_inspections: Vec<ImageInspectionVm>` (`asset_ref`, `status: Pass | Warn | Block`, `category: Layout | MediaCaption | Typography | BrokenAsset | SensitiveLeak`, `summary`)
-  - `allowed_models: Vec<ModelOptionVm>` (정책 범위 내 선택 가능 모델)
+  - `session_mode: SessionMode` (`GeneralChat` | `BrowserTask` | `BlogPost`)
+  - `allowed_models: Vec<ModelOptionVm>` (정책 범위 내 선택 가능 모델), `allowed_runtimes: Vec<RuntimeOptionVm>` (정책·Spike 검증 통과 CLI 런타임 목록)
+  - `favorite_prompts: Vec<PromptFavoriteVm>` (`id`, `author_id`, `scope: Personal | OwnerShared`, `task_mode: GeneralChat | BrowserTask | BlogPost`, `label`, `body`, `default_url: Option<String>`, `kind: Prompt | SkillSlash`, `pinned: bool`, `order` — `author_id` 격리, `POL-UI-03`)
   - `author_quota: Option<AuthorQuotaVm>` (Author 모바일 헤더/액션 바용 친화적 쿼터 상태: `오늘 작성 가능 N/M편` · `여유/주의/한도 도달`)
 
 #### (d) 사용자 액션
@@ -449,6 +494,8 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
   - `RequestChannelDraftSave { revision_id, content_sha256, channel, account_alias }` (축 A `factuality.gate == pass`일 때만 활성)
   - `OpenPublishApprovalModal { publish_intent_id }` (S5로 이동)
   - `StartBrowserView { session_id }` (S6로 이동)
+  - `SetSessionMode { session_id, mode: SessionMode }` / `SetRuntimeProfile { runtime_id, model }` (정책·Spike 검증 통과 CLI 런타임/모델 전환; 실행 중 중복 기동 금지)
+  - `SavePromptFavorite { id, label, body, task_mode, default_url, pinned }` / `DeletePromptFavorite { id }` / `ToggleSkillFavorite { skill_id }` / `InsertFavoriteToComposer { id }` (클릭 시 컴포저 삽입만 수행, 자동 전송 금지, `POL-UI-03`)
 
 #### (e) 6대 상태 전이표
 
@@ -588,7 +635,9 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 │  │   └ tool_name · action_hash · recipe_version ·   │  │
 │  │     revision_id · content_sha256 · raw JSON      │  │
 │  │ • 일반 도구: [1회 승인] [세션 동안 승인*] [거절]    │  │
-│  │ • browser_login: [1회 승인] [거절] (세션승인 숨김) │  │
+│  │ • browser_login / browser_resume: [1회 승인] [거절]│  │
+│  │ • Owner 전용(Bash/Write/Edit/browser_login):       │  │
+│  │   Author 단말은 ['Host Owner 승인 대기' 잠금 표시]  │  │
 │  │ • blog_publish: [최종 본문 대조 후 승인 열기 →]    │  │
 │  └──────────────────────────────────────────────────┘  │
 │  ┌──────────────────────────────────────────────────┐  │
@@ -609,6 +658,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 │   발행할까요?"                                          │
 │  • 대상 채널: 네이버 블로그  • 계정: 내 맛집블로그       │
 │  • 공개 범위: 전체 공개 (또는 이웃 공개/비공개)          │
+│  • 카테고리: 맛집 리뷰       • 태그: #성수동 #파스타     │
 │                                                        │
 │  ▸ 기술 상세 보기 ▾ (Author 모바일 기본 접힘 /          │
 │                      Owner 데스크톱 기본 펼침)          │
@@ -635,7 +685,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
   - `pending_approvals: Vec<ApprovalCardVm>` (`session_id`, `request: ApprovalRequest { approval_id, task_id, tool, input, risk, action_hash, expires_at }`)
   - `connected: bool`, `last_error: Option<String>`
 - **`[확장 예정 AppSnapshot]`:**
-  - `pending_publish_intents: Vec<PublishApprovalVm>` (`publish_intent_id`, `approval_id`, `action_hash`, `state: DraftSaved | Reconciling | ReadyForApproval | Dispatching | Confirmed | Uncertain`, `plain_summary_ko: String`, `channel`, `account_alias`, `visibility`, `revision_id`, `content_sha256`, `recipe_version`, `ttl_secs: u64` [게시 승인 분리 TTL 2~24h vs 일반 도구 600s], `expires_at`, `is_expired: bool`, `can_reverify_reopen: bool`, `draft_read_verified: bool`, `draft_read_preview: Option<ReReadDraftVm>`, `mismatch_diffs: Vec<String>`, `remote_post_id: Option<String>`, `tech_details_default_expanded: bool` [Owner Desktop `true` / Author Mobile `false`])
+  - `pending_publish_intents: Vec<PublishApprovalVm>` (`publish_intent_id`, `approval_id`, `action_hash`, `state: DraftSaved | Reconciling | ReadyForApproval | Dispatching | Confirmed | Uncertain`, `plain_summary_ko: String`, `channel`, `account_alias`, `visibility`, `category: Option<String>`, `tags: Vec<String>`, `revision_id`, `content_sha256`, `recipe_version`, `ttl_secs: u64` [게시 승인 분리 TTL 2~24h vs 일반 도구 600s], `expires_at`, `is_expired: bool`, `can_reverify_reopen: bool`, `draft_read_verified: bool`, `draft_read_preview: Option<ReReadDraftVm>`, `mismatch_diffs: Vec<String>`, `remote_post_id: Option<String>`, `tech_details_default_expanded: bool` [Owner Desktop `true` / Author Mobile `false`])
   - `uncertain_publishes: Vec<UncertainPublishVm>` (`publish_intent_id`, `reason`, `wizard_step: Step1CheckBlog | Step2ConfirmChoice`, `last_checked_at`, `reconcile_result: Option<ReconcileEvidenceVm>` [`draft_read_summary`, `screenshot_artifact_ref`, `remote_post_id`])
   - `host_auth_help_requests: Vec<HostAuthHelpVm>` (`help_request_id`, `session_id`, `author_id`, `channel`, `account_alias`, `reason: Login | TwoFactor | Captcha | SessionExpired`, `status: PendingOwner | OwnerInProgress | Resolved`, `requested_at`)
   - `clock_offset_ms: i64` (Host 기준 만료 카운트다운 표시 보정)
@@ -658,7 +708,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 | --- | --- | --- | --- |
 | **초기 (Initial)** | S5 진입 직후 `pending_approvals` 및 `PublishIntent` 동기화 중 | 카드 스켈레톤 표시. 만료 시각 계산 전 승인 버튼 잠금 | 동기화 완료 → 정상 또는 빈 상태 |
 | **로딩 (Loading)** | `RespondApproval` 전송 후 `ApprovalResolved` 대기, `ReverifyAndReopenPublishApproval` 재조회 중, `Dispatching` 진행 중, 또는 `Uncertain` Step 1 증적 수집(`ReconcileUncertainPublish`) 중 | 해당 카드/모달 버튼 즉시 잠금(더블 클릭·중복 승인 방지) + 진행 표시기. 발행 중에는 "외부 채널 응답 대기 중 — 앱을 닫아도 Host가 의도를 추적합니다" 안내 | `ApprovalResolved` / `Confirmed` → 정상(또는 빈 상태) / 재조회 통과 → 모달 열림 / 응답 유실·중단 → **오류(`Uncertain`)** |
-| **정상 (Ready)** | 1건 이상 유효 승인 대기, `ReadyForApproval` 게시 의도, 또는 Host 인증 지원 요청 존재 | 비개발자 친화 한국어 요약 최상단 표기 + `"기술 상세 보기 ▾"` 아코디언(Author 기본 접힘 / Owner Desktop 기본 펼침), 분리 TTL 카운트다운(게시 2~24h / 일반 도구 10분), `draft-read` 재조회 본문 대조 결과 표시. `browser_login`과 `blog_publish`는 1회 승인만 노출 | 승인/거절 → 로딩 / Owner 인증 완료 → 재개 |
+| **정상 (Ready)** | 1건 이상 유효 승인 대기, `ReadyForApproval` 게시 의도, 또는 Host 인증 지원 요청 존재 | 비개발자 친화 한국어 요약 최상단 표기 + `"기술 상세 보기 ▾"` 아코디언(Author 기본 접힘 / Owner Desktop 기본 펼침), 분리 TTL 카운트다운(게시 2~24h / 일반 도구 10분), `draft-read` 재조회 본문 대조 결과 표시. `browser_login`·`browser_resume`·`blog_publish`는 1회 승인만 노출하며, Owner 전용 도구(`Bash`/`Write`/`Edit`/`MultiEdit`/`NotebookEdit`/`browser_login`)는 Author 단말에서 `'Host Owner 승인 대기'` 잠금 상태로 표시 | 승인/거절 → 로딩 / Owner 인증 완료 → 재개 |
 | **빈 상태 (Empty)** | 대기 중인 승인, 만료 게시 카드, 인증 지원 요청 및 미해결 `Uncertain` 건이 0건 | "현재 확인이 필요한 승인 요청이 없습니다" 표시 + 최근 처리 이력 요약(S3/S7 감사 로그 링크) | S2 홈 / S3 대화 이동 |
 | **오류 (Error)** | `Resolution::Expired`, `ErrorCode::ApprovalMismatch` (원고·대상·레시피 변경), 두 기기 동시 승인 경합(선처리 완료), **`Uncertain`(결과 불명)**, `draft-read` 불일치 | • **만료된 게시 승인 카드:** `DraftSaved` 보존 안내 + 원클릭 **`[다시 확인하고 승인 열기 (Re-verify & Reopen)]`** 버튼 제공(기존 만료 `action_hash`는 차단, `blog_draft_read` 재대조 후 새 해시 발급)<br>• **해시 불일치/변경:** 승인 즉시 차단 + 재조회 안내<br>• **`Uncertain` 2단계 마법사:** `Status.Uncertain` 고정 배너 + **재발행 버튼 영구 잠금** + Step 1 `"내 블로그에서 올라갔는지 확인하기"`(`draft-read`+스크린샷) → Step 2 `[이미 올라가 있어요 (완료)]` vs `[안 올라갔어요 (임시저장으로 복귀)]` | `ReverifyAndReopenPublishApproval` → 로딩 / `ReconcileUncertainPublish` → Step 2 / S3 이동 |
 | **오프라인·재연결 (Offline/Reconnecting)** | `connected == false` | **모든 외부 게시 승인(`blog_publish`) 및 민감 승인(`browser_login`) 버튼 즉시 비활성화** ("오프라인 상태에서는 발행을 승인할 수 없습니다"). 재연결 시 `last_seq`로 최신 승인 유효성·`Uncertain` 여부를 먼저 재확인 | 재연결 + 최신 상태 검증 → 정상 또는 오류(`Expired`/`Uncertain`) |
@@ -746,7 +796,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 
 #### (a) 화면 목적 및 접근 주체
 - **목적:** Mac Host 운영자가 기기 페어링·폐기, 계정 금고(`vault.enc`) 메타데이터, 스킬·채널 레시피 버전/롤백·Holdout 성찰 후보 승격, 멀티 모델·Provider·루트 예산 한도, 감사 로그를 단일 관리 콘솔에서 통제한다.
-- **접근 주체:** **Owner 전용** (macOS Desktop GPUI 로컬 토큰). Author/Device 모바일 기기에서는 모든 쓰기·설정 기능을 숨기고, Host(`apps/host/src/server.rs`)에서도 `Role::Owner`가 아닌 쓰기 요청을 전면 거부한다.
+- **접근 주체:** **Owner 전용 콘솔** (macOS Desktop GPUI 로컬 토큰). Author/Device 모바일 기기에서는 모든 쓰기·타인 정보·전역 관리 탭을 숨기고 본인 범위 읽기 전용 요약(허용 계정 별칭·활성 스킬·정책 허용 모델 선택)만 제한 노출하며, Host(`apps/host/src/server.rs`)에서도 `Role::Owner`가 아닌 쓰기·전역 조회 요청을 전면 거부한다(P0 완료 기준).
 
 #### (b) 와이어프레임 구조 (데스크톱 GPUI 기준)
 
@@ -884,7 +934,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 | 대상 화면 | 확장 `AppIntent` 변형 | 설명 및 가드레일 | 도입 마일스톤 |
 | --- | --- | --- | --- |
 | **S1** | `SubmitInviteJson { json, device_name }`, `SubmitDirectPairing { endpoint_url, host_public_key, pair_code, device_name }`, `CancelPairing` | Owner 토큰 입력 금지; PAO Relay·Tailscale Direct 모두 `KeyStore` 포트(Apple Keychain / Android Keystore) 기기 키 기반 Noise IK 또는 per-device/per-author 서명 챌린지(1회용 `pair_code`/QR 포함, 성공 후 파기) 사용. `ws://` 평문은 루프백(`127.0.0.1`/`localhost`/`[::1]`) 또는 활성 검증 Tailnet(`100.64.0.0/10`, `*.ts.net`)만 허용, 그 외 `wss://` 강제 (`POL-SEC-03`) | P0 / 모바일 전환 |
-| **S2/S3** | `StartBlogBrief { author_id, channel, account_alias, rubric_version, initial_prompt }`, `SelectDraftRevision { session_id, revision_id }`, `RequestDraftRevisionEdit { revision_id, feedback_text }`, `RequestChannelDraftSave { revision_id, content_sha256, channel, account_alias }` | 4,000자 요약 인계 금지(`revision_id`+SHA-256 참조); `factuality.gate == pass` 조건 검증 | P1 / P2 |
+| **S2/S3** | `StartBlogBrief { author_id, channel, account_alias, rubric_version, initial_prompt }`, `SelectDraftRevision { session_id, revision_id }`, `RequestDraftRevisionEdit { revision_id, feedback_text }`, `RequestChannelDraftSave { revision_id, content_sha256, channel, account_alias }`, `SetRuntimeProfile { runtime_id, model }`, `SavePromptFavorite { id, label, body }`, `DeletePromptFavorite { id }`, `ToggleSkillFavorite { skill_id }` | 4,000자 요약 인계 금지(`revision_id`+SHA-256 참조); `factuality.gate == pass` 조건 검증; 즐겨찾기는 `author_id` 격리·컴포저 삽입 전용(자동 전송 금지)·비밀 저장 금지(`POL-UI-03`) | P1 / P2 / P5 |
 | **S4** | `StartRubricOnboarding { path: ExistingDocs \| QuickAb3Picker \| StartWithBaseline, purpose, channel }`, `UploadRubricSamples { files, consent_confirmed }`, `ClassifyExtractedTrait { trait_id, level }`, `SubmitAbComparison { pair_id, choice, reason }`, `ApproveRubricVersion { rubric_id, base_version, edits }`, `RollbackRubricVersion { rubric_id, target_version }`, `ResolveImprovementCandidate { candidate_id, approve, reason }`, `RevokeRubricConsent { rubric_id, target_doc_ids, delete_all }` | `author_id` 엄격 격리, 3문항 30초 경량 A/B 기본 + `"기본 기준으로 첫 글 바로 써보기"`, 동의 철회 시 원문+파생 예시 제거 범위 추적. `ResolveImprovementCandidate`는 오직 `target == AuthorRubric` 또는 `(target == MemoryEntry && memory_layer == AuthorProfile && candidate.author_id == current_author_id)`인 본인 개인 후보만 허용(`SiteMemory`/`ProjectMemory` 공용 후보는 S7 Owner 전용) + `promote_candidate` 호출자 역할(`is_owner` vs `author_id`) 검증 필수 (`POL-EVAL-04`) | P1 |
 | **S5** | `OpenPublishApproval(PublishIntentId)`, `ReverifyAndReopenPublishApproval { publish_intent_id }`, `ApprovePublishOnce { publish_intent_id, approval_id, action_hash, revision_hash }`, `RejectPublish { publish_intent_id, approval_id, reason }`, `ReconcileUncertainPublish { publish_intent_id }`, `ConfirmUncertainResolution { publish_intent_id, outcome }`, `CompleteOwnerHostAuthHelp { help_request_id }` | 비개발자 한국어 요약 + `"기술 상세 보기"` 점진적 공개, `draft-read` 재조회 대조 필수, `PublishIntent` 분리 TTL(2~24h) 및 만료 시 원클릭 재검증, `Uncertain` 2단계 복구 마법사(재발행 금지) | P0 / P2 |
 | **S6** | `StartBrowserView { session_id }`, `StopBrowserView { media_session_id }`, `SwitchToPreviewFallback { media_session_id }`, `RequestOwnerHostAuthHelp { session_id, browser_session_id, reason }`, `CompleteOwnerHostAuthHelp { help_request_id }`, *(Phase 2)* `RequestBrowserControl { browser_session_id }`, `ReleaseBrowserControl { browser_session_id, lease_id }`, `SendBrowserInput { ... }` | 제어 평면 인증 시그널링, `PausedSensitive` 시 즉시 차단 + 원격 Author 인증 에스컬레이션(비밀·프레임 미노출), Phase 2 `BrowserLease` `generation` 바인딩 | P4 |
@@ -896,7 +946,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
   - `actor_context: ActorContextVm` (Owner/Device 역할, `author_id`, 연결 경로)
   - `offline_queue_len: usize` (재연결 대기 중인 `cmd_id` 수)
   - `blog_pipelines: Vec<BlogPipelineSummaryVm>` (S2 단계 바), `author_quota: Option<AuthorQuotaVm>` (S2/S3 Author 모바일 친화 쿼터 바), `session_expiry_warnings: Vec<SessionExpiryWarningVm>` (S2/S5/S6 세션 만료 사전 경고)
-  - `active_draft: Option<DraftRevisionVm>`, `draft_revisions: Vec<DraftRevisionMetaVm>`, `active_eval_report: Option<EvalReportVm>`, `image_inspections: Vec<ImageInspectionVm>` (S3)
+  - `active_draft: Option<DraftRevisionVm>`, `draft_revisions: Vec<DraftRevisionMetaVm>`, `active_eval_report: Option<EvalReportVm>`, `image_inspections: Vec<ImageInspectionVm>`, `allowed_runtimes: Vec<RuntimeOptionVm>`, `favorite_prompts: Vec<PromptFavoriteVm>` (S3)
   - `rubrics: Vec<AuthorRubricSummaryVm>`, `active_rubric: Option<AuthorRubricDetailVm>`, `rubric_onboarding: Option<RubricOnboardingVm>` (S4)
   - `pending_publish_intents: Vec<PublishApprovalVm>`, `uncertain_publishes: Vec<UncertainPublishVm>`, `host_auth_help_requests: Vec<HostAuthHelpVm>` (S5/S6)
   - `media_view: Option<MediaViewVm>`, `browser_lease: Option<BrowserLeaseVm>` (S6)
@@ -912,7 +962,8 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
   - `LeaseRejected` (stale `generation` 또는 동시 제어 충돌 시)
   - `BudgetExceeded` (루트 예산 초과 시)
   - `InvalidInvite` (초대 JSON 파싱 또는 `room`/`host_public_key` 검증 실패 시)
-  - `InsecureTransportRejected` (루프백 `127.0.0.1`/`localhost`/`[::1]` 또는 활성 검증 Tailnet `100.64.0.0/10`·`*.ts.net` 외 주소에서 평문 `ws://` 접속 시도 시 차단, `wss://` 강제)
+  - `OfflineApprovalForbidden` (`connected == false` 오프라인 상태에서 `RespondApproval` 또는 게시 승인 발행 시도 시 큐잉·재연결 자동 재전송 차단)
+  - `InsecureTransportRejected` (루프백 `127.0.0.1`/`localhost`/`[::1]` 외 원격 주소에서 평문 `ws://` 접속 시도 또는 비활성 VPN 인터페이스 시 차단, `wss://` 또는 Noise IK 강제)
 - **UniFFI 모바일 바인딩 원칙 (`[확장 예정/목표]`):**
   - `crates/client`는 순수 값 타입(`AppIntent`, `AppSnapshot`, `FacadeError`)과 플랫폼 주입 포트(`KeyStore`)를 UniFFI로 노출한다.
   - SwiftUI(`ObservableObject`/`@Observable`)와 Compose(`StateFlow<AppSnapshot>`)는 `AppFacade::snapshot()`의 불변 스냅샷을 그대로 구독하고, UI 이벤트만 `dispatch(AppIntent)`로 전달한다.
