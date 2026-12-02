@@ -88,7 +88,7 @@
 ```text
 ┌─────────────────────────────────────────────┐
 │ [상단 안전영역 Safe Area Top]                 │
-│ [전역 상태 바] 연결 상태(Relay/Direct) · 역할  │
+│ [전역 상태 바] 연결 상태(Relay/Direct)·역할 [⚙]│  ← 우측 [⚙] 개인 설정 시트
 │ [긴급 배너 슬롯] Uncertain 결과 불명 / 오프라인 │  ← 존재 시 최상단 고정
 ├─────────────────────────────────────────────┤
 │                                             │
@@ -105,7 +105,7 @@
   - S1 온보딩 & QR 페어링: 미페어링 초기 진입 또는 "호스트 재연결" 시 풀스크린
   - S5 최종 게시 승인 모달: 승인함 또는 대화 카드에서 열기 (배경 탭으로 오승인 방지)
   - S6 실시간 브라우저 관전: S2/S3의 "작업 화면 보기" 버튼으로 풀스크린/시트 진입
-  - 연결·기기 정보 시트: 상단 상태 바 탭 시 연결 경로(PAO Relay / Tailscale), 저자 프로필 확인
+  - 개인 설정 시트(⚙): 상단 우측 [⚙] 탭 시 진입 — 테마·기본 모드/모델·저장 프롬프트 전체 관리·S6 셀룰러 데이터 절약·허용 계정 요약·연결 해제/재페어링(→ S1)
 ```
 
 #### 데스크톱 셸 (macOS GPUI — 와이드 뷰포트 ≥ 720px)
@@ -125,6 +125,7 @@
 │              │───────────────────────────────────────│  Root 예산 요약 / 긴급정지 │
 │ [세션 목록]   │ [컴포저 (S3 전용, 최대 6줄, IME 보호)] │                          │
 │  + 새 세션    │                                       │                          │
+│  [⚙ 내 설정]  │                                       │                          │
 └──────────────┴───────────────────────────────────────┴──────────────────────────┘
 * S7 관리는 Owner 토큰(macOS 로컬) 전용 콘솔이며, Device 역할에는 S7 전체 쓰기·타인 정보를 숨기고 본인 범위 읽기 요약(계정 별칭·허용 모델·스킬 목록)만 제한 노출한다.
 ```
@@ -792,6 +793,43 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 
 ---
 
+### 공용 시트: 개인 설정 (`Personal Settings Sheet` — 모바일 `⚙` / 데스크톱 `[⚙ 내 설정]`)
+
+> **역할 분리 원칙:** Host 운영 설정(기기 초대·폐기, 계정 금고 쓰기, 스킬/레시피 승격, 멀티 모델/예산 정책)은 **S7 Owner 전용 콘솔**에 두고, 일상적인 **개인 환경설정과 본인 범위 읽기 요약**은 모든 사용자(Author·Owner)가 `S2~S5` 상단 우측 **`[⚙]`** 또는 데스크톱 좌측 하단 **`[⚙ 내 설정]`** 에서 1탭으로 열어 관리한다.
+
+```text
+┌────────────────────────────────────────────────────────┐
+│ [헤더] 내 설정 (Personal Settings)               [닫기] │
+├────────────────────────────────────────────────────────┤
+│ 1. 화면 · 알림                                         │
+│    • 테마: [ 시스템 | 라이트 | 다크 ]                    │
+│    • 승인 요청 · 완료 알림 (OS 알림 설정 연동)          │
+├────────────────────────────────────────────────────────┤
+│ 2. 기본 실행 설정 (정책 허용 범위 내)                    │
+│    • 새 세션 기본 모드: [🌐 ego-browser | 💬 일반 | ✍️ 블로그]│
+│    • 기본 CLI · 모델:  [ Claude · Sonnet ▾ ]            │
+├────────────────────────────────────────────────────────┤
+│ 3. 내 저장 프롬프트 · 즐겨찾기 (PromptFavorite 전체 관리)│
+│    • ★ 🌐 쿠팡 최저가 확인           [핀] [편집] [삭제] │
+│    • ★ 🌐 사내 대시보드 캡처         [핀] [편집] [삭제] │
+│    • ★ ✍️ 맛집 리뷰 초안             [핀] [편집] [삭제] │
+│    • [ + 새 프롬프트 추가 ] (비밀·토큰 저장 금지, POL-UI-03)│
+├────────────────────────────────────────────────────────┤
+│ 4. 브라우저 관전(S6) 데이터 절약                        │
+│    • [✓] 셀룰러 연결 시 PreviewFallback(저대역폭) 기본  │
+├────────────────────────────────────────────────────────┤
+│ 5. 내 허용 계정 · 연결 정보 (읽기 전용 · S1 재연결)      │
+│    • 내 저자 ID: author-a · 허용 계정: author-a-naver   │
+│    • 연결 경로: PAO E2E Relay (Noise IK · 연결됨)       │
+│    • [ 호스트 연결 해제 / 다른 호스트 재페어링 (→ S1) ]  │
+└────────────────────────────────────────────────────────┘
+```
+
+- **바인딩 데이터 (`[확장 예정 AppSnapshot]`):** `user_preferences: UserPreferencesVm` (`theme: System | Light | Dark`, `default_session_mode: SessionMode`, `default_runtime_id`, `default_model`, `cellular_preview_fallback: bool`, `notifications_enabled: bool`), `favorite_prompts: Vec<PromptFavoriteVm>`, `allowed_accounts_readonly: Vec<AccountSummaryVm>` (비밀 미포함), `actor_context`.
+- **사용자 액션 (`[확장 예정 AppIntent]`):** `UpdateUserPreferences(UserPreferencesPatch)`, `SavePromptFavorite` / `DeletePromptFavorite` / `ReorderPromptFavorites`, `DisconnectHost` (로컬 세션 종료 후 S1 이동; 단 Host의 기기 폐기 `RevokeDevice`는 Owner S7 전용).
+
+---
+
 ### S7. 운영자(Owner) 관리 화면
 
 #### (a) 화면 목적 및 접근 주체
@@ -934,7 +972,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 | 대상 화면 | 확장 `AppIntent` 변형 | 설명 및 가드레일 | 도입 마일스톤 |
 | --- | --- | --- | --- |
 | **S1** | `SubmitInviteJson { json, device_name }`, `SubmitDirectPairing { endpoint_url, host_public_key, pair_code, device_name }`, `CancelPairing` | Owner 토큰 입력 금지; PAO Relay·Tailscale Direct 모두 `KeyStore` 포트(Apple Keychain / Android Keystore) 기기 키 기반 Noise IK 또는 per-device/per-author 서명 챌린지(1회용 `pair_code`/QR 포함, 성공 후 파기) 사용. `ws://` 평문은 루프백(`127.0.0.1`/`localhost`/`[::1]`) 또는 활성 검증 Tailnet(`100.64.0.0/10`, `*.ts.net`)만 허용, 그 외 `wss://` 강제 (`POL-SEC-03`) | P0 / 모바일 전환 |
-| **S2/S3** | `StartBlogBrief { author_id, channel, account_alias, rubric_version, initial_prompt }`, `SelectDraftRevision { session_id, revision_id }`, `RequestDraftRevisionEdit { revision_id, feedback_text }`, `RequestChannelDraftSave { revision_id, content_sha256, channel, account_alias }`, `SetRuntimeProfile { runtime_id, model }`, `SavePromptFavorite { id, label, body }`, `DeletePromptFavorite { id }`, `ToggleSkillFavorite { skill_id }` | 4,000자 요약 인계 금지(`revision_id`+SHA-256 참조); `factuality.gate == pass` 조건 검증; 즐겨찾기는 `author_id` 격리·컴포저 삽입 전용(자동 전송 금지)·비밀 저장 금지(`POL-UI-03`) | P1 / P2 / P5 |
+| **S2/S3/⚙** | `StartBlogBrief { author_id, channel, account_alias, rubric_version, initial_prompt }`, `StartGeneralSession { mode, initial_prompt }`, `SetSessionMode { session_id, mode }`, `SelectDraftRevision { session_id, revision_id }`, `RequestDraftRevisionEdit { revision_id, feedback_text }`, `RequestChannelDraftSave { revision_id, content_sha256, channel, account_alias }`, `SetRuntimeProfile { runtime_id, model }`, `SavePromptFavorite { id, label, body, task_mode, default_url, pinned }`, `DeletePromptFavorite { id }`, `ToggleSkillFavorite { skill_id }`, `UpdateUserPreferences(UserPreferencesPatch)`, `DisconnectHost` | 4,000자 요약 인계 금지(`revision_id`+SHA-256 참조); `factuality.gate == pass` 조건 검증; 즐겨찾기·개인 설정은 `author_id` 격리·컴포저 삽입 전용(자동 전송 금지)·비밀 저장 금지(`POL-UI-03`) | P1 / P2 / P5 |
 | **S4** | `StartRubricOnboarding { path: ExistingDocs \| QuickAb3Picker \| StartWithBaseline, purpose, channel }`, `UploadRubricSamples { files, consent_confirmed }`, `ClassifyExtractedTrait { trait_id, level }`, `SubmitAbComparison { pair_id, choice, reason }`, `ApproveRubricVersion { rubric_id, base_version, edits }`, `RollbackRubricVersion { rubric_id, target_version }`, `ResolveImprovementCandidate { candidate_id, approve, reason }`, `RevokeRubricConsent { rubric_id, target_doc_ids, delete_all }` | `author_id` 엄격 격리, 3문항 30초 경량 A/B 기본 + `"기본 기준으로 첫 글 바로 써보기"`, 동의 철회 시 원문+파생 예시 제거 범위 추적. `ResolveImprovementCandidate`는 오직 `target == AuthorRubric` 또는 `(target == MemoryEntry && memory_layer == AuthorProfile && candidate.author_id == current_author_id)`인 본인 개인 후보만 허용(`SiteMemory`/`ProjectMemory` 공용 후보는 S7 Owner 전용) + `promote_candidate` 호출자 역할(`is_owner` vs `author_id`) 검증 필수 (`POL-EVAL-04`) | P1 |
 | **S5** | `OpenPublishApproval(PublishIntentId)`, `ReverifyAndReopenPublishApproval { publish_intent_id }`, `ApprovePublishOnce { publish_intent_id, approval_id, action_hash, revision_hash }`, `RejectPublish { publish_intent_id, approval_id, reason }`, `ReconcileUncertainPublish { publish_intent_id }`, `ConfirmUncertainResolution { publish_intent_id, outcome }`, `CompleteOwnerHostAuthHelp { help_request_id }` | 비개발자 한국어 요약 + `"기술 상세 보기"` 점진적 공개, `draft-read` 재조회 대조 필수, `PublishIntent` 분리 TTL(2~24h) 및 만료 시 원클릭 재검증, `Uncertain` 2단계 복구 마법사(재발행 금지) | P0 / P2 |
 | **S6** | `StartBrowserView { session_id }`, `StopBrowserView { media_session_id }`, `SwitchToPreviewFallback { media_session_id }`, `RequestOwnerHostAuthHelp { session_id, browser_session_id, reason }`, `CompleteOwnerHostAuthHelp { help_request_id }`, *(Phase 2)* `RequestBrowserControl { browser_session_id }`, `ReleaseBrowserControl { browser_session_id, lease_id }`, `SendBrowserInput { ... }` | 제어 평면 인증 시그널링, `PausedSensitive` 시 즉시 차단 + 원격 Author 인증 에스컬레이션(비밀·프레임 미노출), Phase 2 `BrowserLease` `generation` 바인딩 | P4 |
@@ -946,7 +984,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
   - `actor_context: ActorContextVm` (Owner/Device 역할, `author_id`, 연결 경로)
   - `offline_queue_len: usize` (재연결 대기 중인 `cmd_id` 수)
   - `blog_pipelines: Vec<BlogPipelineSummaryVm>` (S2 단계 바), `author_quota: Option<AuthorQuotaVm>` (S2/S3 Author 모바일 친화 쿼터 바), `session_expiry_warnings: Vec<SessionExpiryWarningVm>` (S2/S5/S6 세션 만료 사전 경고)
-  - `active_draft: Option<DraftRevisionVm>`, `draft_revisions: Vec<DraftRevisionMetaVm>`, `active_eval_report: Option<EvalReportVm>`, `image_inspections: Vec<ImageInspectionVm>`, `allowed_runtimes: Vec<RuntimeOptionVm>`, `favorite_prompts: Vec<PromptFavoriteVm>` (S3)
+  - `active_draft: Option<DraftRevisionVm>`, `draft_revisions: Vec<DraftRevisionMetaVm>`, `active_eval_report: Option<EvalReportVm>`, `image_inspections: Vec<ImageInspectionVm>`, `session_mode: SessionMode`, `allowed_runtimes: Vec<RuntimeOptionVm>`, `favorite_prompts: Vec<PromptFavoriteVm>`, `user_preferences: UserPreferencesVm`, `allowed_accounts_readonly: Vec<AccountSummaryVm>` (S3 / ⚙ 개인 설정)
   - `rubrics: Vec<AuthorRubricSummaryVm>`, `active_rubric: Option<AuthorRubricDetailVm>`, `rubric_onboarding: Option<RubricOnboardingVm>` (S4)
   - `pending_publish_intents: Vec<PublishApprovalVm>`, `uncertain_publishes: Vec<UncertainPublishVm>`, `host_auth_help_requests: Vec<HostAuthHelpVm>` (S5/S6)
   - `media_view: Option<MediaViewVm>`, `browser_lease: Option<BrowserLeaseVm>` (S6)
@@ -1050,6 +1088,9 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
    - 비밀번호·토큰 입력 필드는 항상 마스킹 처리하고 복사/클립보드 추출을 차단한다(`crates/ui/src/input.rs` `TextInput::masked()` 규칙을 SwiftUI `SecureField` / Compose `PasswordVisualTransformation`에 동일 적용).
    - 모바일 앱이 백그라운드/앱 스위처로 전환될 때 민감 화면(S5 최종 게시 승인 모달, S6 브라우저 관전, S7 계정 폼)의 OS 프리뷰 스냅샷을 가림 처리하고, S6 영상 스트림은 즉시 일시정지한다.
    - 승인·발행 UI는 `draft-read` 재조회 미완료, 해시 불일치, 오프라인, `Uncertain` 상태에서 승인/재발행 버튼을 절대 활성화하지 않는다(Fail-Closed).
+7. **UI 이모지 전면 금지 (기하학적 아이콘 단일 원칙):**
+   - 모든 플랫폼(iOS SwiftUI, Android Compose, macOS GPUI)과 HTML/PNG 시안의 버튼·배지·배너·탭·상태 표시·빈 상태/오류 문구에는 **이모지(유니코드 이모지 및 장식용 픽토그램 포함)를 절대 사용하지 않는다.**
+   - 시각적 구분이 필요한 경우 플랫폼 공식 기하학적 벡터 아이콘(SF Symbols / Material Symbols / 미니멀 SVG)과 명시적 한국어 텍스트 라벨만 사용한다.
 
 ---
 

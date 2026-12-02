@@ -971,8 +971,8 @@
                   <span class="badge"><span class="status-info-txt">●</span> 평가 중</span>
                 </div>
                 <div class="step-bar" aria-label="글 1편 5단계 진행 바">
-                  <div class="step-cell">1.브리프 ✓</div>
-                  <div class="step-cell">2.작성 ✓</div>
+                  <div class="step-cell">1.브리프 완료</div>
+                  <div class="step-cell">2.작성 완료</div>
                   <div class="step-cell now">3.평가 중</div>
                   <div class="step-cell">4.임시저장</div>
                   <div class="step-cell">5.승인대기</div>
@@ -1152,7 +1152,7 @@
                   <div id="s3-img-badge" class="caption mono" style="margin-top:4px;">ImageInspector: pass (layout · media_caption · typography · no sensitive_leak)</div>
 
                   <div id="s3-img-mask" class="img-sensitive-mask hidden" data-audit-img-mask="true">
-                    <strong>🔒 민감 정보 노출 감지 — 이미지 가림 (BLOCK · POL-EVAL-02)</strong>
+                    <strong>[LOCK] 민감 정보 노출 감지 — 이미지 가림 (BLOCK · POL-EVAL-02)</strong>
                     <div class="caption text-on-dark-soft">주소창 세션 쿠키/토큰 노출이 탐지되어 이미지를 차단했습니다. 노출 원문은 마스킹되며 재촬영 후 재검사가 필수입니다.</div>
                   </div>
                 </div>
@@ -1176,12 +1176,12 @@
               <!-- Prompt & Skill Favorites Quick-Access Bar (POL-UI-03: Insert-Only, Never Auto-Send) -->
               <div class="mock-panel" data-audit-favorites-bar="true" style="padding:10px 12px;display:flex;flex-direction:column;gap:8px;">
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
-                  <span class="caption-strong">★ 즐겨찾기 프롬프트 · 스킬 (클릭 시 입력창 삽입 · 자동 전송 금지)</span>
+                  <span class="caption-strong">즐겨찾기 프롬프트 · 스킬 (클릭 시 입력창 삽입 · 자동 전송 금지)</span>
                   <button id="s3-save-fav-btn" class="btn-tertiary" type="button" style="font-size:13px;font-weight:600;min-height:44px;">+ 현재 입력 즐겨찾기</button>
                 </div>
                 <div id="s3-fav-chips" style="display:flex;flex-wrap:wrap;gap:6px;">
-                  <button class="screen-tab s3-fav-chip" type="button" data-fav-text="과장 표현은 빼고 1차 원출처 사실만 남겨서 다듬어 줘.">★ 과장 빼고 사실만</button>
-                  <button class="screen-tab s3-fav-chip" type="button" data-fav-text="도입부에 영업시간·가격·위치 핵심 정보를 표로 먼저 요약해 줘.">★ 도입부 요약 표</button>
+                  <button class="screen-tab s3-fav-chip" type="button" data-fav-text="과장 표현은 빼고 1차 원출처 사실만 남겨서 다듬어 줘.">과장 빼고 사실만</button>
+                  <button class="screen-tab s3-fav-chip" type="button" data-fav-text="도입부에 영업시간·가격·위치 핵심 정보를 표로 먼저 요약해 줘.">도입부 요약 표</button>
                   <button class="screen-tab s3-fav-chip mono" type="button" data-fav-text="/naver-blog ">/naver-blog</button>
                 </div>
               </div>
@@ -1504,7 +1504,7 @@
                 <div class="mock-banner mock-banner-dark">
                   <span class="dot-warn" style="margin-top:5px;"></span>
                   <div class="body-sm">
-                    <strong>⚠ 결과 불명 (Uncertain) — 자동 재발행 영구 잠금</strong>
+                    <strong>결과 불명 (Uncertain) — 자동 재발행 영구 잠금</strong>
                     <div class="caption text-on-dark-soft">응답 유실·중단 시 중복 발행을 막기 위해 재발행이 잠깁니다 (<code class="mono">POL-PUB-04</code>).</div>
                   </div>
                 </div>
@@ -1625,7 +1625,7 @@
 
                 <!-- Mandatory PausedSensitive Overlay with Role-Aware Escalation (POL-MEDIA-02 #3!) -->
                 <div id="s6-sensitive-overlay" class="sensitive-overlay hidden" data-audit-sensitive-mask="true">
-                  <strong style="font-size:16px;">🔒 민감한 인증 화면 보호 중 (PausedSensitive)</strong>
+                  <strong style="font-size:16px;">[LOCK] 민감한 인증 화면 보호 중 (PausedSensitive)</strong>
                   <div class="body-sm text-on-dark-soft" style="max-width:400px;">
                     로그인·2FA·OTP·결제 화면은 영상 송출·녹화·AI 관측·원격 제어가 즉시 차단됩니다.
                   </div>
@@ -1633,7 +1633,7 @@
                   <div class="author-only-view" style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-top:4px;">
                     <button id="s6-ask-owner-btn" class="btn btn-primary btn-compact lock-on-offline" type="button">Owner에게 Mac 인증 도움 요청하기</button>
                   </div>
-                  <div id="s6-help-sent-msg" class="caption text-on-dark-soft hidden">✓ Owner에게 Mac 인증 도움 요청을 보냈습니다 (S2/S5 알림 전달 · 대기 중)</div>
+                  <div id="s6-help-sent-msg" class="caption text-on-dark-soft hidden">요청 완료: Owner에게 Mac 인증 도움 요청을 보냈습니다 (S2/S5 알림 전달 · 대기 중)</div>
                   <!-- Owner Mode: Resume after Mac Host Auth -->
                   <div class="owner-only-view" style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-top:4px;">
                     <button id="s6-owner-resume-btn" class="btn btn-primary btn-compact lock-on-offline" type="button">Mac에서 인증 완료 · 작업 재개</button>
@@ -2107,7 +2107,7 @@
       imeStatus.textContent = '즐겨찾기할 프롬프트를 먼저 입력창에 입력하세요.';
       return;
     }
-    const label = val.length > 14 ? `★ ${val.slice(0, 14)}…` : `★ ${val}`;
+    const label = val.length > 14 ? `${val.slice(0, 14)}…` : val;
     const btn = document.createElement('button');
     btn.className = 'screen-tab s3-fav-chip';
     btn.type = 'button';
@@ -2394,13 +2394,14 @@
       detail: `상태색 채움=${badFillBtns.length} · 44px 미달 CTA=${smallPrimaries.length} · 비-Pill=${nonPillPrimaries.length} · Display≠400=${badDisplayTitles.length} · 인라인 Hex=${inlineHexEls.length} · QR 흰배경=${qrWhite}`,
     });
 
-    // 7. S3 CLI/Model Selector & Prompt/Skill Favorites Check (POL-UI-03)
+    // 7. S3 CLI/Model Selector & Prompt/Skill Favorites Check (POL-UI-03) + Zero Emoji Check
     const hasCliModel = !!document.querySelector('[data-audit-cli-model]') && !!document.querySelector('[data-s3-cli="agy (Spike 대기)"]')?.disabled;
     const hasFavBar = !!document.querySelector('[data-audit-favorites-bar]') && document.querySelectorAll('.s3-fav-chip').length >= 3;
+    const emojiMatches = (document.body.innerText || '').match(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]/gu) || [];
     checks.push({
-      ok: hasCliModel && hasFavBar,
-      title: 'S3 대화창 CLI·모델 선택 & 즐겨찾기 바 (POL-UI-03)',
-      detail: `CLI/모델 선택기(미검증 agy 잠금)=${hasCliModel} · 즐겨찾기 프롬프트·스킬 삽입 바=${hasFavBar}`,
+      ok: hasCliModel && hasFavBar && emojiMatches.length === 0,
+      title: 'S3 CLI·모델·즐겨찾기(POL-UI-03) & UI 이모지 0건 규율',
+      detail: `CLI/모델 선택기(미검증 agy 잠금)=${hasCliModel} · 즐겨찾기 삽입 바=${hasFavBar} · UI 이모지=${emojiMatches.length}건`,
     });
 
     const passed = checks.filter(c => c.ok).length;
