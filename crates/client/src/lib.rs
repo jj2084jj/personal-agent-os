@@ -4,7 +4,7 @@
 
 pub mod facade;
 
-pub use pao_vault::pao_home;
+pub use pao_vault::{pao_home, zeroize_bytes, zeroize_string};
 
 /// Normalizes user-entered origin/URL text (`naver.com/login` → `https://naver.com`).
 /// Falls back to trimmed lowercase text so the host can return a descriptive error.
@@ -83,14 +83,19 @@ impl Connection {
 /// This device's long-term Noise key for a host room, persisted in the given `KeyStore`.
 pub fn device_keypair_with(store: &dyn pao_vault::KeyStore, room: &str) -> Result<pao_e2e::Keypair, String> {
     const SERVICE: &str = "dev.pao.device";
-    if let Some(s) = store.get(SERVICE, room)?
-        && let Some((private, public)) = s.split_once(':')
-        && let (Ok(private), Ok(public)) = (hex::decode(private), hex::decode(public))
-    {
-        return Ok(pao_e2e::Keypair { private, public });
+    if let Some(mut s) = store.get(SERVICE, room)? {
+        let decoded =
+            s.split_once(':').and_then(|(priv_hex, pub_hex)| hex::decode(priv_hex).ok().zip(hex::decode(pub_hex).ok()));
+        pao_vault::zeroize_string(&mut s);
+        if let Some((private, public)) = decoded {
+            return Ok(pao_e2e::Keypair { private, public });
+        }
     }
     let kp = pao_e2e::generate();
-    store.set(SERVICE, room, &format!("{}:{}", hex::encode(&kp.private), hex::encode(&kp.public)))?;
+    let mut encoded = format!("{}:{}", hex::encode(&kp.private), hex::encode(&kp.public));
+    let res = store.set(SERVICE, room, &encoded);
+    pao_vault::zeroize_string(&mut encoded);
+    res?;
     Ok(kp)
 }
 
@@ -114,13 +119,28 @@ pub fn target_from_invite_with(
     if pao_e2e::room_of(&host_public) != inv.room {
         return Err("invite room does not match the host key".into());
     }
+    let code = (!inv.code.is_empty()).then_some(inv.code);
     Ok(Target::Relay {
         relay: inv.relay,
         device: device_keypair_with(store, &inv.room)?,
         host_public,
         device_name: device_name.into(),
-        pair_code: Some(inv.code),
+        pair_code: code,
     })
+}
+
+/// Persists a pairing invite for the next launch with its one-time `code` removed (POL-SEC-01).
+/// The code is spent after the first handshake, so it must never reach the `KeyStore` or disk;
+/// a paired device reconnects with the room + host key alone.
+pub fn save_invite_with(
+    store: &dyn pao_vault::KeyStore,
+    service: &str,
+    account: &str,
+    json: &str,
+) -> Result<(), String> {
+    let mut inv: pao_e2e::Invite = serde_json::from_str(json).map_err(|e| format!("invite: {e}"))?;
+    pao_vault::zeroize_string(&mut inv.code);
+    store.set(service, account, &serde_json::to_string(&inv).map_err(|e| format!("invite: {e}"))?)
 }
 
 /// Target for a pairing invite (the QR's JSON). The code is ignored once paired.
@@ -191,8 +211,12 @@ async fn connect(target: &mut Target) -> Result<(LinkTx, LinkRx, String), String
             let url = format!("{}/client/{}", relay.trim_end_matches('/'), pao_e2e::room_of(host_public));
             let (ws, _) = tokio_tungstenite::connect_async(&url).await.map_err(|e| e.to_string())?;
             let (mut sink, mut stream) = ws.split();
-            let hello = pao_e2e::DeviceHello { pair_code: pair_code.clone(), device_name: device_name.clone() };
-            let (hs, first) = pao_e2e::device_start(device, host_public, &hello).map_err(|e| e.to_string())?;
+            let mut hello = pao_e2e::DeviceHello { pair_code: pair_code.clone(), device_name: device_name.clone() };
+            let start = pao_e2e::device_start(device, host_public, &hello);
+            if let Some(code) = hello.pair_code.as_mut() {
+                pao_vault::zeroize_string(code);
+            }
+            let (hs, first) = start.map_err(|e| e.to_string())?;
             sink.send(Message::Binary(first.into())).await.map_err(|e| e.to_string())?;
             let reply = loop {
                 match tokio::time::timeout(Duration::from_secs(10), stream.next()).await {
@@ -202,7 +226,9 @@ async fn connect(target: &mut Target) -> Result<(LinkTx, LinkRx, String), String
                 }
             };
             let (seal, open) = pao_e2e::device_finish(hs, &reply).map_err(|e| e.to_string())?;
-            *pair_code = None;
+            if let Some(mut spent) = pair_code.take() {
+                pao_vault::zeroize_string(&mut spent);
+            }
             // The bridge fills in the host token after checking our device key.
             Ok((LinkTx::Relay(sink, seal), LinkRx::Relay(stream, open), String::new()))
         }
@@ -553,6 +579,7 @@ pub fn summarize(input: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pao_vault::KeyStore;
     use serde_json::json;
 
     fn ev(seq: u64, session_id: SessionId, task_id: Option<TaskId>, body: EventBody) -> ClientEvent {
@@ -633,6 +660,75 @@ mod tests {
 
         let kp_other = device_keypair_with(&store, "room-2").unwrap();
         assert_ne!(kp1.public, kp_other.public);
+    }
+
+    #[test]
+    fn invite_pair_code_is_never_stored_in_keystore() {
+        let store = pao_vault::MemoryKeyStore::new();
+        let host = pao_e2e::generate();
+        let room = pao_e2e::room_of(&host.public);
+        let secret_code = "one-time-pair-code-9f8e7d6c";
+        let invite = pao_e2e::Invite {
+            relay: "wss://relay.example".into(),
+            room: room.clone(),
+            host_public: hex::encode(&host.public),
+            code: secret_code.into(),
+        };
+        let json = serde_json::to_string(&invite).unwrap();
+
+        let target = target_from_invite_with(&store, &json, "iPhone").unwrap();
+        match target {
+            Target::Relay { pair_code, .. } => assert_eq!(pair_code.as_deref(), Some(secret_code)),
+            Target::Direct { .. } => panic!("expected relay target"),
+        }
+
+        // Only the device Noise keypair for `room` may be persisted by `target_from_invite_with`;
+        // no KeyStore entry (service, account, or secret value) may contain the one-time pair code.
+        let entries = store.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "dev.pao.device");
+        assert_eq!(entries[0].1, room);
+        for (svc, acc, val) in &entries {
+            assert!(!svc.contains(secret_code), "pair_code leaked into service name: {svc}");
+            assert!(!acc.contains(secret_code), "pair_code leaked into account name: {acc}");
+            assert!(!val.contains(secret_code), "pair_code leaked into stored value: {val}");
+        }
+
+        // Even after explicitly persisting the invite for reconnects, the pair code never enters KeyStore.
+        save_invite_with(&store, "dev.pao.invite.v2", "default", &json).unwrap();
+        for (svc, acc, val) in store.entries() {
+            assert!(!svc.contains(secret_code));
+            assert!(!acc.contains(secret_code));
+            assert!(!val.contains(secret_code), "pair_code leaked into KeyStore: {val}");
+        }
+    }
+
+    #[test]
+    fn saved_invite_never_contains_the_pair_code() {
+        let store = pao_vault::MemoryKeyStore::new();
+        let host = pao_e2e::generate();
+        let room = pao_e2e::room_of(&host.public);
+        let invite = pao_e2e::Invite {
+            relay: "wss://relay.example".into(),
+            room: room.clone(),
+            host_public: hex::encode(&host.public),
+            code: "s3cr3t-pair-code".into(),
+        };
+        let json = serde_json::to_string(&invite).unwrap();
+        // Pairing connects with the code, but persisting the invite drops it.
+        assert!(matches!(
+            target_from_invite_with(&store, &json, "P").unwrap(),
+            Target::Relay { pair_code: Some(c), .. } if c == "s3cr3t-pair-code"
+        ));
+        save_invite_with(&store, "dev.pao.invite.v2", "default", &json).unwrap();
+        let saved = store.get("dev.pao.invite.v2", "default").unwrap().unwrap();
+        assert!(!saved.contains("s3cr3t-pair-code"), "pair_code leaked into the KeyStore: {saved}");
+        // The redacted invite still reconnects (paired device needs no code).
+        match target_from_invite_with(&store, &saved, "P").unwrap() {
+            Target::Relay { pair_code, .. } => assert_eq!(pair_code, None),
+            Target::Direct { .. } => panic!("expected relay target"),
+        }
+        assert!(save_invite_with(&store, "s", "a", "not json").is_err());
     }
 
     #[test]

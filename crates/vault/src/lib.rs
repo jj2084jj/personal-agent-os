@@ -6,9 +6,27 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{Ordering, compiler_fence};
 
 /// Per-account Keychain items from before the vault (read for compatibility).
 const LEGACY_SERVICE: &str = "dev.pao.account";
+
+/// Overwrites `buf` with zeroes using volatile writes and a sequential-consistency
+/// compiler fence so dead-store elimination cannot strip the wipe (POL-SEC-01).
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, properly aligned, dereferenceable mutable reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Overwrites the UTF-8 backing buffer of `s` via [`zeroize_bytes`] and truncates it.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: Every byte is overwritten with `0x00` (valid UTF-8 NUL), then cleared.
+    unsafe { zeroize_bytes(s.as_bytes_mut()) };
+    s.clear();
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Account {
@@ -131,17 +149,52 @@ impl Registry {
     }
 }
 
-/// Generic Keychain item (used for the host's Noise key).
+/// Generic Keychain item (used for the host's Noise key and paired device keys).
+///
+/// Bound to the local keychain only (`kSecAttrSynchronizable = false`) so keys never sync via
+/// iCloud Keychain (POL-SEC-01, T8). On iOS (Data Protection Keychain), new entries also use
+/// `AccessibleAfterFirstUnlockThisDeviceOnly` via `SecAccessControl` so encrypted device backups
+/// cannot migrate paired keys to another device; if an existing entry already exists without that
+/// attribute, `set_generic_password` updates its value in place to preserve upgrade compatibility.
 pub fn keychain_set(service: &str, account: &str, secret: &str) -> Result<(), String> {
-    security_framework::passwords::set_generic_password(service, account, secret.as_bytes()).map_err(|e| e.to_string())
+    use security_framework::passwords::{PasswordOptions, set_generic_password_options};
+    let mut options = PasswordOptions::new_generic_password(service, account);
+    options.set_access_synchronized(Some(false));
+    #[cfg(target_os = "ios")]
+    {
+        use security_framework::access_control::{ProtectionMode, SecAccessControl};
+        if let Ok(ac) =
+            SecAccessControl::create_with_protection(Some(ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly), 0)
+        {
+            options.set_access_control(ac);
+            if set_generic_password_options(secret.as_bytes(), options).is_ok() {
+                return Ok(());
+            }
+            // Fallback for pre-existing items whose creation attributes cannot be altered by SecItemUpdate.
+            let mut compat = PasswordOptions::new_generic_password(service, account);
+            compat.set_access_synchronized(Some(false));
+            return set_generic_password_options(secret.as_bytes(), compat).map_err(|e| e.to_string());
+        }
+    }
+    set_generic_password_options(secret.as_bytes(), options).map_err(|e| e.to_string())
 }
 
 /// `Ok(None)` only when the item does not exist. Any other failure (the user
 /// denied access, keychain locked) is an error, so callers never mistake it for
 /// "no key yet" and overwrite a key they could not read.
+///
+/// Queries without `kSecAttrSynchronizable` restriction (`default = false` on Apple Keychain)
+/// so keys stored by earlier versions remain readable without migration prompts.
 pub fn keychain_get(service: &str, account: &str) -> Result<Option<String>, String> {
     match security_framework::passwords::get_generic_password(service, account) {
-        Ok(b) => String::from_utf8(b).map(Some).map_err(|_| "keychain item is not utf-8".into()),
+        Ok(mut b) => match String::from_utf8(b) {
+            Ok(s) => Ok(Some(s)),
+            Err(err) => {
+                b = err.into_bytes();
+                zeroize_bytes(&mut b);
+                Err("keychain item is not utf-8".into())
+            }
+        },
         Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
         Err(e) => Err(format!("keychain access to {service}/{account} failed ({e}); allow access when macOS asks")),
     }
@@ -155,6 +208,16 @@ pub trait KeyStore: Send + Sync {
 }
 
 /// Apple Keychain adapter for `KeyStore` (macOS and iOS).
+///
+/// - **iCloud sync disabled:** `keychain_set` sets `kSecAttrSynchronizable = false` on both
+///   macOS and iOS so keys stay off iCloud Keychain.
+/// - **`ThisDeviceOnly` accessibility (T8):** On iOS (where the Data Protection Keychain is
+///   always active), new items attach `ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly`.
+///   On macOS, `security-framework 3.7` builds against the file-based Login keychain by default
+///   (`OSX_10_15` feature is off, and enabling `kSecUseDataProtectionKeychain` on unsigned CLI/dev
+///   binaries fails with `errSecMissingEntitlement`), where `SecAccessControl` attributes are
+///   rejected with `errSecParam`; macOS items therefore rely on the local non-synchronizable
+///   Login keychain while keeping full read compatibility with existing keys.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AppleKeychainStore;
 
@@ -178,6 +241,26 @@ impl MemoryKeyStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Snapshot of all `(service, account, secret)` entries currently held in memory.
+    pub fn entries(&self) -> Vec<(String, String, String)> {
+        self.entries
+            .lock()
+            .expect("memory keystore lock poisoned")
+            .iter()
+            .map(|((s, a), v)| (s.clone(), a.clone(), v.clone()))
+            .collect()
+    }
+}
+
+impl Drop for MemoryKeyStore {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.entries.lock() {
+            for v in entries.values_mut() {
+                zeroize_string(v);
+            }
+        }
+    }
 }
 
 impl KeyStore for MemoryKeyStore {
@@ -188,7 +271,9 @@ impl KeyStore for MemoryKeyStore {
 
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
         let mut entries = self.entries.lock().map_err(|_| "memory keystore lock poisoned".to_string())?;
-        entries.insert((service.to_string(), account.to_string()), secret.to_string());
+        if let Some(mut prev) = entries.insert((service.to_string(), account.to_string()), secret.to_string()) {
+            zeroize_string(&mut prev);
+        }
         Ok(())
     }
 }
@@ -203,11 +288,24 @@ pub struct Vault {
     key: [u8; 32],
 }
 
+impl Drop for Vault {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.key);
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct Secret {
     pub password: String,
     #[serde(default)]
     pub notes: String,
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.password);
+        zeroize_string(&mut self.notes);
+    }
 }
 
 const MAGIC: &[u8] = b"PAOV1";
@@ -229,19 +327,32 @@ impl Vault {
     /// reason to make a new key — that would orphan the existing file.
     pub fn open(data_dir: &std::path::Path) -> Result<Self, String> {
         let key = match keychain_get(&key_service(), "key")? {
-            Some(hex_key) => {
-                let bytes: Vec<u8> = (0..hex_key.len())
+            Some(mut hex_key) => {
+                let parsed: Result<Vec<u8>, _> = (0..hex_key.len())
                     .step_by(2)
                     .map(|i| u8::from_str_radix(hex_key.get(i..i + 2).unwrap_or("zz"), 16))
-                    .collect::<Result<_, _>>()
-                    .map_err(|_| "vault key in Keychain is malformed".to_string())?;
-                bytes.try_into().map_err(|_| "vault key has the wrong length".to_string())?
+                    .collect();
+                zeroize_string(&mut hex_key);
+                let mut bytes = parsed.map_err(|_| "vault key in Keychain is malformed".to_string())?;
+                if bytes.len() != 32 {
+                    zeroize_bytes(&mut bytes);
+                    return Err("vault key has the wrong length".to_string());
+                }
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&bytes);
+                zeroize_bytes(&mut bytes);
+                k
             }
             None => {
                 let mut k = [0u8; 32];
                 getrandom::fill(&mut k).map_err(|e| e.to_string())?;
-                let hex_key: String = k.iter().map(|b| format!("{b:02x}")).collect();
-                keychain_set(&key_service(), "key", &hex_key)?;
+                let mut hex_key: String = k.iter().map(|b| format!("{b:02x}")).collect();
+                let res = keychain_set(&key_service(), "key", &hex_key);
+                zeroize_string(&mut hex_key);
+                if let Err(e) = res {
+                    zeroize_bytes(&mut k);
+                    return Err(e);
+                }
                 k
             }
         };
@@ -265,19 +376,23 @@ impl Vault {
             return Err("vault.enc: truncated".into());
         }
         let (nonce, ct) = body.split_at(24);
-        let plain = self
+        let mut plain = self
             .cipher()
             .decrypt(nonce.into(), Payload { msg: ct, aad: AAD })
             .map_err(|_| "vault.enc could not be decrypted (wrong key or modified file)".to_string())?;
-        serde_json::from_slice(&plain).map_err(|e| format!("vault.enc: {e}"))
+        let parsed = serde_json::from_slice(&plain).map_err(|e| format!("vault.enc: {e}"));
+        zeroize_bytes(&mut plain);
+        parsed
     }
 
     fn save(&self, all: &std::collections::BTreeMap<String, Secret>) -> Result<(), String> {
         use chacha20poly1305::aead::{Aead, Payload};
         let mut nonce = [0u8; 24];
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-        let plain = serde_json::to_vec(all).expect("serializable");
-        let ct = self.cipher().encrypt(&nonce.into(), Payload { msg: &plain, aad: AAD }).map_err(|e| e.to_string())?;
+        let mut plain = serde_json::to_vec(all).expect("serializable");
+        let ct = self.cipher().encrypt(&nonce.into(), Payload { msg: &plain, aad: AAD });
+        zeroize_bytes(&mut plain);
+        let ct = ct.map_err(|e| e.to_string())?;
         let mut out = MAGIC.to_vec();
         out.extend_from_slice(&nonce);
         out.extend_from_slice(&ct);
@@ -305,14 +420,17 @@ impl Vault {
 
 pub fn set_secret(data_dir: &std::path::Path, id: &str, password: &str) -> Result<(), String> {
     let v = Vault::open(data_dir)?;
-    let notes = v.get(id)?.map(|s| s.notes).unwrap_or_default();
+    let notes = match v.get(id)? {
+        Some(mut s) => std::mem::take(&mut s.notes),
+        None => String::new(),
+    };
     v.set(id, Secret { password: password.into(), notes })
 }
 
 /// Vault first; accounts saved before the vault existed live as single Keychain items.
 pub fn get_secret(data_dir: &std::path::Path, id: &str) -> Result<String, String> {
-    if let Some(s) = Vault::open(data_dir)?.get(id)? {
-        return Ok(s.password);
+    if let Some(mut s) = Vault::open(data_dir)?.get(id)? {
+        return Ok(std::mem::take(&mut s.password));
     }
     keychain_get(LEGACY_SERVICE, id)?.ok_or_else(|| format!("no password stored for {id}"))
 }
@@ -400,11 +518,12 @@ pub fn import(data_dir: &std::path::Path, text: &str) -> Result<ImportReport, St
                 (f.len() >= 3).then(|| (f[0].to_string(), f[1].to_string(), f[2..].join(" "), None))
             }
         };
-        let Some((url, username, password, name)) = parsed else {
+        let Some((url, username, mut password, name)) = parsed else {
             report.skipped.push(n + 1);
             continue;
         };
         let Some(origin) = origin_of(&url) else {
+            zeroize_string(&mut password);
             report.skipped.push(n + 1);
             continue;
         };
@@ -484,6 +603,22 @@ mod tests {
         assert_eq!(origin_of("http://evil.com"), None);
         assert_eq!(csv_fields(r#"a,"b,c","d""e""#), ["a", "b,c", "d\"e"]);
         let _ = (csv, lines); // parsing is exercised by the Keychain-backed test below
+    }
+
+    #[test]
+    fn zeroize_helpers_wipe_buffers_and_strings() {
+        let mut buf = [0xAAu8, 0xBB, 0xCC, 0xDD];
+        zeroize_bytes(&mut buf);
+        assert_eq!(buf, [0, 0, 0, 0]);
+
+        let mut s = String::from("hunter2-비밀번호");
+        let ptr = s.as_ptr();
+        let len = s.len();
+        zeroize_string(&mut s);
+        assert!(s.is_empty());
+        // SAFETY: `s` kept its heap capacity (`clear()` does not reallocate), so `ptr..ptr+len` is valid.
+        let wiped = unsafe { std::slice::from_raw_parts(ptr, len) };
+        assert!(wiped.iter().all(|&b| b == 0));
     }
 
     #[test]

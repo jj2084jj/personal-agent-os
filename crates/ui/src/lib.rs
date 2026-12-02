@@ -1,5 +1,5 @@
 //! Chat UI shared by the desktop and iOS apps (GPUI). All state lives on the host;
-//! this renders `pao_client::State` and sends commands/queries.
+//! this renders `AppFacade` projections (`AppSnapshot` / `AdminPanelVm`) and dispatches `AppIntent`s.
 
 pub mod input;
 pub mod markdown;
@@ -9,8 +9,8 @@ use gpui::{
     SharedString, Window, WindowAppearance, WindowHandle, WindowOptions, div, img, prelude::*, px, relative, rgb,
 };
 use input::{Submitted, TextInput};
-use pao_client::facade::{AdminResource, AppFacade, AppIntent, DispatchAck};
-use pao_client::{ClientEvent, Connection, Item, Session};
+use pao_client::facade::{ActiveSessionVm, AdminResource, AppFacade, AppIntent, DispatchAck};
+use pao_client::{ClientEvent, Connection, Item};
 use pao_protocol::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -468,14 +468,15 @@ impl ChatApp {
             }
             _ if name == "artifacts" => {
                 self.view = View::Artifacts;
-                if let Some(s) = self.current().cloned()
+                if let Some(s) = self.facade.snapshot().active_session
                     && let Some(p) = s.artifacts.last().cloned()
                 {
+                    let sid = s.summary.id;
                     self.artifact = Some(p.clone());
                     if image_format(&p).is_some() {
-                        self.request_image(s.id, &p);
+                        self.request_image(sid, &p);
                     } else {
-                        let _ = self.facade.dispatch(AppIntent::ReadArtifact { session_id: s.id, path: p });
+                        let _ = self.facade.dispatch(AppIntent::ReadArtifact { session_id: sid, path: p });
                     }
                 }
                 cx.notify();
@@ -485,10 +486,6 @@ impl ChatApp {
                 cx.notify();
             }
         }
-    }
-
-    fn current(&self) -> Option<&Session> {
-        self.facade.active_session()
     }
 
     fn request_image(&mut self, session_id: SessionId, path: &Path) {
@@ -553,7 +550,7 @@ impl ChatApp {
     }
 
     fn connect_from_clipboard(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else {
+        let Some(mut text) = cx.read_from_clipboard().and_then(|i| i.text()) else {
             self.onboarding_error = Some("클립보드가 비어 있습니다".into());
             return cx.notify();
         };
@@ -561,6 +558,7 @@ impl ChatApp {
             Some(connect) => connect(text.trim()),
             None => Err("this build cannot pair".into()),
         };
+        pao_client::zeroize_string(&mut text);
         match result {
             Ok((conn, events)) => {
                 self.onboarding_error = None;
@@ -589,8 +587,9 @@ impl ChatApp {
             purpose: v(F_PURPOSE),
             allowed_origins: origins,
         };
-        let password = v(F_PASSWORD);
+        let mut password = v(F_PASSWORD);
         if account.id.is_empty() || account.allowed_origins.is_empty() || (!form.editing && password.is_empty()) {
+            pao_client::zeroize_string(&mut password);
             self.facade.set_admin_error(Some("ID, 사이트 주소, 비밀번호(새 계정)는 꼭 필요합니다".into()));
             return cx.notify();
         }
@@ -599,11 +598,13 @@ impl ChatApp {
         if let Some((_, input)) = form.fields.iter().find(|(l, _)| *l == F_PASSWORD) {
             input.update(cx, |i, cx| i.set_text("", window, cx));
         }
-        let _ = self.facade.dispatch(AppIntent::SaveAccount {
-            account,
-            username,
-            password: (!password.is_empty()).then_some(password),
-        });
+        let password_opt = if password.is_empty() {
+            pao_client::zeroize_string(&mut password);
+            None
+        } else {
+            Some(password)
+        };
+        let _ = self.facade.dispatch(AppIntent::SaveAccount { account, username, password: password_opt });
         self.account_form = None;
         cx.notify();
     }
@@ -732,12 +733,11 @@ impl ChatApp {
 
     fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let state = self.facade.state();
-        let status_color = if state.connected { t.ok } else { t.warn };
-        let status = if state.status.is_empty() { "연결 중…".to_string() } else { state.status.clone() };
-        let pending = state.pending_approvals();
-        let first_pending = pending.first().map(|(s, _)| *s);
-        let pending_count = pending.len();
+        let overview = self.facade.overview();
+        let status_color = if overview.connected { t.ok } else { t.warn };
+        let status = if overview.status.is_empty() { "연결 중…".to_string() } else { overview.status.clone() };
+        let first_pending = overview.pending_approvals.first().map(|c| c.session_id);
+        let pending_count = overview.pending_approvals.len();
         div()
             .when(compact, |d| d.w_full())
             .when(!compact, |d| d.w(px(270.)).flex_none())
@@ -808,12 +808,12 @@ impl ChatApp {
             )
             .child(div().text_xs().text_color(t.muted).mt_2().child("세션"))
             .child(div().id("sessions").flex_1().min_w_0().overflow_y_scroll().flex().flex_col().gap_1().children(
-                self.facade.state().sessions.iter().rev().map(|s| {
+                overview.sessions.iter().rev().map(|s| {
                     let id = s.id;
                     let active = self.facade.selected_session() == Some(id) && self.view != View::Admin;
-                    let badge = if s.pending_approvals().count() > 0 {
+                    let badge = if s.pending_approvals > 0 {
                         " · 승인 대기"
-                    } else if s.busy() {
+                    } else if s.busy {
                         " · 실행 중"
                     } else {
                         ""
@@ -1100,24 +1100,25 @@ impl ChatApp {
         }
     }
 
-    fn header(&self, compact: bool, session: Option<&Session>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, compact: bool, session: Option<&ActiveSessionVm>, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let title = match (self.view, session) {
             (View::Admin, _) => "관리".to_string(),
-            (_, Some(s)) if compact => file_name(&s.workspace),
+            (_, Some(s)) if compact => file_name(&s.summary.workspace),
             (_, Some(s)) => format!(
                 "{} · Claude{} · ${:.3}",
-                s.workspace.display(),
-                s.model.as_ref().map(|m| format!(" ({m})")).unwrap_or_default(),
-                s.cost_usd
+                s.summary.workspace.display(),
+                s.summary.model.as_ref().map(|m| format!(" ({m})")).unwrap_or_default(),
+                s.summary.cost_usd
             ),
             (_, None) if compact => "세션을 선택하거나 만드세요".into(),
             (_, None) => "세션이 없습니다. 왼쪽에서 작업 폴더를 정하고 새 세션을 만드세요.".into(),
         };
-        let running = session.and_then(|s| s.busy().then(|| s.task.as_ref().map(|(id, _)| *id)).flatten());
-        let pending = self.facade.state().pending_approvals().len();
-        let session_id = session.map(|s| s.id);
-        let artifacts = session.map(|s| s.artifacts.len()).unwrap_or(0);
+        let running = session.and_then(|s| s.summary.busy.then(|| s.task.as_ref().map(|(id, _)| *id)).flatten());
+        let overview = self.facade.overview();
+        let pending = overview.pending_approvals.len();
+        let session_id = session.map(|s| s.summary.id);
+        let artifacts = session.map(|s| s.summary.artifact_count).unwrap_or(0);
         let admin = self.view == View::Admin;
         div()
             .w_full()
@@ -1138,7 +1139,7 @@ impl ChatApp {
                     .gap_2()
                     .min_w_0()
                     .when(compact, |d| {
-                        d.child(div().size_2().flex_none().rounded_full().bg(if self.facade.state().connected {
+                        d.child(div().size_2().flex_none().rounded_full().bg(if overview.connected {
                             t.ok
                         } else {
                             t.warn
@@ -1172,8 +1173,7 @@ impl ChatApp {
                             t.warn,
                             cx,
                             |this, _, cx| {
-                                if let Some((s, _)) =
-                                    this.facade.state().pending_approvals().first().map(|(s, r)| (*s, *r))
+                                if let Some(s) = this.facade.overview().pending_approvals.first().map(|c| c.session_id)
                                 {
                                     let _ = this.facade.dispatch(AppIntent::SelectSession(s));
                                     this.view = View::Chat;
@@ -1190,7 +1190,7 @@ impl ChatApp {
                     }),
             )
             .when_some(session_id.filter(|_| !admin), |d, sid| {
-                let session_model = session.and_then(|s| s.model.as_deref());
+                let session_model = session.and_then(|s| s.summary.model.as_deref());
                 let model_pill = format!(
                     "모델: {} {}",
                     model_display_label(session_model),
@@ -1347,14 +1347,14 @@ impl ChatApp {
         &self,
         compact: bool,
         connected: bool,
-        session: Option<&Session>,
+        session: Option<&ActiveSessionVm>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
         let items: Vec<AnyElement> = session
             .map(|s| s.items.iter().enumerate().map(|(i, it)| self.item(compact, connected, i, it, cx)).collect())
             .unwrap_or_default();
-        let running = session.is_some_and(|s| s.busy());
+        let running = session.is_some_and(|s| s.summary.busy);
         div()
             .id("messages")
             .flex_1()
@@ -1404,7 +1404,7 @@ impl ChatApp {
             .then(|| {
                 let skills: Vec<_> = self
                     .facade
-                    .admin()
+                    .admin_panel()
                     .skills
                     .iter()
                     .flatten()
@@ -1475,11 +1475,11 @@ impl ChatApp {
 
     // ------------------------------------------------------------ artifacts
 
-    fn artifacts(&self, compact: bool, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
+    fn artifacts(&self, compact: bool, session: &ActiveSessionVm, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let sid = session.id;
+        let sid = session.summary.id;
         let shown = self.artifact.clone();
-        let content = self.facade.admin().artifact.as_ref();
+        let content = self.facade.admin_panel().artifact.as_ref();
         let viewer: AnyElement = match &shown {
             None => div().text_color(t.muted).child("목록에서 결과물을 고르세요.").into_any_element(),
             Some(p) => match self.images.get(p) {
@@ -1506,7 +1506,7 @@ impl ChatApp {
                     Some(c) if c.truncated => {
                         div().text_color(t.warn).child("이미지가 너무 커서 미리 볼 수 없습니다").into_any_element()
                     }
-                    _ => match &self.facade.admin().error {
+                    _ => match self.facade.admin_panel().error {
                         Some(e) => div().text_color(t.danger).child(e.clone()).into_any_element(),
                         None => div().text_color(t.muted).child("불러오는 중…").into_any_element(),
                     },
@@ -1624,7 +1624,7 @@ impl ChatApp {
 
     fn admin(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let a = self.facade.admin();
+        let a = self.facade.admin_panel();
         let body: AnyElement = match self.admin_tab {
             AdminTab::Devices => self.devices_view(compact, cx),
             AdminTab::Workflows => self.workflows_view(compact, cx),
@@ -1749,7 +1749,7 @@ impl ChatApp {
                 .text_sm()
                 .font_family(MONO)
                 .min_w_0()
-                .children(self.facade.state().audit.iter().rev().take(300).map(|e| {
+                .children(self.facade.admin_panel().audit.iter().rev().take(300).map(|e| {
                     let secs = (e.at / 1000) % 86_400;
                     div()
                         .flex()
@@ -1783,7 +1783,7 @@ impl ChatApp {
 
     fn devices_view(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let a = self.facade.admin();
+        let a = self.facade.admin_panel();
         div()
             .flex()
             .flex_col()
@@ -1866,14 +1866,14 @@ impl ChatApp {
             .flex_col()
             .gap_3()
             .min_w_0()
-            .when(self.facade.state().workflows.is_empty(), |d| {
+            .when(self.facade.admin_panel().workflows.is_empty(), |d| {
                 d.child(
                     div().text_color(t.muted).child(
                         "실행한 워크플로가 없습니다. Claude가 workflow_run으로 제안하고 승인하면 여기에 보입니다.",
                     ),
                 )
             })
-            .children(self.facade.state().workflows.iter().rev().map(|w| {
+            .children(self.facade.admin_panel().workflows.iter().rev().map(|w| {
                 let wid = w.id;
                 let (status, color) = match &w.finished {
                     None => ("진행 중".to_string(), t.accent),
@@ -1935,7 +1935,7 @@ impl ChatApp {
 
     fn stats_view(&self) -> AnyElement {
         let t = self.theme;
-        let Some(s) = &self.facade.admin().stats else {
+        let Some(s) = self.facade.admin_panel().stats else {
             return div().text_color(t.muted).child("불러오는 중…").into_any_element();
         };
         let row = |left: &str, right: String| {
@@ -1974,7 +1974,7 @@ impl ChatApp {
 
     fn accounts_view(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let a = self.facade.admin();
+        let a = self.facade.admin_panel();
         div()
             .flex()
             .flex_col()
@@ -2169,14 +2169,6 @@ fn event_label(b: &EventBody) -> String {
 
 impl Render for ChatApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Fetch the images the visible chat refers to (once each).
-        if let Some(s) = self.current().cloned() {
-            for path in s.items.iter().filter_map(item_image) {
-                if !self.images.contains_key(&path) {
-                    self.request_image(s.id, &path);
-                }
-            }
-        }
         let t = self.theme;
         let compact = window.viewport_size().width < px(720.);
         // Notch/status bar, home indicator, and the on-screen keyboard (iOS).
@@ -2197,8 +2189,16 @@ impl Render for ChatApp {
             return root.child(self.onboarding(compact, cx));
         }
         let snap = self.facade.snapshot();
+        // Fetch the images the visible chat refers to (once each).
+        if let Some(s) = &snap.active_session {
+            for path in s.items.iter().filter_map(item_image) {
+                if !self.images.contains_key(&path) {
+                    self.request_image(s.summary.id, &path);
+                }
+            }
+        }
         let connected = snap.connected;
-        let session = self.current().cloned();
+        let session = snap.active_session;
         let body: AnyElement = match (self.view, &session) {
             (View::Admin, _) => self.admin(compact, cx),
             (View::Artifacts, Some(s)) => self.artifacts(compact, s, cx).into_any_element(),

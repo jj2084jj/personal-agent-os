@@ -8,7 +8,7 @@ fn main() {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let pao_home = pao_client::pao_home().unwrap_or_default();
     let invite = std::env::var("PAO_INVITE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let token = match std::fs::read_to_string(pao_home.join("token")) {
+    let mut token = match std::fs::read_to_string(pao_home.join("token")) {
         Ok(t) => t.trim().to_string(),
         Err(_) if invite.is_some() => String::new(),
         Err(e) => {
@@ -26,10 +26,15 @@ fn main() {
     ));
     // PAO_INVITE (the pairing QR's JSON) → connect through the relay, end-to-end encrypted.
     let target = match invite {
-        Some(invite) => pao_client::target_from_invite(&invite, "Mac desktop").unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }),
+        Some(mut invite) => {
+            pao_client::zeroize_string(&mut token);
+            let res = pao_client::target_from_invite(&invite, "Mac desktop");
+            pao_client::zeroize_string(&mut invite);
+            res.unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            })
+        }
         None => pao_client::Target::Direct { url: format!("ws://{addr}/ws"), token },
     };
     let (conn, events) = pao_client::Connection::spawn_target(rt.handle(), target);
