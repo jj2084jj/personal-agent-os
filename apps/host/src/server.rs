@@ -1,6 +1,6 @@
 //! WebSocket gateway: auth + version handshake, backlog replay, live stream, commands.
 
-use crate::engine::EngineHandle;
+use crate::engine::{EngineHandle, OwnershipScope, is_forbidden_host_data_path, resolve_device_workspace};
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
@@ -49,6 +49,20 @@ impl Gateway {
 enum Role {
     Owner,
     Device(Option<DeviceIdentity>),
+}
+
+impl Role {
+    fn scope(&self) -> OwnershipScope {
+        match self {
+            Self::Owner => OwnershipScope::Owner,
+            Self::Device(Some(identity)) => OwnershipScope::device(identity.id.clone()),
+            Self::Device(None) => OwnershipScope::device("_legacy_device"),
+        }
+    }
+
+    fn has_paired_identity(&self) -> bool {
+        matches!(self, Self::Device(Some(_)))
+    }
 }
 
 struct Ctx {
@@ -127,11 +141,15 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
         )
         .await;
     }
+    let scope = role.scope();
     let Some(mut sub) = ctx.gateway.engine.subscribe(resume_from.unwrap_or(0)).await else { return };
     if !send(&mut socket, &HostMsg::Welcome { protocol: version, latest_seq: sub.latest_seq }).await {
         return;
     }
     for ev in sub.backlog.drain(..) {
+        if !ctx.gateway.engine.can_access(&scope, ev.session_id) {
+            continue;
+        }
         if !send(&mut socket, &HostMsg::Event(ev)).await {
             return;
         }
@@ -142,7 +160,14 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
     loop {
         tokio::select! {
             live = sub.live.recv() => match live {
-                Ok(m) => if !send(&mut socket, &m).await { return },
+                Ok(m) => {
+                    let visible = match &m {
+                        HostMsg::Event(ev) => ctx.gateway.engine.can_access(&scope, ev.session_id),
+                        HostMsg::Delta { session_id, .. } => ctx.gateway.engine.can_access(&scope, *session_id),
+                        _ => true,
+                    };
+                    if visible && !send(&mut socket, &m).await { return }
+                }
                 // Too slow: drop the connection; the client reconnects with resume_from.
                 Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => return,
             },
@@ -153,18 +178,12 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
                 if matches!(m, Message::Ping(_) | Message::Pong(_)) { continue }
                 let reply = match parse(m) {
                     Some(ClientMsg::Command { cmd_id, cmd }) => {
-                        let outcome = if matches!(cmd, Command::EmergencyStop) && role != Role::Owner {
-                            Outcome::Err {
-                                code: ErrorCode::Unauthorized,
-                                message: "only the Mac owner can trigger global emergency stop".into(),
-                            }
-                        } else {
-                            ctx.gateway.engine.command(cmd_id, cmd).await
-                        };
+                        let outcome = dispatch_command(&ctx.gateway, &role, &scope, cmd_id, cmd).await;
                         HostMsg::CommandResult { cmd_id, outcome }
                     }
                     Some(ClientMsg::Query { query_id, query }) => {
-                        HostMsg::QueryResult { query_id, result: query_result(&ctx.gateway, &role, query).await }
+                        let result = query_result(&ctx.gateway, &role, &scope, query).await;
+                        HostMsg::QueryResult { query_id, result }
                     }
                     Some(ClientMsg::Ping) => HostMsg::Pong,
                     _ => HostMsg::Error { code: ErrorCode::BadRequest, message: "unparseable message".into() },
@@ -176,13 +195,54 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
     }
 }
 
-async fn query_result(ctx: &Gateway, role: &Role, query: Query) -> QueryResult {
+async fn dispatch_command(
+    gateway: &Gateway,
+    role: &Role,
+    scope: &OwnershipScope,
+    cmd_id: CommandId,
+    cmd: Command,
+) -> Outcome {
+    let cmd = match (scope, cmd) {
+        (OwnershipScope::Owner, cmd) => cmd,
+        (OwnershipScope::Device { .. }, Command::EmergencyStop) => {
+            return Outcome::Err {
+                code: ErrorCode::Unauthorized,
+                message: "only the Mac owner can trigger global emergency stop".into(),
+            };
+        }
+        (OwnershipScope::Device { device_id, .. }, Command::CreateSession { agent, model, workspace }) => {
+            let strict = role.has_paired_identity();
+            let ws = match resolve_device_workspace(&gateway.data_dir, device_id, &workspace, strict) {
+                Ok(ws) => ws,
+                Err(e) => return e,
+            };
+            Command::CreateSession { agent, model, workspace: ws }
+        }
+        (OwnershipScope::Device { device_id, .. }, Command::RunWorkflow { mut workflow }) => {
+            let strict = role.has_paired_identity();
+            let ws = match resolve_device_workspace(&gateway.data_dir, device_id, &workflow.workspace, strict) {
+                Ok(ws) => ws,
+                Err(e) => return e,
+            };
+            workflow.workspace = ws;
+            Command::RunWorkflow { workflow }
+        }
+        (OwnershipScope::Device { .. }, other) => other,
+    };
+    gateway.engine.command_scoped(cmd_id, cmd, scope.clone()).await
+}
+
+async fn query_result(ctx: &Gateway, role: &Role, scope: &OwnershipScope, query: Query) -> QueryResult {
     let err = |m: String| QueryResult::Error { message: m };
     match query {
         Query::Devices => match crate::devices::list(&ctx.data_dir) {
             Ok(list) => QueryResult::Devices {
                 devices: list
                     .into_iter()
+                    .filter(|d| match scope {
+                        OwnershipScope::Owner => true,
+                        OwnershipScope::Device { device_id, .. } => &d.id == device_id,
+                    })
                     .map(|d| DeviceInfo { id: d.id, name: d.name, paired_at: d.paired_at })
                     .collect(),
             },
@@ -273,27 +333,57 @@ async fn query_result(ctx: &Gateway, role: &Role, query: Query) -> QueryResult {
             Err(e) => err(e),
         },
         Query::Accounts => match pao_vault::Registry::new(&ctx.data_dir).list() {
-            Ok(list) => QueryResult::Accounts {
-                accounts: list
-                    .iter()
-                    .map(|a| AccountInfo {
-                        id: a.id.clone(),
-                        service: a.service.clone(),
-                        alias: a.alias.clone(),
-                        purpose: a.purpose.clone(),
-                        allowed_origins: a.allowed_origins.clone(),
-                    })
-                    .collect(),
-            },
+            Ok(list) => {
+                let grants: HashMap<String, Vec<String>> =
+                    pao_vault::read_json_or_default(&ctx.data_dir.join("device_accounts.json")).unwrap_or_default();
+                QueryResult::Accounts {
+                    accounts: list
+                        .iter()
+                        .filter(|a| match scope {
+                            OwnershipScope::Owner => true,
+                            OwnershipScope::Device { device_id, author_id } => {
+                                let by_author =
+                                    grants.get(author_id).is_some_and(|ids| ids.iter().any(|id| id == &a.id));
+                                let by_device =
+                                    grants.get(device_id).is_some_and(|ids| ids.iter().any(|id| id == &a.id));
+                                let prefixed = a.id.starts_with(&format!("{author_id}:"))
+                                    || a.id.starts_with(&format!("{author_id}-"));
+                                by_author || by_device || prefixed
+                            }
+                        })
+                        .map(|a| AccountInfo {
+                            id: a.id.clone(),
+                            service: a.service.clone(),
+                            alias: a.alias.clone(),
+                            purpose: a.purpose.clone(),
+                            allowed_origins: a.allowed_origins.clone(),
+                        })
+                        .collect(),
+                }
+            }
             Err(e) => err(e),
         },
-        Query::ReadArtifact { session_id, path } => match read_artifact(ctx, session_id, &path).await {
-            Ok(artifact) => QueryResult::Artifact { artifact },
-            Err(e) => err(e),
-        },
+        Query::ReadArtifact { session_id, path } => {
+            if !ctx.engine.can_access(scope, session_id) {
+                return err("unauthorized: session belongs to another principal".into());
+            }
+            match read_artifact(ctx, session_id, &path).await {
+                Ok(artifact) => QueryResult::Artifact { artifact },
+                Err(e) => err(e),
+            }
+        }
         Query::Stats => match ctx.engine.subscribe(0).await {
             Some(sub) => {
-                let s = crate::stats::compute(&sub.backlog);
+                let scoped: Vec<Event>;
+                let events: &[Event] = match scope {
+                    OwnershipScope::Owner => &sub.backlog,
+                    OwnershipScope::Device { .. } => {
+                        scoped =
+                            sub.backlog.into_iter().filter(|e| ctx.engine.can_access(scope, e.session_id)).collect();
+                        &scoped
+                    }
+                };
+                let s = crate::stats::compute(events);
                 QueryResult::Stats {
                     stats: StatsInfo {
                         tasks: s.tasks,
@@ -335,7 +425,7 @@ async fn read_artifact(
         .ok_or("unknown session")?;
     let full = if path.is_absolute() { path.to_path_buf() } else { workspace.join(path) };
     let real = full.canonicalize().map_err(|e| format!("{}: {e}", full.display()))?;
-    if !real.starts_with(&workspace) || real.starts_with(&ctx.data_dir) {
+    if !real.starts_with(&workspace) || is_forbidden_host_data_path(&real, &ctx.data_dir) {
         return Err("only files inside the session's workspace can be viewed".into());
     }
     let meta = std::fs::metadata(&real).map_err(|e| e.to_string())?;

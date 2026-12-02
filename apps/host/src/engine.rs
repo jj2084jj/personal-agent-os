@@ -5,9 +5,11 @@ use pao_agents::{AgentControl, AgentEvent, AgentHandle, StartSpec};
 use pao_core::{ApprovalError, Decision, PolicyCtx};
 use pao_protocol::*;
 use pao_store::{Store, now_ms};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -36,8 +38,123 @@ impl Config {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum OwnershipScope {
+    Owner,
+    Device { device_id: String, author_id: String },
+}
+
+impl OwnershipScope {
+    pub(crate) fn device(device_id: impl Into<String>) -> Self {
+        let id = device_id.into();
+        Self::Device { author_id: id.clone(), device_id: id }
+    }
+}
+
+type SessionOwners = Arc<RwLock<HashMap<SessionId, OwnershipScope>>>;
+
+pub(crate) fn is_safe_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && !id.contains(['/', '\\', '\0'])
+        && Path::new(id).components().count() == 1
+}
+
+pub(crate) fn device_id_from_workspace(path: &Path, data_dir: &Path) -> Option<String> {
+    let canon_data = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
+    for base in [data_dir, canon_data.as_path()] {
+        let root = base.join("device-workspaces");
+        let Ok(rel) = path.strip_prefix(&root) else { continue };
+        let Some(Component::Normal(first)) = rel.components().next() else { continue };
+        if let Some(s) = first.to_str().filter(|s| is_safe_device_id(s)) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn is_forbidden_host_data_path(real: &Path, data_dir: &Path) -> bool {
+    let canon_data = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
+    let in_data = real.starts_with(data_dir) || real.starts_with(&canon_data);
+    in_data && device_id_from_workspace(real, data_dir).is_none()
+}
+
+pub(crate) fn resolve_device_workspace(
+    data_dir: &Path,
+    device_id: &str,
+    requested: &Path,
+    strict_external: bool,
+) -> Result<PathBuf, Outcome> {
+    if !is_safe_device_id(device_id) {
+        return Err(err(ErrorCode::Unauthorized, "invalid device identity"));
+    }
+    if requested.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(err(ErrorCode::Unauthorized, "device workspace cannot traverse parent directories"));
+    }
+    let container = data_dir.join("device-workspaces");
+    let raw_root = container.join(device_id);
+    std::fs::create_dir_all(&raw_root).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&container, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&raw_root, std::fs::Permissions::from_mode(0o700));
+    }
+    let canon_root = raw_root.canonicalize().map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+    if requested.as_os_str().is_empty() || requested == Path::new(".") {
+        return Ok(canon_root);
+    }
+    let rel = if requested.is_relative() {
+        requested.to_path_buf()
+    } else if let Ok(r) = requested.strip_prefix(&raw_root) {
+        r.to_path_buf()
+    } else if let Ok(r) = requested.strip_prefix(&canon_root) {
+        r.to_path_buf()
+    } else if !strict_external && requested.is_dir() {
+        return Ok(canon_root);
+    } else {
+        return Err(err(
+            ErrorCode::Unauthorized,
+            "device sessions can only use workspaces under their assigned device-workspaces directory",
+        ));
+    };
+    if rel.as_os_str().is_empty() {
+        return Ok(canon_root);
+    }
+    let target = canon_root.join(&rel);
+    if !pao_core::resolves_inside_dir(&target, &canon_root) {
+        return Err(err(ErrorCode::Unauthorized, "device workspace escapes its assigned directory"));
+    }
+    std::fs::create_dir_all(&target).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+    let canon_target = target.canonicalize().map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+    if !canon_target.is_dir() || !canon_target.starts_with(&canon_root) {
+        return Err(err(ErrorCode::Unauthorized, "device workspace must resolve inside its assigned directory"));
+    }
+    Ok(canon_target)
+}
+
+fn is_owner_only_approval_tool(tool: &str) -> bool {
+    matches!(tool, "Bash" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "mcp__pao__browser_login")
+}
+
+fn can_access_map(owners: &SessionOwners, scope: &OwnershipScope, session_id: SessionId) -> bool {
+    match scope {
+        OwnershipScope::Owner => true,
+        OwnershipScope::Device { device_id, .. } => {
+            let map = owners.read().unwrap_or_else(|e| e.into_inner());
+            match map.get(&session_id) {
+                Some(OwnershipScope::Device { device_id: id, .. }) => id == device_id,
+                _ => false,
+            }
+        }
+    }
+}
+
 enum Msg {
-    Command { cmd_id: CommandId, cmd: Command, reply: oneshot::Sender<Outcome> },
+    Command { cmd_id: CommandId, cmd: Command, scope: OwnershipScope, reply: oneshot::Sender<Outcome> },
     Subscribe { after: u64, reply: oneshot::Sender<Subscription> },
     Agent { session_id: SessionId, generation: u64, ev: AgentEvent },
     Tick,
@@ -53,13 +170,22 @@ pub struct Subscription {
 #[derive(Clone)]
 pub struct EngineHandle {
     tx: mpsc::UnboundedSender<Msg>,
+    owners: SessionOwners,
 }
 
 impl EngineHandle {
     pub async fn command(&self, cmd_id: CommandId, cmd: Command) -> Outcome {
+        self.command_scoped(cmd_id, cmd, OwnershipScope::Owner).await
+    }
+
+    pub(crate) async fn command_scoped(&self, cmd_id: CommandId, cmd: Command, scope: OwnershipScope) -> Outcome {
         let (reply, rx) = oneshot::channel();
-        let _ = self.tx.send(Msg::Command { cmd_id, cmd, reply });
+        let _ = self.tx.send(Msg::Command { cmd_id, cmd, scope, reply });
         rx.await.unwrap_or_else(|_| err(ErrorCode::Internal, "engine stopped"))
+    }
+
+    pub(crate) fn can_access(&self, scope: &OwnershipScope, session_id: SessionId) -> bool {
+        can_access_map(&self.owners, scope, session_id)
     }
 
     /// Backlog and live stream are taken in one engine step: no gap, no overlap.
@@ -113,6 +239,8 @@ pub struct Engine {
     cfg: Config,
     store: Store,
     sessions: HashMap<SessionId, Session>,
+    owners: SessionOwners,
+    approval_sessions: HashMap<ApprovalId, SessionId>,
     tasks: HashMap<TaskId, (SessionId, TaskState)>,
     pending: HashMap<ApprovalId, Pending>,
     skills: pao_skills::Registry,
@@ -136,10 +264,13 @@ impl Engine {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (live, _) = broadcast::channel(4096);
         let cfg_dir = cfg.data_dir.clone();
+        let owners = Arc::new(RwLock::new(Self::load_owners(&cfg_dir)));
         let mut e = Engine {
             cfg,
             store,
             sessions: HashMap::new(),
+            owners: owners.clone(),
+            approval_sessions: HashMap::new(),
             tasks: HashMap::new(),
             pending: HashMap::new(),
             skills: pao_skills::Registry::load(&cfg_dir).map_err(pao_store::Error::InvalidParameterName)?,
@@ -171,7 +302,60 @@ impl Engine {
                 }
             }
         });
-        Ok(EngineHandle { tx })
+        Ok(EngineHandle { tx, owners })
+    }
+
+    fn load_owners(data_dir: &Path) -> HashMap<SessionId, OwnershipScope> {
+        let raw: HashMap<String, OwnershipScope> =
+            pao_vault::read_json_or_default(&data_dir.join("session_owners.json")).unwrap_or_default();
+        raw.into_iter().filter_map(|(k, v)| Uuid::parse_str(&k).ok().map(|id| (id, v))).collect()
+    }
+
+    pub(super) fn record_owner(&self, id: SessionId, scope: OwnershipScope) {
+        let snapshot: HashMap<String, OwnershipScope> = {
+            let mut map = self.owners.write().unwrap_or_else(|e| e.into_inner());
+            map.insert(id, scope);
+            map.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+        };
+        if self.cfg.data_dir.is_dir() {
+            let _ = pao_vault::write_json_atomic(&self.cfg.data_dir.join("session_owners.json"), &snapshot);
+        }
+    }
+
+    pub(super) fn ensure_inferred_owner(&self, id: SessionId, workspace: &Path) {
+        let mut map = self.owners.write().unwrap_or_else(|e| e.into_inner());
+        map.entry(id).or_insert_with(|| {
+            device_id_from_workspace(workspace, &self.cfg.data_dir)
+                .map(OwnershipScope::device)
+                .unwrap_or(OwnershipScope::Owner)
+        });
+    }
+
+    pub(super) fn owner_of(&self, id: SessionId) -> OwnershipScope {
+        self.owners.read().unwrap_or_else(|e| e.into_inner()).get(&id).cloned().unwrap_or(OwnershipScope::Owner)
+    }
+
+    fn has_access(&self, scope: &OwnershipScope, session_id: SessionId) -> bool {
+        can_access_map(&self.owners, scope, session_id)
+    }
+
+    fn require_session_access(&self, scope: &OwnershipScope, session_id: SessionId) -> Result<(), Outcome> {
+        if self.has_access(scope, session_id) {
+            Ok(())
+        } else {
+            Err(err(ErrorCode::Unauthorized, "session belongs to another principal"))
+        }
+    }
+
+    pub(super) fn workspace_matches_device(&self, workspace: &Path, device_id: &str) -> bool {
+        if device_id_from_workspace(workspace, &self.cfg.data_dir).as_deref() == Some(device_id) {
+            return true;
+        }
+        self.cfg
+            .data_dir
+            .parent()
+            .and_then(|p| device_id_from_workspace(workspace, p))
+            .is_some_and(|id| id == device_id)
     }
 
     fn recover(&mut self) -> pao_store::Result<()> {
@@ -198,6 +382,7 @@ impl Engine {
     fn apply(&mut self, ev: &Event) {
         match &ev.body {
             EventBody::SessionCreated { agent, model, workspace } => {
+                self.ensure_inferred_owner(ev.session_id, workspace);
                 self.sessions.insert(
                     ev.session_id,
                     Session {
@@ -252,6 +437,9 @@ impl Engine {
                     self.last_message.insert(t, text.clone());
                 }
             }
+            EventBody::ApprovalRequested(r) => {
+                self.approval_sessions.insert(r.approval_id, ev.session_id);
+            }
             _ => self.apply_workflow(ev),
         }
     }
@@ -279,11 +467,11 @@ impl Engine {
 
     fn handle(&mut self, msg: Msg) -> pao_store::Result<()> {
         match msg {
-            Msg::Command { cmd_id, cmd, reply } => {
+            Msg::Command { cmd_id, cmd, scope, reply } => {
                 let outcome = match self.store.command_outcome(cmd_id)? {
-                    Some(prev) => prev,
+                    Some(prev) => self.authorize_cached_outcome(&scope, prev),
                     None => {
-                        let o = self.command(cmd).unwrap_or_else(|e| e);
+                        let o = self.command_scoped(cmd, &scope).unwrap_or_else(|e| e);
                         self.store.save_command(cmd_id, &o)?;
                         o
                     }
@@ -311,13 +499,60 @@ impl Engine {
         Ok(())
     }
 
-    fn command(&mut self, cmd: Command) -> Res {
+    fn authorize_cached_outcome(&self, scope: &OwnershipScope, prev: Outcome) -> Outcome {
+        if matches!(scope, OwnershipScope::Owner) {
+            return prev;
+        }
+        match &prev {
+            Outcome::Ok { session_id: Some(sid), .. } if !self.has_access(scope, *sid) => {
+                err(ErrorCode::Unauthorized, "command belongs to another principal")
+            }
+            Outcome::Ok { session_id: None, task_id: Some(tid) }
+                if !self.tasks.get(tid).is_some_and(|(sid, _)| self.has_access(scope, *sid)) =>
+            {
+                err(ErrorCode::Unauthorized, "command belongs to another principal")
+            }
+            Outcome::Ok { session_id: None, task_id: None } => {
+                err(ErrorCode::Unauthorized, "only the Mac owner can trigger global emergency stop")
+            }
+            _ => prev,
+        }
+    }
+
+    fn command_scoped(&mut self, cmd: Command, scope: &OwnershipScope) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
         match cmd {
-            Command::CreateSession { agent, model, workspace } => self.create_session(agent, model, workspace),
-            Command::SendMessage { session_id, text } => self.start_task(session_id, text),
-            Command::RunWorkflow { workflow } => self.start_workflow(workflow),
+            Command::CreateSession { agent, model, workspace } => {
+                let workspace = match scope {
+                    OwnershipScope::Owner => workspace,
+                    OwnershipScope::Device { device_id, .. } => {
+                        if self.workspace_matches_device(&workspace, device_id) {
+                            workspace
+                        } else {
+                            resolve_device_workspace(&self.cfg.data_dir, device_id, &workspace, true)?
+                        }
+                    }
+                };
+                self.create_session_for(agent, model, workspace, scope.clone())
+            }
+            Command::SendMessage { session_id, text } => {
+                self.require_session_access(scope, session_id)?;
+                self.start_task(session_id, text)
+            }
+            Command::RunWorkflow { mut workflow } => {
+                match scope {
+                    OwnershipScope::Device { device_id, .. }
+                        if !self.workspace_matches_device(&workflow.workspace, device_id) =>
+                    {
+                        workflow.workspace =
+                            resolve_device_workspace(&self.cfg.data_dir, device_id, &workflow.workspace, true)?;
+                    }
+                    _ => {}
+                }
+                self.start_workflow_for(workflow, scope.clone())
+            }
             Command::CancelWorkflow { workflow_id } => {
+                self.require_session_access(scope, workflow_id)?;
                 if !self.workflows.get(&workflow_id).is_some_and(|w| !w.finished) {
                     return Err(err(ErrorCode::NotFound, "no running workflow with that id"));
                 }
@@ -325,8 +560,21 @@ impl Engine {
                 Ok(Outcome::Ok { session_id: Some(workflow_id), task_id: None })
             }
             Command::RespondApproval { approval_id, action_hash, response } => {
+                if !matches!(scope, OwnershipScope::Owner) {
+                    let Some(&sid) = self.approval_sessions.get(&approval_id) else {
+                        return Err(err(ErrorCode::Unauthorized, "approval belongs to another principal"));
+                    };
+                    self.require_session_access(scope, sid)?;
+                }
                 let p =
                     self.pending.get(&approval_id).ok_or_else(|| err(ErrorCode::NotFound, "no pending approval"))?;
+                if !matches!(scope, OwnershipScope::Owner)
+                    && !matches!(response, ApprovalResponse::Reject { .. })
+                    && is_owner_only_approval_tool(&p.req.tool)
+                {
+                    let msg = format!("only the Mac owner can approve {}", p.req.tool);
+                    return Err(err(ErrorCode::Unauthorized, msg));
+                }
                 match pao_core::verify_approval(&p.req, &action_hash, now_ms()) {
                     Err(ApprovalError::Mismatch) => {
                         return Err(err(ErrorCode::ApprovalMismatch, "action hash mismatch"));
@@ -353,6 +601,12 @@ impl Engine {
                 Ok(Outcome::Ok { session_id: None, task_id: Some(task_id) })
             }
             Command::Cancel { task_id } => {
+                if !matches!(scope, OwnershipScope::Owner) {
+                    let Some((sid, _)) = self.tasks.get(&task_id) else {
+                        return Err(err(ErrorCode::Unauthorized, "task belongs to another principal"));
+                    };
+                    self.require_session_access(scope, *sid)?;
+                }
                 let (session_id, state) =
                     self.tasks.get(&task_id).cloned().ok_or_else(|| err(ErrorCode::NotFound, "no such task"))?;
                 if state.is_terminal() {
@@ -362,6 +616,7 @@ impl Engine {
                 Ok(Outcome::Ok { session_id: Some(session_id), task_id: Some(task_id) })
             }
             Command::CloseSession { session_id } => {
+                self.require_session_access(scope, session_id)?;
                 let s = self.sessions.get(&session_id).ok_or_else(|| err(ErrorCode::NotFound, "no such session"))?;
                 if let Some(t) = s.current_task.filter(|t| !self.tasks[t].1.is_terminal()) {
                     self.cancel(session_id, t).map_err(db)?;
@@ -375,6 +630,7 @@ impl Engine {
                 Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
             }
             Command::SetModel { session_id, model } => {
+                self.require_session_access(scope, session_id)?;
                 validate_model(model.as_deref())?;
                 let s =
                     self.sessions.get_mut(&session_id).ok_or_else(|| err(ErrorCode::NotFound, "no such session"))?;
@@ -383,13 +639,14 @@ impl Engine {
                 Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
             }
             Command::DeleteArtifact { session_id, path } => {
+                self.require_session_access(scope, session_id)?;
                 let s = self.sessions.get(&session_id).ok_or_else(|| err(ErrorCode::NotFound, "no such session"))?;
                 let full = if path.is_absolute() { path.clone() } else { s.workspace.join(&path) };
                 // Resolve symlinks and `..` first; then it must be a plain file inside the
                 // workspace and outside the host data dir (same rule as the artifact viewer).
                 let real =
                     full.canonicalize().map_err(|e| err(ErrorCode::NotFound, format!("{}: {e}", full.display())))?;
-                if !real.starts_with(&s.workspace) || real.starts_with(&self.cfg.data_dir) {
+                if !real.starts_with(&s.workspace) || is_forbidden_host_data_path(&real, &self.cfg.data_dir) {
                     return Err(err(ErrorCode::BadRequest, "only files inside the session's workspace can be deleted"));
                 }
                 if !real.is_file() {
@@ -400,6 +657,9 @@ impl Engine {
                 Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
             }
             Command::EmergencyStop => {
+                if !matches!(scope, OwnershipScope::Owner) {
+                    return Err(err(ErrorCode::Unauthorized, "only the Mac owner can trigger global emergency stop"));
+                }
                 let live: Vec<(TaskId, SessionId)> =
                     self.tasks.iter().filter(|(_, (_, s))| !s.is_terminal()).map(|(t, (s, _))| (*t, *s)).collect();
                 for (task_id, session_id) in live {
@@ -413,7 +673,13 @@ impl Engine {
         }
     }
 
-    fn create_session(&mut self, agent: AgentKind, model: Option<String>, workspace: PathBuf) -> Res {
+    pub(super) fn create_session_for(
+        &mut self,
+        agent: AgentKind,
+        model: Option<String>,
+        workspace: PathBuf,
+        scope: OwnershipScope,
+    ) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
         validate_model(model.as_deref())?;
         let workspace = workspace
@@ -421,10 +687,11 @@ impl Engine {
             .ok()
             .filter(|p| p.is_dir())
             .ok_or_else(|| err(ErrorCode::BadRequest, "workspace must be an existing directory"))?;
-        if workspace.starts_with(&self.cfg.data_dir) {
+        if is_forbidden_host_data_path(&workspace, &self.cfg.data_dir) {
             return Err(err(ErrorCode::BadRequest, "workspace cannot be inside the host data dir"));
         }
         let id = Uuid::now_v7();
+        self.record_owner(id, scope);
         self.emit(id, None, EventBody::SessionCreated { agent, model, workspace }).map_err(db)?;
         Ok(Outcome::Ok { session_id: Some(id), task_id: None })
     }
@@ -502,7 +769,7 @@ impl Engine {
         if allow
             && p.req.tool == "mcp__pao__workflow_run"
             && let Ok(spec) = self.workflow_from_input(session_id, &p.req.input)
-            && let Err(e) = self.start_workflow(spec)
+            && let Err(e) = self.start_workflow_for(spec, self.owner_of(session_id))
         {
             tracing::warn!("approved workflow did not start: {e:?}");
         }
@@ -548,6 +815,8 @@ impl Engine {
                 ("PAO_EGO_BIN".into(), ego.display().to_string()),
             ],
         });
+        let workspace = self.sessions[&session_id].workspace.clone();
+        let deny_read = self.session_deny_read(&workspace);
         let s = self.sessions.get_mut(&session_id).expect("checked by caller");
         if s.agent_handle.is_some() {
             return Ok(());
@@ -561,7 +830,7 @@ impl Engine {
             workspace: s.workspace.clone(),
             resume_token: s.resume_token.clone(),
             claude_bin,
-            deny_read: vec![self.cfg.data_dir.clone()],
+            deny_read,
             append_system_prompt: self.cfg.mcp.is_some().then_some(skill_index),
             mcp,
         };
@@ -574,6 +843,44 @@ impl Engine {
             }
         });
         Ok(())
+    }
+
+    fn session_deny_read(&self, workspace: &Path) -> Vec<PathBuf> {
+        if device_id_from_workspace(workspace, &self.cfg.data_dir).is_none() {
+            return vec![self.cfg.data_dir.clone()];
+        }
+        let mut deny = vec![PathBuf::from("~/Documents"), PathBuf::from("~/Desktop"), PathBuf::from("~/Downloads")];
+        for name in [
+            "token",
+            "events.db",
+            "events.db-wal",
+            "events.db-shm",
+            "vault.enc",
+            "accounts.json",
+            "devices.json",
+            "pairing.json",
+            "skills.lock.json",
+            "session_owners.json",
+            "device_accounts.json",
+        ] {
+            deny.push(self.cfg.data_dir.join(name));
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.cfg.data_dir) {
+            for entry in entries.flatten() {
+                if entry.file_name() != "device-workspaces" {
+                    deny.push(entry.path());
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(self.cfg.data_dir.join("device-workspaces")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.canonicalize().ok().as_deref() != Some(workspace) && path != workspace {
+                    deny.push(path);
+                }
+            }
+        }
+        deny
     }
 
     fn to_agent(&self, session_id: SessionId, ctrl: AgentControl) {
