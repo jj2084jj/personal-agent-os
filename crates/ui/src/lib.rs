@@ -171,6 +171,8 @@ pub struct ChatApp {
     image_requests: HashMap<uuid::Uuid, PathBuf>,
     requested: HashSet<PathBuf>,
     artifact: Option<PathBuf>,
+    /// Artifact waiting for the second "정말 삭제" click.
+    confirm_delete: Option<PathBuf>,
     account_form: Option<AccountForm>,
     onboarding_error: Option<String>,
     /// Favorite skill IDs, shown as quick-access buttons above the composer.
@@ -382,6 +384,7 @@ impl ChatApp {
             image_requests: HashMap::new(),
             requested: HashSet::new(),
             artifact: None,
+            confirm_delete: None,
             account_form: None,
             onboarding_error: None,
             favorite_skills: HashSet::new(),
@@ -435,6 +438,15 @@ impl ChatApp {
                 }
             }
             _ => {}
+        }
+        if let ClientEvent::Host(HostMsg::Event(Event { body: EventBody::ArtifactDeleted { requested, .. }, .. })) = &ev
+        {
+            self.images.remove(requested);
+            self.requested.remove(requested);
+            if self.artifact.as_ref() == Some(requested) {
+                self.artifact = None;
+                self.facade.clear_admin_artifact();
+            }
         }
         self.facade.on_event(&ev);
         self.scroll.scroll_to_bottom();
@@ -1463,7 +1475,7 @@ impl ChatApp {
 
     // ------------------------------------------------------------ artifacts
 
-    fn artifacts(&self, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
+    fn artifacts(&self, compact: bool, session: &Session, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let sid = session.id;
         let shown = self.artifact.clone();
@@ -1501,43 +1513,88 @@ impl ChatApp {
                 },
             },
         };
-        let list = session.artifacts.iter().rev().enumerate().map(|(i, p)| {
+        let mut list = vec![];
+        for (i, p) in session.artifacts.iter().rev().enumerate() {
             let path = p.clone();
             let active = shown.as_ref() == Some(p);
-            div()
-                .id(SharedString::from(format!("art{i}")))
+            let confirming = self.confirm_delete.as_ref() == Some(p);
+            let (del, ask) = (p.clone(), p.clone());
+            let row = div()
                 .flex()
+                .items_center()
                 .gap_2()
                 .px_2()
                 .py_1()
                 .rounded_md()
                 .text_sm()
-                .cursor_pointer()
                 .when(active, |d| d.bg(t.user_bubble))
-                .hover(|d| d.bg(t.user_bubble))
-                .child(div().flex_none().child(file_name(p)))
                 .child(
                     div()
+                        .id(SharedString::from(format!("art{i}")))
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
-                        .text_color(t.muted)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis_start()
-                        .child(p.display().to_string()),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.artifact = Some(path.clone());
-                    this.facade.clear_admin_artifact();
-                    if image_format(&path).is_some() {
-                        this.request_image(sid, &path);
-                    } else {
-                        let _ = this.facade.dispatch(AppIntent::ReadArtifact { session_id: sid, path: path.clone() });
-                    }
+                        .flex()
+                        .gap_2()
+                        .cursor_pointer()
+                        .child(div().flex_none().child(file_name(p)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(t.muted)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_start()
+                                .child(p.display().to_string()),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.artifact = Some(path.clone());
+                            this.confirm_delete = None;
+                            this.facade.clear_admin_artifact();
+                            if image_format(&path).is_some() {
+                                this.request_image(sid, &path);
+                            } else {
+                                let _ = this
+                                    .facade
+                                    .dispatch(AppIntent::ReadArtifact { session_id: sid, path: path.clone() });
+                            }
+                            cx.notify();
+                        })),
+                );
+            // Deleting removes the real file: ask once more before sending.
+            let row = if confirming {
+                row.child(self.button(
+                    compact,
+                    format!("art-del-ok{i}"),
+                    "정말 삭제",
+                    t.danger,
+                    cx,
+                    move |this, _, cx| {
+                        let _ = this.facade.dispatch(AppIntent::DeleteArtifact { session_id: sid, path: del.clone() });
+                        this.confirm_delete = None;
+                        cx.notify();
+                    },
+                ))
+                .child(self.button(
+                    compact,
+                    format!("art-del-no{i}"),
+                    "취소",
+                    t.muted,
+                    cx,
+                    |this, _, cx| {
+                        this.confirm_delete = None;
+                        cx.notify();
+                    },
+                ))
+            } else {
+                row.child(self.chip(compact, format!("art-del{i}"), "삭제", false, cx, move |this, _, cx| {
+                    this.confirm_delete = Some(ask.clone());
                     cx.notify();
                 }))
-        });
+            };
+            list.push(row);
+        }
         div()
             .flex_1()
             .min_w_0()
@@ -2086,6 +2143,7 @@ fn event_label(b: &EventBody) -> String {
     match b {
         EventBody::SessionCreated { workspace, .. } => format!("세션 생성 {}", workspace.display()),
         EventBody::SessionClosed => "세션 종료".into(),
+        EventBody::ArtifactDeleted { path, .. } => format!("결과물 삭제 {}", path.display()),
         EventBody::AgentAttached { .. } => "에이전트 연결".into(),
         EventBody::AgentExited { code } => format!("에이전트 종료 {code:?}"),
         EventBody::TaskCreated { text } => format!("작업: {}", short(text)),
@@ -2143,7 +2201,7 @@ impl Render for ChatApp {
         let session = self.current().cloned();
         let body: AnyElement = match (self.view, &session) {
             (View::Admin, _) => self.admin(compact, cx),
-            (View::Artifacts, Some(s)) => self.artifacts(s, cx).into_any_element(),
+            (View::Artifacts, Some(s)) => self.artifacts(compact, s, cx).into_any_element(),
             _ => self.chat(compact, connected, session.as_ref(), cx).into_any_element(),
         };
         let main = div()

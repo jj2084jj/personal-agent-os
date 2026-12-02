@@ -262,3 +262,30 @@ async fn task_budget_stops_a_runaway_task() {
         matches!(e.body, EventBody::TaskStateChanged { state: TaskState::Failed { ref reason } } if reason.contains("비용 상한"))
     );
 }
+
+#[tokio::test]
+async fn delete_artifact_only_inside_the_workspace() {
+    let mut h = boot(tmp(), 60_000).await;
+    let s = h.session().await;
+    std::fs::write(h.ws.join("out.md"), "x").unwrap();
+    std::fs::write(h.dir.join("outside.txt"), "keep").unwrap();
+    std::os::unix::fs::symlink(h.dir.join("outside.txt"), h.ws.join("link.txt")).unwrap();
+    std::fs::create_dir_all(h.ws.join("sub")).unwrap();
+
+    let del = |path: PathBuf| Command::DeleteArtifact { session_id: s, path };
+    assert!(matches!(h.cmd(del("out.md".into())).await, Outcome::Ok { .. }));
+    assert!(!h.ws.join("out.md").exists());
+    h.wait(|b| matches!(b, EventBody::ArtifactDeleted { .. })).await;
+    for bad in [
+        h.dir.join("outside.txt"),
+        "../outside.txt".into(),
+        "link.txt".into(),
+        "sub".into(),
+        h.dir.join("data/events.db"),
+    ] {
+        let o = h.cmd(del(bad.clone())).await;
+        assert!(matches!(o, Outcome::Err { .. }), "{bad:?}: {o:?}");
+    }
+    assert!(h.dir.join("outside.txt").exists(), "symlink target must survive");
+    assert!(h.dir.join("data/events.db").exists());
+}

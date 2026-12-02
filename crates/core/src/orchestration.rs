@@ -104,7 +104,7 @@ impl CapabilityScope {
         }
         let origin =
             crate::extract_origin(target, false).ok_or_else(|| format!("invalid origin in target `{target}`"))?;
-        if self.allowed_origins.iter().any(|allowed| allowed.eq_ignore_ascii_case(&origin)) {
+        if self.allowed_origins.iter().any(|allowed| origin_matches(allowed, &origin)) {
             Ok(())
         } else {
             Err(format!("origin `{origin}` is outside agent allowed_origins"))
@@ -367,6 +367,28 @@ pub fn evaluate_agent_action(profile: &AgentProfile, tool: &str, input: &Value, 
 
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Exact origin match, or safe single-label subdomain wildcard (`https://*.tistory.com`).
+fn origin_matches(pattern: &str, origin: &str) -> bool {
+    if pattern.eq_ignore_ascii_case(origin) {
+        return true;
+    }
+    let Some((pat_scheme, pat_rest)) = pattern.split_once("://*.") else {
+        return false;
+    };
+    let Some((orig_scheme, orig_host)) = origin.split_once("://") else {
+        return false;
+    };
+    if !pat_scheme.eq_ignore_ascii_case(orig_scheme) {
+        return false;
+    }
+    let suffix = format!(".{}", pat_rest.to_ascii_lowercase());
+    let orig_lower = orig_host.to_ascii_lowercase();
+    let Some(sub) = orig_lower.strip_suffix(&suffix) else {
+        return false;
+    };
+    !sub.is_empty() && sub.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 fn model(primary_tier: ModelTier, hint: &str, fallback_tier: ModelTier, max_escalations: u8) -> ModelAssignment {
@@ -644,7 +666,12 @@ fn default_profiles() -> Vec<AgentProfile> {
                 "mcp__pao__skill_load",
             ],
             denied_tools: &["Bash", "Write", "Edit", "mcp__pao__browser_login"],
-            allowed_origins: &["https://blog.naver.com", "https://editor.blog.naver.com", "https://www.tistory.com"],
+            allowed_origins: &[
+                "https://blog.naver.com",
+                "https://editor.blog.naver.com",
+                "https://www.tistory.com",
+                "https://*.tistory.com",
+            ],
             max_tokens: 60_000,
             max_usd: 0.6,
             requires_owner_approval: true,
