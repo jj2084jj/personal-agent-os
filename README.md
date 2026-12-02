@@ -1,13 +1,49 @@
-# Personal Agent OS
+<p align="center">
+  <img src="docs/screenshots/logo.svg" alt="Personal Agent OS" width="96" />
+</p>
 
-**A security-first Rust runtime for controlling Claude Code running on your Mac from Desktop and iPhone — with event-sourced state, mandatory human approvals, OS sandboxing, and Noise IK end-to-end encryption.**
+<h1 align="center">Personal Agent OS</h1>
 
-Every session, task state, permission grant, and audit record is owned by a single-actor Host daemon backed by an append-only SQLite event log. Every tool call requested by the AI is treated as an untrusted proposal and must pass the Host Policy Engine, human approval (verified by canonical SHA-256 `action_hash`), and macOS Seatbelt sandboxing.
+<p align="center">
+  <strong>Control Claude Code on your Mac from Desktop &amp; iPhone — with event-sourced state, mandatory approvals, OS sandboxing, and Noise IK E2E encryption.</strong>
+</p>
+
+<p align="center">
+  <a href="#screenshots">screenshots</a> ·
+  <a href="#system-architecture">architecture</a> ·
+  <a href="#core-execution-flows">flows</a> ·
+  <a href="#project-structure">structure</a> ·
+  <a href="#prerequisites--installation">install</a> ·
+  <a href="#running-the-system">quick start</a> ·
+  <a href="#security-model">security</a> ·
+  <a href="#design-documentation">docs</a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/rust-edition%202024-666666?labelColor=2b2d31&logo=rust&logoColor=white" alt="Rust Edition 2024" />
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20iOS-666666?labelColor=2b2d31&logo=apple&logoColor=white" alt="macOS and iOS" />
+  <img src="https://img.shields.io/badge/UI-GPUI-5b8def?labelColor=2b2d31" alt="GPUI Native UI" />
+  <img src="https://img.shields.io/badge/relay-Noise%20IK%20E2E-3fb950?labelColor=2b2d31" alt="Noise IK E2E Encryption" />
+  <img src="https://img.shields.io/badge/state-SQLite%20Event%20Log-666666?labelColor=2b2d31&logo=sqlite&logoColor=white" alt="SQLite Event Log" />
+  <a href="https://github.com/jj2084jj/personal-agent-os/stargazers"><img src="https://img.shields.io/github/stars/jj2084jj/personal-agent-os?labelColor=2b2d31&color=666666&logo=github" alt="GitHub stars" /></a>
+</p>
+
+---
 
 <p align="center">
   <img src="docs/screenshots/desktop-chat-approval.png" alt="Personal Agent OS Desktop UI with Live High-Risk Approval Card" width="74%" />
   <img src="docs/screenshots/mobile-chat.png" alt="Personal Agent OS Mobile Responsive UI" width="24%" />
 </p>
+
+**the security-first Rust runtime your Claude Code lives on.**
+
+- **every tool call goes through you** — Claude Code runs with `--setting-sources "" --strict-mcp-config --permission-prompt-tool stdio` and explicit `permissions.ask` rules. every write, shell command, or login must pass the Host Policy Engine and a canonical SHA-256 `action_hash` approval. [approval flow →](#1-message-streaming--tool-approval)
+- **detach and switch networks freely** — the Mac Host owns all state in an append-only SQLite WAL event log (`~/.pao/events.db`). close the desktop app or move from Wi-Fi to cellular on iPhone; reconnecting replays missed events by `seq` and deduplicates offline commands by `cmd_id`. [state machine →](#3-task-lifecycle-state-machine)
+- **control from iPhone, zero plaintext on the relay** — remote devices pair via 5-minute one-time invites and communicate through `apps/relay` using `Noise_IK_25519_ChaChaPoly_BLAKE2s`. the relay only sees opaque frames, and stolen phones are blocked from owner-only actions. [remote pairing →](#2-end-to-end-encrypted-remote-pairing--relay)
+- **sandboxed even after approval** — approved Bash commands still execute inside macOS Seatbelt with workspace-confined writes and `denyRead` over `~/.ssh`, Keychain, `~/.aws`, `~/.gnupg`, `~/.claude`, and `~/.pao`. [security model →](#security-model)
+- **zero-exposure browser logins & native vault** — AI never writes JavaScript and never sees secrets. fixed `ego-browser` templates verify `location.origin` before injecting passwords decrypted from `vault.enc` (`XChaCha20-Poly1305`, key in macOS Keychain), with `handOff`/`resume` for 2FA and CAPTCHAs. [browser & vault →](#5-zero-exposure-browser-login--dag-workflows)
+- **multi-agent DAG workflows & locked skills** — run parallel steps in isolated `git worktree` branches with budget caps and timeouts, and constrain agent tool surfaces with SHA-256-locked `skill.toml` policies. [project structure →](#project-structure)
+- **native Rust + GPUI, no Electron** — one shared GPUI interface powers both macOS Desktop and iOS, backed by a UI-independent Tokio sync engine (`crates/client`). [quick start →](#running-the-system)
 
 ---
 
