@@ -149,3 +149,44 @@
 ## ADR-023 UI 레이아웃 규칙
 - 상태: Accepted
 - 결정: 가로 flex의 `flex_1` 자식은 항상 `min_w_0`(없으면 텍스트가 줄바꿈 전 폭으로 영역을 밀어 넘침 — iPhone에서 실제 발생). 말풍선은 화면 비율(85%)로 제한. 이미지는 비율 상자(`aspect_ratio`) 안에 채움(GPUI `img`는 폭이 상대값이면 원본 픽셀 높이를 씀). 입력창은 내용 높이로 자라고 6줄에서 스크롤. iOS는 시스템 글꼴만 사용(이름 지정 글꼴은 GPUI가 패닉).
+
+## ADR-024 이중 에이전트 오케스트레이션과 단일 권한/모델 계약
+- 상태: Accepted (2026-12-02)
+- 맥락: v2.1 마이그레이션(P0~P5)을 체계적으로 진행할 구축 에이전트(PM + 개발자/디자인/QA/검증/보안)와 앱 내부의 사용자 상호작용 하위 에이전트(블로그 글쓰기, 브라우저 접근, 이미지 확인 등)를 각각 다른 권한과 모델로 운영해야 한다. 두 체계의 정책·권한·라우팅 로직을 따로 구현하면 중복과 보안 누락이 발생한다.
+- 결정:
+  - 선언적 단일 원천으로 `.agents/orchestration/registry.json`을 두고, 순수 도메인 계약(`AgentProfile`, `CapabilityScope`, `AgentRegistry`, `ModelRouter`, `evaluate_agent_action`)을 `crates/core/src/orchestration.rs`에 구현한다.
+  - 에이전트별 권한 검사는 기존 `pao_core::evaluate`를 데코레이터로 감싸 Host 하드 deny와 워크스페이스 경계를 중복 없이 재사용한다.
+  - 구축 오케스트레이션 파이프라인은 `.agents/workflows/pao_migration.py`와 `.agents/skills/pao-pm/SKILL.md`로 표준화한다.
+- 결과: 에이전트 추가 시 코어 정책을 복제하지 않고 프로필 등록만으로 확장 가능하며, 역할별 모델 할당과 권한 격리가 단일 경로로 검증된다.
+
+## ADR-025 UI 저결합을 위한 명시적 AppFacade 및 Headless ViewModel 패턴
+- 상태: Accepted (2026-12-02)
+- 맥락: 데스크톱·iOS 앱의 최종 디자인이 아직 확정되지 않아 향후 UI가 전면 개편될 가능성이 높다. 현재 `crates/ui/src/lib.rs`는 GPUI 렌더러가 `Connection`, `Command`, `Query`, `State`에 직접 결합되어 있어 디자인 변경 비용이 크다.
+- 결정:
+  - `crates/client/src/facade.rs`에 `CommandTransport` 포트(trait), 명시적 진입점 `AppFacade`, 단방향 입력 `AppIntent`, 불변 뷰 스냅샷 `AppSnapshot`을 도입한다.
+  - 신규 화면·기능(v2.1 메모리, 학습, 예산, 미디어, 멀티 모델 등)은 먼저 `AppFacade` 계약으로 노출하고, GPUI UI는 스냅샷 렌더링과 Intent 발행만 담당하도록 점진 이관한다.
+- 결과: 디자인 전면 교체나 타 UI 프레임워크 전환 시 비즈니스 로직·프로토콜·테스트를 수정하지 않고 프레젠테이션 계층만 교체할 수 있으며, `MockTransport`로 UI 없는 단위 테스트가 가능해진다.
+
+## ADR-026 지인 배포 및 Android/iOS 지원을 위한 네이티브 모바일·Relay·4역할 블로그 전략
+- 상태: Accepted (2026-12-02)
+- 맥락: iPhone뿐 아니라 Android 사용자와 비개발자 지인들에게 앱을 배포해야 한다. 기존 `gpui_ios`는 실험 단계이며 Android를 지원하지 않고, Tailscale 강제 접속은 지인 온보딩 장벽이 높다. 또한 단일 블로그 에이전트에 작성·평가·편집 권한을 몰아주면 사실 오류·무단 발행 위험이 커진다.
+- 결정:
+  1. **모바일 클라이언트:** iOS(`Swift/SwiftUI`) + Android(`Kotlin/Jetpack Compose`) 각 네이티브 앱으로 전환하고, 비즈니스 상태·프로토콜·Noise IK·`AppFacade`는 Rust `crates/client` 1벌을 UniFFI로 공유한다(Mac 데스크톱 GPUI는 호스트 관리용으로 유지). 키 저장소는 `KeyStore` 포트로 분리해 iOS Keychain / Android Keystore에 위임한다.
+  2. **원격 접속 경로:** 지인 배포 기본 경로는 **PAO E2E Relay(Noise IK) + QR 1회 스캔 온보딩**으로 두고, 운영자·파워유저용 **Tailscale 사설망 Direct 접속**을 옵션으로 병행한다.
+  3. **WebRTC 단계화:** 1단계는 작업 탭 **수신 전용 관전**(STUN + 단기 자격증명 사설 TURN, 민감 화면 송출 차단)으로 출시하고, 2단계에서 배타적 Lease 기반 원격 Handoff 제어를 추가한다.
+  4. **런타임 블로그 4역할 분리:** `blog-pm`(조율) · `blog-writer`(작성) · `blog-evaluator`(사실/취향 분리 평가) · `channel-editor`(제한된 채널 CLI 임시저장/재조회/승인 후 발행)로 분리하고, Host 고정 역할 상한(`역할 ∩ 스킬 ∩ 작업 범위`)과 `DraftRevision` ID/해시 참조 인계·저자별 데이터 격리를 강제한다.
+- 결과: 지인 온보딩 장벽을 최소화하면서 Android/iOS 네이티브 UX·WebRTC·보안 격리를 동시에 확보하고, 핵심 도메인 로직의 중복(DRY 위반)은 원천 차단한다.
+
+## ADR-027 Orca 코디네이터(DecisionGate·Parallel Fan-Out) 및 Hermes 계층형 메모리·Candidate-Only 성찰 채택
+- 상태: Accepted (2026-12-02)
+- 맥락: `stablyai/orca`의 Coordinator-Worker 패턴(DecisionGate `ask/reply`, Durable Run, 독립 Worktree 병렬 경합)과 `NousResearch/hermes-agent`의 계층형 메모리(`USER`/`MEMORY`+FTS5)·작업 후 성찰 패턴은 오케스트레이션 품질을 크게 높이지만, 외부 런타임(Electron/Python) 도입이나 자율 메모리/스킬 자동 덮어쓰기·주기적 Idle Nudge는 PAO의 Rust Single Actor·보안·예산 불변식과 충돌한다.
+- 결정:
+  1. **Orca 패턴 이식 (`crates/core/src/coordinator.rs`, `.agents/workflows/`):**
+     - `CoordinatorRun` 순수 상태기계(`Pending/Ready/Dispatched/Blocked(DecisionGate)/Completed/Failed/Skipped`)와 공유 워크스페이스 배타 잠금을 도입한다.
+     - 하위 에이전트는 모호함·충돌 시 추정하지 않고 `status: "blocked"` + `DecisionGate`를 올려 PM(필요 시 Owner 에스컬레이션)의 답변 후 재개한다(태스크당 최대 2회).
+     - 고난도 개발 태스크는 `ParallelFanOut`(2~3 후보, `isolate_worktree=true` / `workspace="branch"`, 예산 상한 필수)로 병렬 구현 후 검증·보안 게이트를 거쳐 PM이 단일 승자를 선정한다.
+     - 워크플로 진행 상태는 `/tmp/pao-runs/<run_id>.json` 체크포인트로 영속화해 중단 시 재개한다.
+  2. **Hermes 패턴의 PAO 안전 변형 (`crates/core/src/coordinator.rs`, `reflector` 에이전트):**
+     - 메모리를 `AuthorProfile`/`SiteMemory`/`ProjectMemory`/`ExecutionTrace`/`EvaluationRecord` 5계층으로 분리하고 저자 격리(`author_id`)를 강제한다.
+     - 읽기 전용 `reflector` 에이전트를 작업 종료 시 1회만 실행(Idle LLM 호출 0회)해 `ImprovementCandidate`만 추출하며, `promote_candidate`는 **불변 Holdout 통과 + Owner/저자 명시 승인** 둘 다 충족할 때만 승격을 허용한다.
+- 결과: 외부 런타임 중복 없이 환각 억제(`DecisionGate`), 고난도 품질 비교(`ParallelFanOut`), 중단 복구(`DurableRun`), 안전한 누적 학습(`Candidate-Only Reflection`)을 모두 PAO 보안 경계 안에서 달성한다.

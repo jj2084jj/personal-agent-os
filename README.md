@@ -2,7 +2,7 @@
   <img src="docs/screenshots/logo.svg" alt="Personal Agent OS" width="96" />
 </p>
 
-<h1 align="center">Personal Agent OS</h1>
+<h1 align="center">Personal Agent OS (PAO)</h1>
 
 <p align="center">
   <strong>Control Claude Code on your Mac from Desktop &amp; iPhone — with event-sourced state, mandatory approvals, OS sandboxing, and Noise IK E2E encryption.</strong>

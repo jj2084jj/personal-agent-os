@@ -1,0 +1,2349 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="light" data-role="author" data-state="ready">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PAO v2.1 — 통합 화면 디자인 시안 · E2E 플로우 · 상시 정책 체커 (Coinbase DESIGN.md)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    /* =========================================================================
+       DESIGN.md (Coinbase-design-analysis) 1:1 Semantic Token Layer
+       Zero invented hex values; all values strictly from root DESIGN.md
+       ========================================================================= */
+    :root {
+      /* Official Coinbase DESIGN.md palette */
+      --cb-primary: #0052ff;
+      --cb-primary-active: #003ecc;
+      --cb-primary-disabled: #a8b8cc;
+      --cb-ink: #0a0b0d;
+      --cb-body: #5b616e;
+      --cb-muted: #7c828a;
+      --cb-muted-soft: #a8acb3;
+      --cb-hairline: #dee1e6;
+      --cb-hairline-soft: #eef0f3;
+      --cb-canvas: #ffffff;
+      --cb-surface-soft: #f7f7f7;
+      --cb-surface-strong: #eef0f3;
+      --cb-surface-dark: #0a0b0d;
+      --cb-surface-dark-elevated: #16181c;
+      --cb-on-primary: #ffffff;
+      --cb-on-dark: #ffffff;
+      --cb-on-dark-soft: #a8acb3;
+      --cb-semantic-up: #05b169;
+      --cb-semantic-down: #cf202f;
+      --cb-accent-yellow: #f4b000;
+
+      /* Semantic DesignTokens (Light default, WCAG AA compliant) */
+      --surface-canvas: var(--cb-canvas);
+      --surface-panel: var(--cb-surface-soft);
+      --surface-elevated: var(--cb-canvas);
+      --surface-strong: var(--cb-surface-strong);
+      --surface-user-bubble: var(--cb-surface-strong);
+      --surface-code: var(--cb-surface-strong);
+      --surface-overlay: rgba(10, 11, 13, 0.65);
+      --surface-sensitive: var(--cb-surface-dark);
+
+      --text-primary: var(--cb-ink);
+      --text-secondary: var(--cb-body); /* 6.2:1 on #ffffff, 5.7:1 on #f7f7f7 */
+      --text-muted: var(--cb-body);     /* WCAG AA >= 4.5:1 on small metadata */
+      --text-disabled: var(--cb-muted);
+      --text-inverse: var(--cb-on-primary);
+
+      --accent-primary: var(--cb-primary);
+      --accent-active: var(--cb-primary-active);
+      --accent-disabled: var(--cb-primary-disabled);
+
+      --status-info: var(--cb-primary);
+      --status-ok: var(--cb-semantic-up);
+      --status-warn: var(--cb-accent-yellow);
+      --status-danger: var(--cb-semantic-down);
+      --status-uncertain: var(--cb-surface-dark);
+
+      --border-subtle: var(--cb-hairline-soft);
+      --border-strong: var(--cb-hairline);
+      --border-on-dark: rgba(222, 225, 230, 0.22);
+      --border-focus: var(--cb-primary);
+
+      /* Typography (DESIGN.md licensed font substitutes) */
+      --font-display: 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Noto Sans KR', system-ui, sans-serif;
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Noto Sans KR', system-ui, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+      /* Spacing (4px base + 96px section rhythm) */
+      --sp-xxs: 4px;
+      --sp-xs: 8px;
+      --sp-sm: 12px;
+      --sp-base: 16px;
+      --sp-md: 20px;
+      --sp-lg: 24px;
+      --sp-xl: 32px;
+      --sp-xxl: 48px;
+      --sp-section: 96px;
+
+      /* Radius */
+      --r-none: 0px;
+      --r-xs: 4px;
+      --r-sm: 8px;
+      --r-md: 12px;
+      --r-lg: 16px;
+      --r-xl: 24px;
+      --r-pill: 100px;
+      --r-full: 9999px;
+
+      /* Single Shadow Tier (DESIGN.md: hovered cards ONLY) */
+      --shadow-hover: 0 4px 12px rgba(0, 0, 0, 0.04);
+    }
+
+    html[data-theme="dark"] {
+      --surface-canvas: var(--cb-surface-dark);
+      --surface-panel: var(--cb-surface-dark-elevated);
+      --surface-elevated: var(--cb-surface-dark-elevated);
+      --surface-strong: rgba(238, 240, 243, 0.12);
+      --surface-user-bubble: var(--cb-surface-dark-elevated);
+      --surface-code: var(--cb-surface-dark-elevated);
+      --surface-overlay: rgba(10, 11, 13, 0.82);
+
+      --text-primary: var(--cb-on-dark);
+      --text-secondary: var(--cb-on-dark-soft);
+      --text-muted: var(--cb-on-dark-soft);
+      --text-disabled: var(--cb-muted);
+
+      --border-subtle: rgba(238, 240, 243, 0.10);
+      --border-strong: rgba(222, 225, 230, 0.22);
+      --shadow-hover: none;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 16px; /* DESIGN.md body-md */
+      line-height: 1.5;
+      color: var(--text-primary);
+      background: var(--surface-canvas);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .min-w-0 { min-width: 0; }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .body-sm { font-size: 14px; line-height: 1.5; }
+    .caption { font-size: 13px; line-height: 1.5; color: var(--text-muted); }
+    .caption-strong { font-size: 12px; font-weight: 600; line-height: 1.5; }
+    .hidden { display: none !important; }
+
+    /* Sticky Topbar (64px rhythm) */
+    .topbar {
+      position: sticky; top: 0; z-index: 100;
+      min-height: 64px;
+      background: var(--surface-canvas);
+      border-bottom: 1px solid var(--border-strong);
+      padding: var(--sp-xs) var(--sp-lg);
+      display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-sm);
+      justify-content: space-between;
+    }
+    .brand { display: flex; align-items: center; gap: var(--sp-sm); min-width: 0; }
+    .brand-dot {
+      width: 32px; height: 32px; border-radius: var(--r-full);
+      background: var(--accent-primary); color: var(--text-inverse);
+      display: grid; place-items: center; font-weight: 700; font-size: 14px; flex-shrink: 0;
+    }
+    .brand-title { font-size: 15px; font-weight: 600; color: var(--text-primary); }
+    .brand-sub { font-size: 12px; color: var(--text-muted); }
+
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-xs); }
+    .seg-group {
+      display: inline-flex; align-items: center;
+      background: var(--surface-strong);
+      border-radius: var(--r-pill); padding: 3px; gap: 2px;
+    }
+    .seg-btn {
+      border: 1px solid transparent; background: transparent; color: var(--text-secondary);
+      font-family: var(--font-sans); font-size: 13px; font-weight: 600;
+      padding: 8px 12px; border-radius: var(--r-pill); cursor: pointer;
+      min-height: 44px; /* WCAG AAA touch target */
+    }
+    .seg-btn.active {
+      background: var(--surface-canvas);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+    .seg-btn:focus-visible, .btn:focus-visible, .nav-anchor:focus-visible,
+    .screen-tab:focus-visible, .flow-node:focus-visible, .jump-chip:focus-visible,
+    .mobile-tab-link:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--border-focus);
+      outline-offset: 2px;
+    }
+
+    .nav-strip {
+      display: flex; flex-wrap: wrap; gap: var(--sp-xs); align-items: center;
+      background: var(--surface-panel);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: var(--sp-xs) var(--sp-lg);
+    }
+    .nav-anchor {
+      text-decoration: none; color: var(--text-secondary);
+      font-size: 14px; font-weight: 500; min-height: 44px;
+      display: inline-flex; align-items: center;
+      padding: 6px 14px; border-radius: var(--r-pill);
+    }
+    .nav-anchor:hover { background: var(--surface-strong); color: var(--text-primary); }
+    .audit-pill-live {
+      margin-left: auto;
+      display: inline-flex; align-items: center; gap: 6px;
+      min-height: 44px; padding: 6px 14px; border-radius: var(--r-pill);
+      background: var(--surface-canvas); border: 1px solid var(--border-strong);
+      font-size: 13px; font-weight: 600; text-decoration: none; color: var(--text-primary);
+    }
+
+    /* Band Rhythm: Full-Bleed Dark Hero -> White -> Soft Gray -> White -> Soft Gray */
+    .band-dark {
+      background: var(--cb-surface-dark); color: var(--cb-on-dark);
+      padding: var(--sp-section) var(--sp-lg);
+    }
+    .band-white { background: var(--surface-canvas); padding: var(--sp-section) var(--sp-lg); }
+    .band-soft { background: var(--surface-panel); padding: var(--sp-section) var(--sp-lg); border-top: 1px solid var(--border-subtle); border-bottom: 1px solid var(--border-subtle); }
+    .container { max-width: 1200px; margin: 0 auto; } /* DESIGN.md max content ~1200px */
+
+    .section-scroll { scroll-margin-top: 120px; }
+    .section-eyebrow {
+      display: inline-flex; align-items: center; gap: 6px;
+      background: var(--surface-strong); color: var(--text-primary);
+      font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
+      padding: 4px 12px; border-radius: var(--r-pill); margin-bottom: var(--sp-sm);
+    }
+    .eyebrow-on-dark {
+      background: var(--cb-surface-dark-elevated); color: var(--cb-on-dark);
+      border: 1px solid var(--border-on-dark);
+    }
+    .display-title {
+      font-family: var(--font-display);
+      font-size: clamp(32px, 3.6vw, 44px);
+      font-weight: 400; /* DESIGN.md: Display sits strictly at 400 */
+      line-height: 1.09; letter-spacing: -1px;
+      margin: 0 0 var(--sp-sm);
+    }
+    .display-hero { font-size: clamp(36px, 4.4vw, 52px); letter-spacing: -1.3px; line-height: 1.04; color: var(--cb-on-dark); }
+    .section-desc { color: var(--text-secondary); font-size: 16px; max-width: 780px; margin: 0 0 var(--sp-xl); }
+
+    /* Hero Layout */
+    .hero-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: var(--sp-xl); align-items: center; }
+    .hero-copy { color: var(--cb-on-dark-soft); font-size: 16px; margin: var(--sp-sm) 0 var(--sp-lg); }
+    .hero-card {
+      background: var(--cb-surface-dark-elevated);
+      border: 1px solid var(--border-on-dark);
+      border-radius: var(--r-xl); padding: var(--sp-xl);
+    }
+    .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: var(--sp-sm); }
+    .kpi-box {
+      border: 1px solid var(--border-on-dark);
+      border-radius: var(--r-lg); padding: var(--sp-base);
+    }
+    .kpi-val { font-family: var(--font-mono); font-size: 20px; font-weight: 500; color: var(--cb-on-dark); }
+    .kpi-lbl { font-size: 12px; color: var(--cb-on-dark-soft); margin-top: 4px; }
+
+    /* Coinbase Canonical Buttons (16px/600, pill 100px, min-height >= 44px, hero 56px) */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      font-family: var(--font-sans); font-size: 16px; font-weight: 600; line-height: 1.15;
+      border-radius: var(--r-pill); border: 1px solid transparent;
+      padding: 12px 20px; min-height: 44px; cursor: pointer;
+      text-decoration: none; white-space: nowrap;
+    }
+    .btn-compact { font-size: 14px; padding: 10px 16px; min-height: 44px; }
+    .btn-hero { min-height: 56px; padding: 16px 32px; } /* DESIGN.md button-pill-cta */
+    .btn-primary { background: var(--accent-primary); color: var(--text-inverse); }
+    .btn-primary:active { background: var(--accent-active); }
+    .btn-primary:disabled, .btn-primary[aria-disabled="true"] {
+      background: var(--accent-disabled); color: var(--cb-ink); cursor: not-allowed;
+    }
+    .btn-secondary { background: var(--surface-strong); color: var(--text-primary); }
+    .btn-secondary-dark { background: var(--cb-surface-dark-elevated); color: var(--cb-on-dark); border-color: var(--border-on-dark); }
+    .btn-outline { background: transparent; color: var(--text-primary); border-color: var(--border-strong); }
+    .btn-outline-dark { background: transparent; color: var(--cb-on-dark); border-color: var(--cb-on-dark); }
+    .btn-tertiary { background: transparent; color: var(--accent-primary); border: none; padding: 6px 8px; min-height: 44px; }
+    .btn-danger-outline { background: transparent; color: var(--status-danger); border-color: var(--border-strong); }
+    .btn:disabled, .btn[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
+
+    /* Badges & Status Indicators (WCAG AA compliant + DESIGN.md text-only semantics) */
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 12px; border-radius: var(--r-pill); /* DESIGN.md badge-pill */
+      background: var(--surface-strong); color: var(--text-primary);
+      font-size: 12px; font-weight: 600; line-height: 1.5;
+    }
+    .badge-dark { background: var(--cb-surface-dark); color: var(--cb-on-dark); }
+    .badge-on-dark { background: var(--cb-surface-dark-elevated); color: var(--cb-on-dark); border: 1px solid var(--border-on-dark); }
+    .status-ok-num { color: var(--status-ok); font-family: var(--font-mono); font-size: 18px; font-weight: 600; }
+    .status-danger-txt { color: var(--status-danger); }
+    .status-info-txt { color: var(--status-info); }
+    .dot-ok {
+      display: inline-block; width: 10px; height: 10px; border-radius: var(--r-full);
+      background: var(--status-ok); border: 1.5px solid var(--text-primary); flex-shrink: 0;
+    }
+    .dot-warn {
+      display: inline-block; width: 10px; height: 10px; border-radius: var(--r-full);
+      background: var(--status-warn); border: 1.5px solid var(--text-primary); flex-shrink: 0;
+    }
+    .dot-danger {
+      display: inline-block; width: 10px; height: 10px; border-radius: var(--r-full);
+      background: var(--status-danger); flex-shrink: 0;
+    }
+    .pol-tag {
+      display: inline-flex; align-items: center;
+      font-family: var(--font-mono); font-size: 12px; font-weight: 500;
+      padding: 2px 8px; border-radius: var(--r-xs);
+      border: 1px solid var(--border-strong); color: var(--text-secondary);
+      background: var(--surface-canvas);
+    }
+
+    /* Cards (DESIGN.md feature-card / product-ui-card: padding 32px, radius 24px) */
+    .token-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--sp-lg); }
+    .card {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--r-xl);
+      padding: var(--sp-xl);
+    }
+    .card:hover { box-shadow: var(--shadow-hover); }
+    .swatch-row { display: flex; align-items: center; gap: var(--sp-sm); padding: 8px 0; border-bottom: 1px solid var(--border-subtle); }
+    .swatch-row:last-child { border-bottom: none; }
+    .swatch { width: 32px; height: 32px; border-radius: var(--r-full); border: 1px solid var(--border-strong); flex-shrink: 0; }
+    .swatch-primary { background: var(--cb-primary); }
+    .swatch-active { background: var(--cb-primary-active); }
+    .swatch-up { background: var(--cb-semantic-up); }
+    .swatch-down { background: var(--cb-semantic-down); }
+    .swatch-yellow { background: var(--cb-accent-yellow); }
+    .swatch-canvas { background: var(--cb-canvas); }
+    .swatch-soft { background: var(--cb-surface-soft); }
+    .swatch-strong { background: var(--cb-surface-strong); }
+    .swatch-dark { background: var(--cb-surface-dark); }
+    .swatch-dark-el { background: var(--cb-surface-dark-elevated); }
+
+    /* Interactive Flow Graph */
+    .flow-wrap {
+      background: var(--surface-canvas);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--r-xl);
+      padding: var(--sp-xl);
+    }
+    .flow-legend { display: flex; flex-wrap: wrap; gap: var(--sp-base); margin-bottom: var(--sp-md); font-size: 13px; color: var(--text-secondary); }
+    .flow-lanes { display: grid; grid-template-columns: repeat(7, minmax(140px, 1fr)); gap: var(--sp-sm); overflow-x: auto; padding-bottom: var(--sp-xs); }
+    .flow-node {
+      background: var(--surface-panel);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--r-lg); padding: var(--sp-sm);
+      text-align: left; cursor: pointer; min-height: 92px;
+      display: flex; flex-direction: column; gap: 4px; color: var(--text-primary);
+    }
+    .flow-node:hover { box-shadow: var(--shadow-hover); border-color: var(--accent-primary); }
+    .flow-node.selected { border: 2px solid var(--accent-primary); background: var(--surface-canvas); }
+    .flow-node.highlight-out { border: 2px solid var(--status-ok); }
+    .flow-node.highlight-in { border: 2px dashed var(--accent-primary); }
+    .flow-node-id { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--text-primary); }
+    .flow-node-title { font-size: 13px; font-weight: 600; line-height: 1.25; }
+    .flow-node-role { font-size: 12px; color: var(--text-muted); }
+    .flow-edges-panel {
+      margin-top: var(--sp-lg);
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--sp-sm);
+    }
+    .edge-item {
+      border: 1px solid var(--border-strong); border-radius: var(--r-lg);
+      padding: var(--sp-base); font-size: 13px; background: var(--surface-panel);
+      display: flex; flex-direction: column; gap: 6px;
+    }
+
+    /* Screens Grid */
+    .screens-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: var(--sp-lg); align-items: start; }
+    .screen-card {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--r-xl); overflow: hidden;
+      display: flex; flex-direction: column; scroll-margin-top: 120px;
+    }
+    .screen-card:hover { box-shadow: var(--shadow-hover); }
+    .screen-card.wide { grid-column: 1 / -1; }
+    .screen-meta-bar {
+      background: var(--surface-panel);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: var(--sp-base) var(--sp-lg);
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-xs);
+    }
+    .screen-id {
+      background: var(--cb-surface-dark); color: var(--cb-on-dark);
+      font-family: var(--font-mono); font-size: 12px; font-weight: 600;
+      padding: 4px 12px; border-radius: var(--r-pill);
+    }
+    .screen-name { font-size: 16px; font-weight: 600; }
+    .screen-tabs {
+      display: flex; flex-wrap: wrap; gap: 6px;
+      padding: var(--sp-xs) var(--sp-lg);
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--surface-canvas);
+    }
+    .screen-tab {
+      border: 1px solid var(--border-subtle); background: transparent;
+      color: var(--text-secondary); font-family: var(--font-sans);
+      font-size: 13px; font-weight: 600; padding: 8px 14px; min-height: 44px;
+      border-radius: var(--r-pill); cursor: pointer;
+    }
+    .screen-tab.active { background: var(--surface-strong); color: var(--text-primary); border-color: var(--border-strong); }
+
+    .screen-body {
+      padding: var(--sp-lg);
+      display: flex; flex-direction: column; gap: var(--sp-sm);
+      background: var(--surface-canvas); min-height: 440px;
+    }
+    .screen-footer-flow {
+      border-top: 1px solid var(--border-subtle);
+      background: var(--surface-panel);
+      padding: var(--sp-xs) var(--sp-lg);
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+      font-size: 13px; color: var(--text-secondary);
+    }
+    .jump-chip {
+      border: 1px solid var(--border-strong); background: var(--surface-canvas);
+      color: var(--accent-primary); font-family: var(--font-mono); font-size: 12px; font-weight: 600;
+      padding: 8px 12px; min-height: 44px; display: inline-flex; align-items: center;
+      border-radius: var(--r-pill); cursor: pointer; text-decoration: none;
+    }
+    .jump-chip:hover { background: var(--surface-strong); }
+
+    /* Mockup Building Blocks */
+    .mock-banner {
+      border-radius: var(--r-md); padding: var(--sp-sm) var(--sp-base);
+      border: 1px solid var(--border-strong); background: var(--surface-panel);
+      display: flex; align-items: flex-start; gap: 10px; font-size: 14px;
+    }
+    .mock-banner-dark {
+      background: var(--cb-surface-dark); color: var(--cb-on-dark);
+      border-color: var(--border-on-dark);
+    }
+    .text-on-dark-soft { color: var(--cb-on-dark-soft); }
+    .mock-input, .mock-textarea {
+      width: 100%; min-height: 48px; padding: 12px 16px;
+      border-radius: var(--r-md); border: 1px solid var(--border-strong);
+      background: var(--surface-canvas); color: var(--text-primary);
+      font-family: var(--font-sans); font-size: 16px; line-height: 1.5;
+    }
+    .mock-textarea { resize: none; max-height: 168px; overflow-y: auto; } /* max 6 lines */
+    .mock-input:focus, .mock-textarea:focus { outline: none; border: 2px solid var(--border-focus); padding: 11px 15px; }
+    .mock-panel {
+      background: var(--surface-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--r-lg); padding: var(--sp-base);
+    }
+    .mock-row {
+      display: flex; align-items: center; justify-content: space-between; gap: var(--sp-sm);
+      padding: 10px 0; border-bottom: 1px solid var(--border-subtle); font-size: 14px;
+    }
+    .mock-row:last-child { border-bottom: none; }
+    .step-bar { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 10px; }
+    .step-cell {
+      text-align: center; padding: 8px 4px; border-radius: var(--r-sm);
+      background: var(--surface-strong); font-size: 12px; font-weight: 600; color: var(--text-secondary);
+    }
+    .step-cell.now { background: var(--cb-surface-dark); color: var(--cb-on-dark); }
+    .eval-split { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-sm); }
+    .eval-box { border: 1px solid var(--border-strong); border-radius: var(--r-md); padding: var(--sp-sm); background: var(--surface-canvas); }
+    .bubble { max-width: 85%; padding: 10px 14px; border-radius: var(--r-lg); font-size: 14px; }
+    .bubble-user { background: var(--surface-user-bubble); align-self: flex-end; }
+    .bubble-ai { background: var(--surface-panel); border: 1px solid var(--border-subtle); align-self: flex-start; }
+
+    /* Accordion details */
+    details.mock-details {
+      border: 1px solid var(--border-strong); border-radius: var(--r-md);
+      background: var(--surface-panel); padding: 0;
+    }
+    details.mock-details > summary {
+      cursor: pointer; list-style: none; padding: 12px var(--sp-base);
+      font-size: 14px; font-weight: 600; min-height: 44px;
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    details.mock-details > .details-body {
+      padding: 0 var(--sp-base) var(--sp-base); border-top: 1px solid var(--border-subtle);
+      display: flex; flex-direction: column; gap: 10px; padding-top: var(--sp-sm);
+    }
+
+    /* Image preview + opaque sensitive_leak mask (S3) */
+    .img-preview-box {
+      position: relative; aspect-ratio: 16 / 9; width: 100%; border-radius: var(--r-md);
+      background: var(--surface-strong); border: 1px solid var(--border-strong);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      overflow: hidden; padding: var(--sp-base); text-align: center;
+    }
+    .img-sensitive-mask {
+      position: absolute; inset: 0;
+      background: var(--surface-sensitive); color: var(--cb-on-dark);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: var(--sp-base); gap: 6px; z-index: 3;
+    }
+
+    /* Video Stage & PausedSensitive Overlay (S6) */
+    .media-stage {
+      aspect-ratio: 16 / 9; width: 100%; border-radius: var(--r-lg);
+      background: var(--cb-surface-dark-elevated); color: var(--cb-on-dark);
+      border: 1px solid var(--border-on-dark);
+      position: relative; overflow: hidden;
+      display: flex; flex-direction: column; justify-content: space-between; padding: var(--sp-base);
+    }
+    .sensitive-overlay {
+      position: absolute; inset: 0;
+      background: var(--surface-sensitive); color: var(--cb-on-dark);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; padding: var(--sp-lg); gap: 10px; z-index: 4;
+    }
+
+    /* QR Scanner Dark Box (S1) */
+    .qr-viewfinder {
+      height: 132px; border-radius: var(--r-lg);
+      background: var(--cb-surface-dark); color: var(--cb-on-dark);
+      border: 1px solid var(--border-on-dark);
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+    }
+    .qr-frame {
+      width: 64px; height: 64px; border: 2px dashed var(--accent-primary);
+      border-radius: var(--r-md); display: grid; place-items: center;
+      font-family: var(--font-mono); font-size: 12px;
+    }
+
+    /* Static High-Contrast QR Container (ADR-023: ALWAYS white even in Dark Mode) */
+    .qr-static-safe {
+      background: var(--cb-canvas) !important; color: var(--cb-ink) !important;
+      padding: var(--sp-base); border-radius: var(--r-md); border: 1px solid var(--cb-hairline);
+      display: inline-flex; flex-direction: column; align-items: center; gap: 6px;
+    }
+    .qr-grid {
+      width: 96px; height: 96px;
+      background:
+        linear-gradient(90deg, var(--cb-ink) 50%, transparent 50%) 0 0 / 12px 12px,
+        linear-gradient(var(--cb-ink) 50%, transparent 50%) 0 0 / 12px 12px;
+      border: 6px solid var(--cb-canvas);
+      outline: 3px solid var(--cb-ink);
+    }
+
+    /* Quota Bar (Author-friendly non-USD) */
+    .quota-track { width: 100%; height: 8px; border-radius: var(--r-pill); background: var(--surface-strong); overflow: hidden; margin-top: 6px; }
+    .quota-fill { height: 100%; width: 60%; background: var(--accent-primary); border-radius: var(--r-pill); }
+
+    /* Mobile Bottom 4-Tab Bar (S2/S3/S4/S5 shared shell) */
+    .mobile-tabbar {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+      border-top: 1px solid var(--border-subtle); padding-top: 8px; margin-top: auto;
+    }
+    .mobile-tab-link {
+      min-height: 44px; display: flex; align-items: center; justify-content: center;
+      text-decoration: none; border-radius: var(--r-md);
+      font-size: 13px; font-weight: 500; color: var(--text-secondary);
+    }
+    .mobile-tab-link.active-tab { color: var(--accent-primary); font-weight: 700; background: var(--surface-panel); }
+
+    /* 6-State Matrix Visibility */
+    .state-banner {
+      display: none; border-radius: var(--r-md); padding: var(--sp-sm) var(--sp-base);
+      border: 1px solid var(--border-strong); background: var(--surface-panel);
+      font-size: 14px; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    }
+    .skeleton-stack { display: none; flex-direction: column; gap: 12px; }
+    .skel { height: 18px; border-radius: var(--r-sm); background: var(--surface-strong); }
+    .skel-lg { height: 76px; border-radius: var(--r-lg); background: var(--surface-strong); }
+    .state-empty-view {
+      display: none; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; padding: 32px 16px; gap: 12px;
+      border: 1px dashed var(--border-strong); border-radius: var(--r-lg); flex: 1;
+    }
+    .state-initial-action-view {
+      display: none; flex-direction: column; gap: 12px;
+    }
+
+    /* Screens with skeleton Initial vs actionable Initial (S1, S6) */
+    html[data-state="initial"] [data-initial-mode="skeleton"] .state-ready-content { display: none !important; }
+    html[data-state="initial"] [data-initial-mode="skeleton"] .state-initial-view { display: flex !important; }
+    html[data-state="initial"] [data-initial-mode="actionable"] .state-ready-content { display: none !important; }
+    html[data-state="initial"] [data-initial-mode="actionable"] .state-initial-action-view { display: flex !important; }
+
+    html[data-state="empty"] .state-ready-content { display: none !important; }
+    html[data-state="empty"] .state-empty-view { display: flex !important; }
+    html[data-state="loading"] .state-loading-banner { display: flex !important; }
+    html[data-state="error"] .state-error-banner { display: flex !important; }
+    html[data-state="offline"] .state-offline-banner { display: flex !important; }
+
+    /* Strict RBAC Isolation (POL-AUTH-01 & POL-DATA-01) */
+    html[data-role="author"] .owner-only-write,
+    html[data-role="author"] .owner-only-view { display: none !important; }
+    html[data-role="owner"] .author-only-view,
+    html[data-role="owner"] .author-blocked-notice { display: none !important; }
+
+    /* S7 Desktop Grid & Audit */
+    .s7-grid { display: grid; grid-template-columns: 1.1fr 1fr; gap: var(--sp-base); }
+    .audit-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: var(--sp-lg); }
+    .check-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }
+    .check-item {
+      border: 1px solid var(--border-strong); border-radius: var(--r-md);
+      padding: var(--sp-sm) var(--sp-base); background: var(--surface-canvas);
+      display: flex; align-items: flex-start; gap: 10px; font-size: 14px;
+    }
+    .check-badge {
+      font-family: var(--font-mono); font-size: 12px; font-weight: 700;
+      padding: 2px 10px; border-radius: var(--r-pill);
+      background: var(--surface-strong); color: var(--text-primary); flex-shrink: 0;
+    }
+    .check-badge.fail { color: var(--status-danger); border: 1px solid var(--status-danger); }
+
+    @media (max-width: 960px) {
+      .hero-grid, .s7-grid, .eval-split { grid-template-columns: 1fr; }
+      .screens-grid { grid-template-columns: 1fr; }
+      .band-dark, .band-white, .band-soft { padding: var(--sp-xxl) var(--sp-base); }
+    }
+  </style>
+</head>
+<body>
+
+<!-- =========================================================================
+     STICKY STORYBOOK / SIMULATION CONTROL BAR
+     ========================================================================= -->
+<header class="topbar" role="banner">
+  <div class="brand">
+    <div class="brand-dot" aria-hidden="true">P</div>
+    <div class="min-w-0">
+      <div class="brand-title">PAO v2.1 디자인 시안 · 플로우 · 상시 체커</div>
+      <div class="brand-sub">DESIGN.md (Coinbase) · PRD.md · POLICY.md · UI_SPEC.md</div>
+    </div>
+  </div>
+
+  <div class="controls" aria-label="전역 시뮬레이션 컨트롤">
+    <div class="seg-group" role="group" aria-label="테마 전환">
+      <button class="seg-btn active" type="button" data-set-theme="light">라이트</button>
+      <button class="seg-btn" type="button" data-set-theme="dark">다크</button>
+    </div>
+
+    <div class="seg-group" role="group" aria-label="역할 전환">
+      <button class="seg-btn active" type="button" data-set-role="author">지인 Author (Device)</button>
+      <button class="seg-btn" type="button" data-set-role="owner">운영자 Owner (Mac)</button>
+    </div>
+
+    <div class="seg-group" role="group" aria-label="6대 화면 상태 전환">
+      <button class="seg-btn active" type="button" data-set-state="ready">정상</button>
+      <button class="seg-btn" type="button" data-set-state="initial">초기</button>
+      <button class="seg-btn" type="button" data-set-state="loading">로딩</button>
+      <button class="seg-btn" type="button" data-set-state="empty">빈 상태</button>
+      <button class="seg-btn" type="button" data-set-state="error">오류</button>
+      <button class="seg-btn" type="button" data-set-state="offline">오프라인</button>
+    </div>
+  </div>
+</header>
+
+<nav class="nav-strip" aria-label="섹션 바로가기">
+  <a class="nav-anchor" href="#tokens">1. 디자인 토큰</a>
+  <a class="nav-anchor" href="#flow-map">2. E2E 플로우 맵</a>
+  <a class="nav-anchor" href="#screens">3. 전 화면 시안 (S1~S7)</a>
+  <a class="nav-anchor" href="#audit">4. 상시 체커 &amp; 적대적 리뷰</a>
+  <a class="audit-pill-live" href="#audit" id="liveAuditPill">검증 실행 중...</a>
+</nav>
+
+<main>
+  <!-- =========================================================================
+       BAND 0: FULL-BLEED DARK EDITORIAL HERO (Signature Coinbase Pattern)
+       ========================================================================= -->
+  <section class="band-dark" aria-label="프로젝트 시안 개요">
+    <div class="container hero-grid">
+      <div>
+        <span class="section-eyebrow eyebrow-on-dark">SINGLE-FILE HTML · ZERO NODE DEPS</span>
+        <h1 class="display-title display-hero">PAO v2.1 전 화면 시안 &amp; 정책 검증 보드</h1>
+        <p class="hero-copy">
+          루트 <code class="mono">DESIGN.md</code>(Coinbase 스타일: 순백 캔버스 · Coinbase Blue <code class="mono">#0052ff</code> · Display weight <span class="mono">400</span> · Pill <span class="mono">100px</span>)를
+          <code class="mono">PRD.md</code>, <code class="mono">POLICY.md</code>, <code class="mono">UI_SPEC.md</code>의 S1~S7 화면과 6대 상태에 1:1 결합하고, 적대적 리뷰 20건을 전수 반영했습니다.
+        </p>
+        <div style="display:flex;flex-wrap:wrap;gap:12px;">
+          <a href="#screens" class="btn btn-primary btn-hero">S1~S7 전 화면 보기</a>
+          <a href="#flow-map" class="btn btn-secondary-dark btn-hero">E2E 플로우 점검</a>
+          <a href="#audit" class="btn btn-outline-dark btn-hero">상시 체커 · 리뷰</a>
+        </div>
+      </div>
+      <div class="hero-card">
+        <div class="caption-strong text-on-dark-soft" style="margin-bottom:12px;">실시간 계약 · 커버리지 기준선</div>
+        <div class="kpi-grid">
+          <div class="kpi-box"><div class="kpi-val">7 × 6 = 42</div><div class="kpi-lbl">S1~S7 화면 × 6대 상태 매트릭스</div></div>
+          <div class="kpi-box"><div class="kpi-val" id="heroEdgeCount">—</div><div class="kpi-lbl">DOM 정합 검증된 E2E 플로우 경로</div></div>
+          <div class="kpi-box"><div class="kpi-val">20 / 20</div><div class="kpi-lbl">적대적 리뷰 Round 1 결함 보완</div></div>
+          <div class="kpi-box"><div class="kpi-val" id="heroAuditScore">—</div><div class="kpi-lbl">실시간 DOM·정책·디자인 자동 검증</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =========================================================================
+       BAND 1 (WHITE): DESIGN.md (COINBASE) TOKEN GALLERY
+       ========================================================================= -->
+  <section class="band-white section-scroll" id="tokens">
+    <div class="container">
+      <div class="section-eyebrow">Section 1 · DESIGN.md Token Spec</div>
+      <h2 class="display-title">Coinbase 디자인 토큰 &amp; 저결합 규율</h2>
+      <p class="section-desc">
+        모든 구체 색상은 <code class="mono">:root</code>의 <code class="mono">DESIGN.md</code> 토큰 변수에만 선언하며(인라인 hex <span class="mono">0</span>건),
+        상태색(<code class="mono">#05b169</code>, <code class="mono">#cf202f</code>, <code class="mono">#f4b000</code>)은 버튼 배경 채움을 금지하고 WCAG AA 대비(<span class="mono">4.5:1</span> / <span class="mono">3:1</span>)를 유지합니다.
+      </p>
+
+      <div class="token-grid">
+        <div class="card">
+          <h3 style="margin:0 0 12px;font-size:18px;font-weight:600;">Brand &amp; Semantic</h3>
+          <div class="swatch-row"><span class="swatch swatch-primary"></span><div class="min-w-0"><div class="body-sm" style="font-weight:600;">Coinbase Blue</div><div class="mono caption">#0052ff · 유일한 액션 강조색</div></div></div>
+          <div class="swatch-row"><span class="swatch swatch-active"></span><div class="min-w-0"><div class="body-sm" style="font-weight:600;">Primary Active</div><div class="mono caption">#003ecc · 프레스 상태</div></div></div>
+          <div class="swatch-row"><span class="swatch swatch-up"></span><div class="min-w-0"><div class="body-sm" style="font-weight:600;">Semantic Up</div><div class="mono caption">#05b169 · 대형 수치/아이콘 전용</div></div></div>
+          <div class="swatch-row"><span class="swatch swatch-down"></span><div class="min-w-0"><div class="body-sm status-danger-txt" style="font-weight:600;">Semantic Down</div><div class="mono caption">#cf202f · 텍스트 전용 (배경 금지)</div></div></div>
+          <div class="swatch-row"><span class="swatch swatch-yellow"></span><div class="min-w-0"><div class="body-sm" style="font-weight:600;">Accent Yellow</div><div class="mono caption">#f4b000 · 보더/아이콘 보조 전용</div></div></div>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 12px;font-size:18px;font-weight:600;">Surfaces &amp; Hairlines</h3>
+          <div class="swatch-row"><span class="swatch swatch-canvas"></span><div class="min-w-0"><div class="body-sm" style="font-weight:600;">Canvas Light</div><div class="mono caption">#ffffff · 기본 바닥</div></div></div>
+          <div class="swatch-row"><span class="swatch swatch-soft"></span><div class="min-w-0"><div class="body-sm" style="font-weight:600;">Surface Soft</div><div class="mono caption">#f7f7f7 · 교차 밴드/패널</div></div></div>
+          <div class="swatch-row"><span class="swatch swatch-strong"></span><div class="min-w-0"><div class="body-sm" style="font-weight:600;">Surface Strong</div><div class="mono caption">#eef0f3 · 보조 버튼·배지·코드</div></div></div>
+          <div class="swatch-row"><span class="swatch swatch-dark"></span><div class="min-w-0"><div class="body-sm" style="font-weight:600;">Surface Dark / Ink</div><div class="mono caption">#0a0b0d · 다크 캔버스·민감 가림</div></div></div>
+          <div class="swatch-row"><span class="swatch swatch-dark-el"></span><div class="min-w-0"><div class="body-sm" style="font-weight:600;">Surface Dark Elevated</div><div class="mono caption">#16181c · 다크 상승 카드</div></div></div>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 12px;font-size:18px;font-weight:600;">Typography (Weight <span class="mono">400</span>)</h3>
+          <div style="font-size:32px;font-weight:400;line-height:1.13;letter-spacing:-0.4px;margin-bottom:8px;">Display 400 제목</div>
+          <div style="font-size:18px;font-weight:600;margin-bottom:6px;">Title MD <span class="mono">18px / 600</span></div>
+          <div class="body-sm" style="color:var(--text-secondary);margin-bottom:8px;">Body <span class="mono">16px / 400</span> (Inter + 시스템 한글 폴백)</div>
+          <div class="status-ok-num">+100% · 9a4f..c2</div>
+          <div class="caption" style="margin-top:4px;">모든 수치·해시·만료 카운트다운은 Mono 적용</div>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 12px;font-size:18px;font-weight:600;">Pill Buttons (<span class="mono">≥ 44px</span>)</h3>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px;">
+            <button class="btn btn-primary btn-compact" type="button">Primary Pill</button>
+            <button class="btn btn-secondary btn-compact" type="button">Secondary</button>
+            <button class="btn btn-primary btn-compact" type="button" disabled>Disabled</button>
+            <button class="btn btn-danger-outline btn-compact" type="button">위험 액션</button>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            <span class="badge mono">CTA 100px</span>
+            <span class="badge mono">Card 24px</span>
+            <span class="badge mono">Input 12px</span>
+            <span class="badge mono">Icon 9999px</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =========================================================================
+       BAND 2 (SOFT GRAY): INTERACTIVE E2E FLOW CONNECTION MAP
+       ========================================================================= -->
+  <section class="band-soft section-scroll" id="flow-map">
+    <div class="container">
+      <div class="section-eyebrow">Section 2 · End-to-End Flow Verification</div>
+      <h2 class="display-title">화면 간 E2E 플로우 연결 맵 (정상 · 예외 · 에스컬레이션)</h2>
+      <p class="section-desc">
+        노드를 클릭하면 <strong>진입(IN) · 진출(OUT) · 정책 가드(Fail-Closed)</strong>를 즉시 확인합니다.
+        S6 <code class="mono">PausedSensitive</code> → S5 Owner 인증 도움 요청 → S6 복귀, 기기 폐기 → S1 재페어링 등 모든 예외 복귀 경로가 연결되어 있습니다.
+      </p>
+
+      <div class="flow-wrap">
+        <div class="flow-legend">
+          <span><strong class="status-info-txt">■ 파랑 실선</strong> 선택된 화면</span>
+          <span><strong style="color:var(--status-ok);">■ 초록 실선</strong> 진출 가능 화면</span>
+          <span><strong class="status-info-txt">┄ 파랑 점선</strong> 진입 출발 화면</span>
+          <span><span class="pol-tag">POL-*</span> 정책 강제 가드</span>
+        </div>
+        <div class="flow-lanes" id="flowLanes" role="list" aria-label="S1~S7 화면 플로우 노드"></div>
+        <div class="flow-edges-panel" id="flowEdgesPanel" aria-live="polite"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =========================================================================
+       BAND 3 (WHITE): ALL SCREENS AT A GLANCE (S1 ~ S7)
+       ========================================================================= -->
+  <section class="band-white section-scroll" id="screens">
+    <div class="container">
+      <div class="section-eyebrow">Section 3 · S1 ~ S7 Full Screen Mockups</div>
+      <h2 class="display-title">전 화면 디자인 시안 한눈에 보기 (S1 ~ S7)</h2>
+      <p class="section-desc">
+        상단 컨트롤로 <strong>라이트/다크</strong>, <strong>지인 Author / 운영자 Owner</strong>, <strong>6대 상태</strong>를 전환해 보세요.
+        <code class="mono">Author</code> 모드에서는 타 저자 데이터·Owner QR·원시 USD가 완전 격리되며, <code class="mono">loading/error/offline</code> 시 모든 위험 버튼이 실제로 <code class="mono">disabled</code> 잠금됩니다.
+      </p>
+
+      <div class="screens-grid">
+
+        <!-- ===================================================================
+             S1: 지인 온보딩 & QR 페어링 (Actionable Initial + Collapsed Tailscale)
+             =================================================================== -->
+        <article class="screen-card" id="screen-S1" data-screen="S1" data-initial-mode="actionable">
+          <div class="screen-meta-bar">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span class="screen-id">S1</span>
+              <span class="screen-name">지인 온보딩 &amp; QR 페어링</span>
+            </div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              <span class="badge">Author / Device</span>
+              <span class="pol-tag">POL-SCOPE-03</span>
+              <span class="pol-tag">POL-SEC-01</span>
+            </div>
+          </div>
+
+          <div class="screen-body">
+            <!-- Initial (Actionable: 미페어링 초기 화면 — UI_SPEC S1 상태표 준수) -->
+            <div class="state-initial-action-view">
+              <div class="badge"><span class="dot-ok"></span> 초기 (Initial) · 미페어링 기기 — KeyStore 미등록</div>
+              <div class="mock-panel" style="display:flex;flex-direction:column;gap:10px;">
+                <strong>Mac Host와 1분 만에 연결하세요</strong>
+                <div class="body-sm" style="color:var(--text-secondary);">비밀번호는 이 기기에 저장되지 않으며, PAO Relay(Noise IK)로 종단간 암호화됩니다.</div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn btn-primary btn-compact" type="button" style="flex:1;">QR 코드 스캔하기</button>
+                  <button class="btn btn-secondary btn-compact" type="button">초대 코드 붙여넣기</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Empty -->
+            <div class="state-empty-view">
+              <span class="badge">빈 상태 (Empty) · 카메라 권한 거부 / 클립보드 비어 있음</span>
+              <strong>카메라 권한이 없어도 연결할 수 있어요</strong>
+              <div class="body-sm" style="color:var(--text-secondary);">Owner에게 받은 1회용 초대 JSON을 클립보드에서 붙여넣거나, OS 설정에서 카메라 권한을 허용하세요.</div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+                <button class="btn btn-primary btn-compact" type="button">초대 코드 붙여넣기</button>
+                <button class="btn btn-secondary btn-compact" type="button">카메라 설정 열기</button>
+              </div>
+            </div>
+
+            <!-- Loading (with CancelPairing button!) -->
+            <div class="state-banner state-loading-banner">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+                <span class="status-info-txt">●</span>
+                <span><strong>Noise IK 핸드셰이크 진행 중...</strong> (<span class="mono">10s</span> 타임아웃 · 중복 제출 잠금)</span>
+              </div>
+              <button class="btn btn-outline btn-compact" type="button">페어링 취소</button>
+            </div>
+            <!-- Error -->
+            <div class="state-banner state-error-banner">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+                <span class="dot-danger"></span>
+                <span><strong class="status-danger-txt">초대 코드 만료(<span class="mono">5분</span>) 또는 room 불일치</strong> — Mac Host(S7)에서 새 QR을 생성하세요. (토큰 미노출)</span>
+              </div>
+            </div>
+            <!-- Offline -->
+            <div class="state-banner state-offline-banner">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="dot-warn"></span>
+                <span><strong>오프라인</strong> — 1회용 초대 소진 방지를 위해 연결 버튼이 잠깁니다.</span>
+              </div>
+            </div>
+
+            <!-- Ready Content -->
+            <div class="state-ready-content" style="display:flex;flex-direction:column;gap:12px;">
+              <div>
+                <div style="font-size:20px;font-weight:400;letter-spacing:-0.3px;">Personal Agent OS 연결</div>
+                <div class="body-sm" style="color:var(--text-secondary);margin-top:4px;">
+                  이 앱은 명령과 승인만 전송하며, 계정 비밀번호는 Mac Host 금고(<code class="mono">vault.enc</code>)에만 보관됩니다.
+                </div>
+              </div>
+
+              <div class="mock-panel" style="display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+                  <span class="badge">기본 경로 · PAO E2E Relay (Noise IK)</span>
+                  <span class="mono caption">OS KeyStore 격리</span>
+                </div>
+                <div class="qr-viewfinder">
+                  <div class="qr-frame">QR SCAN</div>
+                  <div class="caption text-on-dark-soft">Owner Mac(S7)의 1회용 QR을 스캔하세요 (<span class="mono">5분</span> 유효)</div>
+                </div>
+                <input class="mock-input" type="text" value="민수의 iPhone 16" aria-label="기기 이름 (PAO Relay)" />
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn btn-primary btn-compact lock-on-loading lock-on-offline" type="button" style="flex:1;">QR 코드 스캔하기</button>
+                  <button class="btn btn-secondary btn-compact lock-on-loading lock-on-offline" type="button">초대 붙여넣기</button>
+                </div>
+              </div>
+
+              <!-- Collapsed Advanced Tailscale Option (ToggleAdvancedTailscale) -->
+              <details class="mock-details">
+                <summary>
+                  <span>▸ 고급 접속 옵션: Tailscale 사설망 직접 연결 (접힘)</span>
+                  <span class="pol-tag">POL-SEC-03</span>
+                </summary>
+                <div class="details-body">
+                  <div class="mock-banner">
+                    <span class="dot-warn" style="margin-top:5px;"></span>
+                    <span class="body-sm">Owner 토큰(<code class="mono">~/.pao/token</code>) 입력 금지. Tailscale은 네트워크 경로일 뿐이며, 기기 키·Role·<code class="mono">author_id</code>·발행 권한은 Host가 독립 재검증합니다. (루프백·검증된 Tailnet 외 <code class="mono">wss://</code> 강제)</span>
+                  </div>
+                  <input class="mock-input" type="text" value="민수의 iPhone 16" aria-label="기기 이름 (Tailscale)" />
+                  <input class="mock-input mono" type="text" value="wss://mac-host.tailnet.ts.net:7878/ws" aria-label="Tailscale Host 주소 (wss:// 기본)" />
+                  <input class="mock-input mono" type="text" value="host_pk: 9f4c...e21a (핀닝됨)" aria-label="Host 공개키 핀닝" />
+                  <input class="mock-input no-copy-secret" type="password" value="••••••••••••" aria-label="1회용 페어링 코드 (최초 페어링 후 파기)" />
+                  <button class="btn btn-primary btn-compact lock-on-loading lock-on-offline" type="button">기기 키로 사설망 페어링/연결</button>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <div class="screen-footer-flow">
+            <span>연결 경로:</span>
+            <a class="jump-chip" href="#screen-S4">→ S4 신규 평가서</a>
+            <a class="jump-chip" href="#screen-S2">→ S2 기존 홈</a>
+            <a class="jump-chip owner-only-view" href="#screen-S7">← S7 QR 발급</a>
+          </div>
+        </article>
+
+        <!-- ===================================================================
+             S2: 홈 · 세션 & 작업 진행 대시보드
+             =================================================================== -->
+        <article class="screen-card" id="screen-S2" data-screen="S2" data-initial-mode="skeleton">
+          <div class="screen-meta-bar">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span class="screen-id">S2</span>
+              <span class="screen-name">홈 · 세션 &amp; 글 진행 대시보드</span>
+            </div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              <span class="badge">Author / Owner</span>
+              <span class="pol-tag">POL-DATA-01</span>
+              <span class="pol-tag">POL-MEDIA-02</span>
+            </div>
+          </div>
+          <div class="screen-tabs">
+            <button class="screen-tab active" type="button" data-s2-mode="normal">일반 진행</button>
+            <button class="screen-tab" type="button" data-s2-mode="urgent">긴급 알림 (Uncertain · 만료 · 인증도움)</button>
+          </div>
+
+          <div class="screen-body">
+            <div class="skeleton-stack state-initial-view">
+              <div class="badge">초기 (Initial) · HostMsg::Welcome 및 resume_from 백로그 동기화</div>
+              <div class="skel-lg"></div><div class="skel"></div><div class="skel-lg"></div>
+            </div>
+            <div class="state-empty-view">
+              <span class="badge">빈 상태 (Empty) · 본인 author_id 세션 <span class="mono">0</span>건</span>
+              <strong>아직 작성 중인 글이 없습니다</strong>
+              <div class="body-sm" style="color:var(--text-secondary);">기본 기준으로 첫 글을 바로 써보거나 내 글쓰기 평가서(S4)를 만들어 보세요.</div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+                <a class="btn btn-primary btn-compact" href="#screen-S3">첫 글 지시하기</a>
+                <a class="btn btn-secondary btn-compact" href="#screen-S4">내 평가서 (S4)</a>
+              </div>
+            </div>
+            <div class="state-banner state-loading-banner"><span class="status-info-txt">●</span><span>새 브리프 세션 생성 요청 중(<code class="mono">pending_create</code> 중복 잠금)...</span></div>
+            <div class="state-banner state-error-banner"><span class="dot-danger"></span><span><strong class="status-danger-txt">Interrupted (Host 재시작)</strong> — 자동 재개되지 않습니다. S3에서 상태 확인 후 복구하세요.</span></div>
+            <div class="state-banner state-offline-banner"><span class="dot-warn"></span><span><strong>오프라인·재연결 중</strong> (백오프 <span class="mono">2s</span>) — 마지막 스냅샷 읽기 전용 유지. 대기 <code class="mono">cmd_id</code> <span class="mono">1</span>건.</span></div>
+
+            <div class="state-ready-content" style="display:flex;flex-direction:column;gap:12px;flex:1;">
+              <!-- Conditional Urgent Notification Slot -->
+              <div id="s2-urgent-stack" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+                <div class="mock-banner mock-banner-dark">
+                  <span class="dot-warn" style="margin-top:5px;"></span>
+                  <div class="min-w-0" style="flex:1;">
+                    <strong>결과 불명(Uncertain) <span class="mono">1</span>건 · 승인 대기 <span class="mono">1</span>건</strong>
+                    <div class="caption text-on-dark-soft">중복 발행 방지를 위해 재발행이 잠겨 있습니다. S5에서 증적을 확인하세요.</div>
+                  </div>
+                  <a class="btn btn-primary btn-compact" href="#screen-S5">S5 확인</a>
+                </div>
+                <div class="mock-banner">
+                  <span class="dot-warn" style="margin-top:5px;"></span>
+                  <div class="min-w-0" style="flex:1;">
+                    <strong>채널 로그인 세션 만료 임박 (<code class="mono">author-a-naver</code>)</strong>
+                    <div class="caption">작업 중단 예방을 위해 Mac Host에서 세션 갱신을 권장합니다 (<code class="mono">POL-MEDIA-02</code> #2).</div>
+                  </div>
+                </div>
+                <div class="mock-banner owner-only-view">
+                  <span class="dot-danger" style="margin-top:5px;"></span>
+                  <div class="min-w-0" style="flex:1;">
+                    <strong class="status-danger-txt">지인 인증 도움 요청 (<code class="mono">author-a</code> · 네이버 2FA)</strong>
+                    <div class="caption">원격 관전이 <code class="mono">PausedSensitive</code>로 중단되었습니다. S5/S6에서 Mac 인증 완료 후 재개하세요.</div>
+                  </div>
+                  <a class="btn btn-secondary btn-compact" href="#screen-S5">지원 열기</a>
+                </div>
+              </div>
+
+              <!-- Active Blog Pipeline Card -->
+              <div class="mock-panel">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <div class="min-w-0">
+                    <div style="font-size:16px;font-weight:600;">성수동 로스터리 <span class="mono">3</span>곳 방문 가이드</div>
+                    <div class="caption">네이버 블로그 · <span class="mono">author-a-naver</span> · Rubric <span class="mono">v3</span></div>
+                  </div>
+                  <span class="badge"><span class="status-info-txt">●</span> 평가 중</span>
+                </div>
+                <div class="step-bar" aria-label="글 1편 5단계 진행 바">
+                  <div class="step-cell">1.브리프 ✓</div>
+                  <div class="step-cell">2.작성 ✓</div>
+                  <div class="step-cell now">3.평가 중</div>
+                  <div class="step-cell">4.임시저장</div>
+                  <div class="step-cell">5.승인대기</div>
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;flex-wrap:wrap;gap:6px;" class="caption">
+                  <span>담당: <code class="mono">blog-evaluator</code> (읽기 전용)</span>
+                  <span class="mono owner-only-view">비용: $0.42 + unknown (CLI)</span>
+                  <span class="author-only-view">오늘 사용량: <span class="mono">3/5</span>편 (여유)</span>
+                </div>
+                <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
+                  <a class="btn btn-primary btn-compact" href="#screen-S3" style="flex:1;">S3 원고·평가 열기</a>
+                  <a class="btn btn-secondary btn-compact" href="#screen-S6">S6 관전</a>
+                </div>
+              </div>
+
+              <!-- Author-friendly Quota vs Owner Raw Budget -->
+              <div class="mock-panel">
+                <div class="mock-row">
+                  <div class="min-w-0">
+                    <div style="font-weight:600;">제주 동쪽 <span class="mono">2</span>박<span class="mono">3</span>일 정리</div>
+                    <div class="caption">티스토리 · <span class="mono">rev_004</span> · <span class="dot-ok"></span> <span class="mono">ReadyForApproval</span></div>
+                  </div>
+                  <a class="btn btn-outline btn-compact" href="#screen-S5">승인함 (<span class="mono">1</span>)</a>
+                </div>
+                <div class="mock-row author-only-view" style="flex-direction:column;align-items:stretch;">
+                  <div style="display:flex;justify-content:space-between;">
+                    <strong>내 오늘 작성 여유량</strong>
+                    <span class="badge"><span class="dot-ok"></span> 여유 (<span class="mono">3/5</span>편)</span>
+                  </div>
+                  <div class="quota-track" aria-hidden="true"><div class="quota-fill"></div></div>
+                </div>
+                <div class="mock-row owner-only-view">
+                  <div class="min-w-0">
+                    <div style="font-weight:600;">루트 예산 원장 (Owner 전용)</div>
+                    <div class="caption">Direct API <span class="mono">$1.85 / $10.00</span> · CLI <span class="mono">unknown (CLI)</span></div>
+                  </div>
+                  <button class="btn btn-danger-outline btn-compact owner-only-write lock-on-offline" type="button">긴급 정지</button>
+                </div>
+              </div>
+
+              <div class="mobile-tabbar" aria-label="모바일 하단 4탭">
+                <a class="mobile-tab-link active-tab" href="#screen-S2">홈 (S2)</a>
+                <a class="mobile-tab-link" href="#screen-S3">대화·원고</a>
+                <a class="mobile-tab-link" href="#screen-S4">평가서</a>
+                <a class="mobile-tab-link" href="#screen-S5">승인 (<span class="mono">1</span>)</a>
+              </div>
+            </div>
+          </div>
+
+          <div class="screen-footer-flow">
+            <span>연결 경로:</span>
+            <a class="jump-chip" href="#screen-S3">→ S3 원고</a>
+            <a class="jump-chip" href="#screen-S4">→ S4 평가서</a>
+            <a class="jump-chip" href="#screen-S5">→ S5 승인함</a>
+            <a class="jump-chip" href="#screen-S6">→ S6 관전</a>
+            <a class="jump-chip" href="#screen-S1">폐기 → S1</a>
+            <a class="jump-chip owner-only-view" href="#screen-S7">→ S7 Owner 관리</a>
+          </div>
+        </article>
+
+        <!-- ===================================================================
+             S3: 대화 & 원고 검토 (Pass / Revise / Fail / sensitive_leak / Timeline)
+             =================================================================== -->
+        <article class="screen-card" id="screen-S3" data-screen="S3" data-initial-mode="skeleton">
+          <div class="screen-meta-bar">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span class="screen-id">S3</span>
+              <span class="screen-name">대화 &amp; 원고 검토 (DraftRevision · EvalReport)</span>
+            </div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              <span class="pol-tag">POL-AUTH-03</span>
+              <span class="pol-tag">POL-EVAL-01</span>
+              <span class="pol-tag">POL-EVAL-02</span>
+            </div>
+          </div>
+          <div class="screen-tabs">
+            <button class="screen-tab active" type="button" data-s3-eval="pass">사실성 Pass</button>
+            <button class="screen-tab" type="button" data-s3-eval="revise">스타일 Revise</button>
+            <button class="screen-tab" type="button" data-s3-eval="fail">사실성 Fail (잠금)</button>
+            <button class="screen-tab" type="button" data-s3-eval="leak">sensitive_leak 가림</button>
+            <button class="screen-tab" type="button" data-s3-eval="chat">대화 타임라인</button>
+          </div>
+
+          <div class="screen-body">
+            <div class="skeleton-stack state-initial-view">
+              <div class="badge">초기 (Initial) · DraftRevision &amp; EvalReport 메타데이터 로딩 중</div>
+              <div class="skel-lg"></div><div class="skel-lg"></div>
+            </div>
+            <div class="state-empty-view">
+              <span class="badge">빈 상태 (Empty) · 새 세션 시작</span>
+              <strong>어떤 주제로 글을 쓸까요?</strong>
+              <div class="body-sm" style="color:var(--text-secondary);">주제, 허가된 원출처(메모/파일/URL), 대상 채널과 계정 별칭을 알려주세요.</div>
+            </div>
+            <div class="state-banner state-loading-banner">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+                <span class="status-info-txt">●</span>
+                <span>새 수정본(<code class="mono">rev_004</code>) 평가 중 — 이전 통과 <code class="mono">EvalReport</code>는 무효화됩니다.</span>
+              </div>
+              <button class="btn btn-danger-outline btn-compact" type="button">작업 중단</button>
+            </div>
+            <div class="state-banner state-error-banner">
+              <span class="dot-danger"></span>
+              <span><strong class="status-danger-txt">PolicyDecision(Deny) 또는 사실성 Fail</strong> — 수정 전까지 임시저장이 잠깁니다.</span>
+            </div>
+            <div class="state-banner state-offline-banner">
+              <span class="dot-warn"></span>
+              <span><strong>오프라인</strong> — 원고 정본(캐시) 열람과 입력 초안은 보존되며, 임시저장·전송은 잠깁니다.</span>
+            </div>
+
+            <div class="state-ready-content" style="display:flex;flex-direction:column;gap:12px;flex:1;">
+              <!-- Mobile Reading-First Summary Pill + Revision Selector -->
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                <span class="badge mono">rev_003 · 5,420자 (절단 없음) · 9a4f..c2</span>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn btn-outline btn-compact" id="s3-diff-toggle" type="button">이전 버전 Diff</button>
+                  <a class="btn btn-secondary btn-compact" href="#screen-S6">관전</a>
+                </div>
+              </div>
+
+              <!-- Axis A & B Strictly Separated (NEVER combined score!) -->
+              <div class="eval-split" data-audit-eval-split="true">
+                <div class="eval-box">
+                  <div class="caption-strong">축 A · 사실성 게이트 (1차 원출처)</div>
+                  <div id="s3-axis-a-status" style="margin-top:4px;font-weight:600;display:flex;align-items:center;gap:6px;">
+                    <span class="dot-ok"></span>
+                    <span>PASS · 지지 <span class="mono">12</span> · 부분 <span class="mono">0</span> · 반박 <span class="mono">0</span> · 확인불가 <span class="mono">0</span></span>
+                  </div>
+                </div>
+                <div class="eval-box">
+                  <div class="caption-strong">축 B · 저자 취향 (Rubric <span class="mono">v3</span> · 합산 금지)</div>
+                  <div id="s3-axis-b-status" style="margin-top:4px;font-weight:600;">
+                    필수 <span class="mono">5/5</span> · 선호 <span class="mono">3/4</span> · <span class="mono">overall: pass</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Non-compensation / Revise Banner -->
+              <div id="s3-status-banner" class="mock-banner hidden"></div>
+
+              <!-- Diff Panel (Toggleable) -->
+              <div id="s3-diff-panel" class="mock-panel hidden mono body-sm">
+                <div>- rev_002: 평일 오전 9시~저녁 8시 영업 (출처 미연결)</div>
+                <div>+ rev_003: 평일 09:00~20:00 운영 (2026-11-28 영수증 출처 #1 연결)</div>
+              </div>
+
+              <!-- Draft Body + ImageInspector View -->
+              <div id="s3-draft-view" class="mock-panel" style="display:flex;flex-direction:column;gap:10px;">
+                <div class="body-sm">
+                  "성수동 A 로스터리는 평일 <span class="mono">09:00~20:00</span> 운영하며 싱글오리진 핸드드립을 <span class="mono">6,500</span>원에 제공합니다."
+                  <button class="btn-tertiary" id="s3-cite-toggle" type="button" style="font-size:13px;font-weight:600;">[근거 <span class="mono">2</span>건 ▾]</button>
+                </div>
+                <div id="s3-cite-detail" class="mock-banner body-sm">
+                  <div>
+                    <strong>1차 출처 #<span class="mono">1</span></strong> (<span class="mono">2026-11-28</span> 직접 방문 메모): "평일 <span class="mono">9</span>시~<span class="mono">8</span>시, 핸드드립 <span class="mono">6,500</span>원 영수증 확인" · <span class="badge mono">supported</span>
+                  </div>
+                </div>
+
+                <!-- Image Preview with Full Opaque sensitive_leak Mask Overlay -->
+                <div class="img-preview-box">
+                  <div class="body-sm" style="font-weight:600;">첨부 이미지 #<span class="mono">1</span> (원본 비율 <span class="mono">16:9</span> Contain 유지)</div>
+                  <div id="s3-img-badge" class="caption mono" style="margin-top:4px;">ImageInspector: pass (layout · media_caption · typography · no sensitive_leak)</div>
+
+                  <div id="s3-img-mask" class="img-sensitive-mask hidden" data-audit-img-mask="true">
+                    <strong>🔒 민감 정보 노출 감지 — 이미지 가림 (BLOCK · POL-EVAL-02)</strong>
+                    <div class="caption text-on-dark-soft">주소창 세션 쿠키/토큰 노출이 탐지되어 이미지를 차단했습니다. 노출 원문은 마스킹되며 재촬영 후 재검사가 필수입니다.</div>
+                  </div>
+                </div>
+
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button id="s3-draft-save-btn" class="btn btn-primary btn-compact fail-closed-publish lock-on-loading lock-on-error lock-on-offline" type="button" style="flex:1;">채널 임시저장 요청 (draft-save)</button>
+                  <button class="btn btn-secondary btn-compact lock-on-loading lock-on-offline" type="button">재작성 지시</button>
+                </div>
+              </div>
+
+              <!-- Chat Timeline View (85% max width bubbles) -->
+              <div id="s3-chat-view" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+                <div class="bubble bubble-user">영수증 메모 기반으로 성수동 로스터리 <span class="mono">3</span>곳 정보성 글 써줘. 과장 빼고!</div>
+                <div class="bubble bubble-ai"><strong>blog-pm</strong> · Rubric <span class="mono">v3</span> 고정 후 <code class="mono">rev_003</code> 작성·평가를 완료했습니다. 사실성 <span class="mono">12/12</span> 지지 확인.</div>
+                <div class="mock-banner">
+                  <span class="status-info-txt">●</span>
+                  <span class="body-sm">외부 게시 승인은 <a href="#screen-S5" style="color:var(--accent-primary);font-weight:600;">S5 최종 게시 모달</a>에서만 1회성으로 처리합니다.</span>
+                </div>
+              </div>
+
+              <!-- Multiline Textarea Composer with Real Korean IME isComposing Guard -->
+              <div style="display:flex;gap:8px;align-items:flex-end;">
+                <textarea id="s3-composer" class="mock-textarea" rows="2" placeholder="수정 지시 입력 (최대 6줄 스크롤 · 한글 IME 조합 중 Enter 전송 차단, Shift+Enter 줄바꿈)" aria-label="수정 지시 입력"></textarea>
+                <button id="s3-send-btn" class="btn btn-primary btn-compact lock-on-loading lock-on-offline" type="button">전송</button>
+              </div>
+              <div id="s3-ime-status" class="caption mono">IME 보호 활성 (Enter 전송 · Shift+Enter 줄바꿈 · 조합 중 전송 차단)</div>
+
+              <div class="mobile-tabbar" aria-label="모바일 하단 4탭">
+                <a class="mobile-tab-link" href="#screen-S2">홈</a>
+                <a class="mobile-tab-link active-tab" href="#screen-S3">대화·원고 (S3)</a>
+                <a class="mobile-tab-link" href="#screen-S4">평가서</a>
+                <a class="mobile-tab-link" href="#screen-S5">승인 (<span class="mono">1</span>)</a>
+              </div>
+            </div>
+          </div>
+
+          <div class="screen-footer-flow">
+            <span>연결 경로:</span>
+            <a class="jump-chip" href="#screen-S2">← S2 홈</a>
+            <a class="jump-chip" href="#screen-S4">→ S4 루브릭</a>
+            <a class="jump-chip" href="#screen-S6">→ S6 관전</a>
+            <a class="jump-chip" href="#screen-S5">→ S5 최종 승인</a>
+          </div>
+        </article>
+
+        <!-- ===================================================================
+             S4: 저자 개인 평가서 (AuthorRubric) — 3경로 + 경로 A + 3문항 A/B + 철회
+             =================================================================== -->
+        <article class="screen-card" id="screen-S4" data-screen="S4" data-initial-mode="skeleton">
+          <div class="screen-meta-bar">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span class="screen-id">S4</span>
+              <span class="screen-name">저자 개인 평가서 (AuthorRubric)</span>
+            </div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              <span class="pol-tag">POL-DATA-02</span>
+              <span class="pol-tag">POL-DATA-03</span>
+              <span class="pol-tag">POL-EVAL-04</span>
+            </div>
+          </div>
+          <div class="screen-tabs">
+            <button class="screen-tab active" type="button" data-s4-tab="rules">활성 규칙 v3</button>
+            <button class="screen-tab" type="button" data-s4-tab="patha">경로 A: 기존 글</button>
+            <button class="screen-tab" type="button" data-s4-tab="ab">경로 B: 3문항 A/B</button>
+            <button class="screen-tab" type="button" data-s4-tab="revoke">동의 철회·삭제</button>
+          </div>
+
+          <div class="screen-body">
+            <div class="skeleton-stack state-initial-view">
+              <div class="badge">초기 (Initial) · 본인 author_id 평가서 조회 중</div>
+              <div class="skel-lg"></div><div class="skel"></div>
+            </div>
+
+            <!-- Empty: 1순위 무마찰 빠른 시작(StartWithBaseline) + 경로 A + 경로 B -->
+            <div class="state-empty-view">
+              <span class="badge">빈 상태 (Empty) · 신규 지인 저자 3경로 시작</span>
+              <strong>복잡한 설문 없이 바로 시작하세요</strong>
+              <div class="body-sm" style="color:var(--text-secondary);">미명시 취향은 억지로 추정하지 않습니다. 먼저 기본 기준으로 첫 글을 써보며 v1 후보를 만들 수도 있습니다.</div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+                <a class="btn btn-primary btn-compact" href="#screen-S3">기본 기준으로 첫 글 바로 써보기 (1순위)</a>
+                <button class="btn btn-secondary btn-compact" type="button" data-s4-jump="patha">경로 A: 기존 글 분석</button>
+                <button class="btn btn-outline btn-compact" type="button" data-s4-jump="ab">경로 B: 30초 A/B</button>
+              </div>
+            </div>
+
+            <div class="state-banner state-loading-banner"><span class="status-info-txt">●</span><span>원문 특징 추출 중 — 과거 사실 오류·일회성 광고 문구는 자동 제외됩니다.</span></div>
+            <div class="state-banner state-error-banner"><span class="dot-danger"></span><span><strong class="status-danger-txt">AuthorScopeViolation 또는 삭제 부분 실패</strong> — 미삭제 파생 예시 목록을 확인 후 재시도하세요.</span></div>
+            <div class="state-banner state-offline-banner"><span class="dot-warn"></span><span><strong>오프라인</strong> — 현재 <span class="mono">v3</span> 열람만 가능하며 버전 승인·삭제는 잠깁니다.</span></div>
+
+            <div class="state-ready-content" style="display:flex;flex-direction:column;gap:12px;flex:1;">
+              <!-- Tab 1: Active Rules -->
+              <div id="s4-panel-rules" style="display:flex;flex-direction:column;gap:10px;">
+                <div class="mock-banner">
+                  <span class="status-info-txt">ℹ</span>
+                  <span class="body-sm">공통 <strong>사실성·안전 규칙</strong>은 고정 적용되며, 여기서는 본인(<code class="mono">author-a</code>)의 문체·구조 취향만 관리합니다.</span>
+                </div>
+                <div class="mock-panel">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;gap:6px;">
+                    <strong>AuthorRubric <span class="mono">v3</span> (승인됨 · 네이버 정보성)</strong>
+                    <span class="badge mono">v1 ~ v3 이력</span>
+                  </div>
+                  <div class="mock-row"><span class="min-w-0"><strong>[필수]</strong> 첫 문단에 핵심 결론과 이용 조건 명시</span><span class="badge">근거 <span class="mono">3</span></span></div>
+                  <div class="mock-row"><span class="min-w-0"><strong>[선호]</strong> 과장 형용사 지양, 담백한 구어체</span><span class="badge">근거 <span class="mono">5</span></span></div>
+                  <div class="mock-row"><span class="min-w-0"><strong>[반례]</strong> 출처 없는 가격·할인 홍보 문구 금지</span><span class="badge">고정</span></div>
+                </div>
+                <div class="mock-panel">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <div class="body-sm">
+                      <strong>성찰 후보 #<span class="mono">12</span></strong> (Candidate-Only · <span class="dot-ok"></span> Holdout 통과)<br/>
+                      <span class="caption">"결론 요약 불릿 <span class="mono">3</span>개 이내 제한" 제안 (자동 덮어쓰기 금지)</span>
+                    </div>
+                    <div style="display:flex;gap:6px;">
+                      <button class="btn btn-primary btn-compact lock-on-loading lock-on-offline" type="button">승인</button>
+                      <button class="btn btn-secondary btn-compact lock-on-loading lock-on-offline" type="button">거절</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 2: Path A Existing Docs Upload + Consent + Trait Classify + Conflict Diff -->
+              <div id="s4-panel-patha" class="hidden" style="display:flex;flex-direction:column;gap:10px;">
+                <div class="mock-panel" style="display:flex;flex-direction:column;gap:8px;">
+                  <strong>경로 A · 기존 글 업로드 분석 (명시 동의 필수)</strong>
+                  <label class="body-sm" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                    <input type="checkbox" checked /> 업로드한 원고·반려본(<span class="mono">3</span>편)을 내 <code class="mono">author-a</code> 평가서 추출에만 사용하는 데 동의합니다.
+                  </label>
+                  <div class="mock-row">
+                    <span class="min-w-0 body-sm">추출 특징 #<span class="mono">1</span>: "영업시간·가격은 도입 표로 요약"</span>
+                    <span class="badge">필수 / 선호 / 이 글 예외</span>
+                  </div>
+                  <div class="mock-banner body-sm">
+                    <span class="dot-warn" style="margin-top:4px;"></span>
+                    <span><strong>과거 글 vs 최근 선택 충돌 감지</strong>: 과거 글은 존댓말(-습니다), 최근 선택은 해요체(-해요). 새 <span class="mono">v4</span> 승인 시점부터만 반영됩니다.</span>
+                  </div>
+                  <button class="btn btn-primary btn-compact lock-on-loading lock-on-offline" type="button">새 버전(v4) 승인 저장</button>
+                </div>
+              </div>
+
+              <!-- Tab 3: Path B 3-Question 30s A/B Interview -->
+              <div id="s4-panel-ab" class="hidden" style="display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <strong><span class="mono">3</span>문항 <span class="mono">30</span>초 경량 A/B 인터뷰</strong>
+                  <span class="badge mono" id="s4-ab-step">1 / 3 · 도입부</span>
+                </div>
+                <div class="eval-split">
+                  <div class="eval-box">
+                    <div class="badge" style="margin-bottom:6px;">문단 A (정보 우선형)</div>
+                    <div class="body-sm">"성수역 <span class="mono">3</span>번 출구 도보 <span class="mono">6</span>분. 평일 <span class="mono">09:00</span> 오픈이라 출근 전 들르기 좋습니다."</div>
+                  </div>
+                  <div class="eval-box">
+                    <div class="badge" style="margin-bottom:6px;">문단 B (경험 묘사형)</div>
+                    <div class="body-sm">"아침 햇살이 유리창으로 들어오는 골목을 돌면 고소한 원두 향이 먼저 반겨줍니다."</div>
+                  </div>
+                </div>
+                <input class="mock-input" type="text" placeholder="(선택) 선택한 이유 한 줄 (예: 위치·시간부터 알면 편함)" aria-label="A/B 선택 이유" />
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn btn-primary btn-compact s4-ab-choice lock-on-offline" type="button">A 선호</button>
+                  <button class="btn btn-secondary btn-compact s4-ab-choice lock-on-offline" type="button">B 선호</button>
+                  <button class="btn btn-outline btn-compact s4-ab-choice lock-on-offline" type="button">둘 다 싫음</button>
+                  <button class="btn btn-outline btn-compact s4-ab-choice lock-on-offline" type="button">보류</button>
+                </div>
+              </div>
+
+              <!-- Tab 4: Consent Revocation & Deletion Scope -->
+              <div id="s4-panel-revoke" class="hidden" data-audit-revoke="true" style="display:flex;flex-direction:column;gap:10px;">
+                <div class="mock-banner">
+                  <span class="dot-danger" style="margin-top:4px;"></span>
+                  <div class="body-sm">
+                    <strong class="status-danger-txt">자료 동의 철회 및 삭제 범위 추적 (POL-DATA-03)</strong><br/>
+                    철회 시 아래 원문·파생·인덱스가 영구 삭제되며, tombstone으로 이후 성찰 배치의 재생성을 차단합니다.
+                  </div>
+                </div>
+                <div class="mock-panel">
+                  <div class="mock-row"><span>동의 원문 문서</span><span class="mono">6건</span></div>
+                  <div class="mock-row"><span>파생 예시 · 반례 (AuthorRubric)</span><span class="mono">14건</span></div>
+                  <div class="mock-row"><span>AuthorProfile 메모리 &amp; FTS5 인덱스</span><span class="mono">22 엔트리</span></div>
+                </div>
+                <button class="btn btn-danger-outline lock-on-loading lock-on-offline" type="button">전체 동의 철회 및 파생 데이터 영구 삭제</button>
+              </div>
+
+              <div class="mobile-tabbar" aria-label="모바일 하단 4탭">
+                <a class="mobile-tab-link" href="#screen-S2">홈</a>
+                <a class="mobile-tab-link" href="#screen-S3">대화·원고</a>
+                <a class="mobile-tab-link active-tab" href="#screen-S4">평가서 (S4)</a>
+                <a class="mobile-tab-link" href="#screen-S5">승인 (<span class="mono">1</span>)</a>
+              </div>
+            </div>
+          </div>
+
+          <div class="screen-footer-flow">
+            <span>연결 경로:</span>
+            <a class="jump-chip" href="#screen-S1">← S1 페어링 직후</a>
+            <a class="jump-chip" href="#screen-S2">→ S2 홈 적용</a>
+            <a class="jump-chip" href="#screen-S3">→ S3 첫 글/재검토</a>
+          </div>
+        </article>
+
+        <!-- ===================================================================
+             S5: 승인 대기함 · 최종 게시 모달 · 만료 재검증 · Uncertain (2-Step)
+             =================================================================== -->
+        <article class="screen-card" id="screen-S5" data-screen="S5" data-initial-mode="skeleton">
+          <div class="screen-meta-bar">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span class="screen-id">S5</span>
+              <span class="screen-name">승인 대기함 &amp; 외부 게시 최종 승인</span>
+            </div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              <span class="pol-tag">POL-PUB-01</span>
+              <span class="pol-tag">POL-PUB-02</span>
+              <span class="pol-tag">POL-PUB-04</span>
+              <span class="pol-tag">POL-SEC-02</span>
+            </div>
+          </div>
+          <div class="screen-tabs">
+            <button class="screen-tab active" type="button" data-s5-tab="inbox">승인 대기함</button>
+            <button class="screen-tab" type="button" data-s5-tab="modal">최종 게시 모달</button>
+            <button class="screen-tab" type="button" data-s5-tab="expired">만료 재검증</button>
+            <button class="screen-tab" type="button" data-s5-tab="uncertain">Uncertain 복구</button>
+          </div>
+
+          <div class="screen-body">
+            <div class="skeleton-stack state-initial-view">
+              <div class="badge">초기 (Initial) · pending_approvals &amp; PublishIntent 동기화 중 (승인 잠금)</div>
+              <div class="skel-lg"></div><div class="skel"></div>
+            </div>
+            <div class="state-empty-view">
+              <span class="badge">빈 상태 (Empty) · 대기 승인 및 미해결 Uncertain <span class="mono">0</span>건</span>
+              <strong>현재 확인이 필요한 승인 요청이 없습니다</strong>
+              <a class="btn btn-secondary btn-compact" href="#screen-S2">S2 홈으로 돌아가기</a>
+            </div>
+            <div class="state-banner state-loading-banner"><span class="status-info-txt">●</span><span><strong>Dispatching...</strong> 외부 채널 응답 대기 중 — 모든 승인 버튼 잠금(중복 클릭 방지).</span></div>
+            <div class="state-banner state-error-banner"><span class="dot-danger"></span><span><strong class="status-danger-txt">ApprovalMismatch / draft-read 불일치</strong> — 원고·카테고리·레시피 변경으로 기존 승인이 무효화되었습니다.</span></div>
+            <div class="state-banner state-offline-banner"><span class="dot-warn"></span><span><strong>오프라인</strong> — 모든 <code class="mono">blog_publish</code> 및 <code class="mono">browser_login</code> 승인 버튼이 즉시 잠깁니다.</span></div>
+
+            <div class="state-ready-content" style="display:flex;flex-direction:column;gap:12px;flex:1;">
+              <!-- Tab 1: Approval Inbox (General 10m + browser_login 1-time + Host Auth Help) -->
+              <div id="s5-panel-inbox" style="display:flex;flex-direction:column;gap:10px;">
+                <!-- Owner Host Auth Help Request Banner (POL-MEDIA-02 #3) -->
+                <div class="mock-banner owner-only-view" data-audit-auth-help="true">
+                  <span class="dot-danger" style="margin-top:4px;"></span>
+                  <div class="min-w-0 body-sm" style="flex:1;">
+                    <strong class="status-danger-txt">Mac 인증 도움 요청 (<code class="mono">author-a</code> · 네이버 2FA)</strong><br/>
+                    S6 원격 관전이 <code class="mono">PausedSensitive</code>로 보호 중입니다. Mac에서 인증을 완료한 뒤 재개하세요.
+                  </div>
+                  <a class="btn btn-primary btn-compact" href="#screen-S6">S6 인증 재개</a>
+                </div>
+
+                <!-- General Tool Card (10m TTL) -->
+                <div class="mock-panel" style="display:flex;flex-direction:column;gap:8px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+                    <span class="badge">Risk: Medium · 일반 도구 (Read 외부 경로)</span>
+                    <span class="mono caption">남은 TTL: 08:42 (10분)</span>
+                  </div>
+                  <div class="body-sm">선택한 PDF 원출처(<code class="mono">~/Documents/cafe-receipt.pdf</code>) 읽기 허용</div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button class="btn btn-primary btn-compact lock-on-loading lock-on-error lock-on-offline" type="button">1회 승인</button>
+                    <button class="btn btn-secondary btn-compact lock-on-loading lock-on-error lock-on-offline" type="button">세션 동안 승인</button>
+                    <button class="btn btn-danger-outline btn-compact lock-on-loading lock-on-offline" type="button">거절</button>
+                  </div>
+                </div>
+
+                <!-- browser_login Card (ALWAYS_ASK — NO ApproveForSession!) -->
+                <div class="mock-panel" data-audit-login-card="true" style="display:flex;flex-direction:column;gap:8px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+                    <span class="badge"><span class="dot-danger"></span> Risk: High · browser_login (1회성 전용)</span>
+                    <span class="mono caption">TTL: 09:15 (10분)</span>
+                  </div>
+                  <div class="body-sm">Origin 정확 일치: <code class="mono">https://nid.naver.com</code> · 계정 별칭 <code class="mono">author-a-naver</code> (비밀 미노출)</div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button class="btn btn-primary btn-compact fail-closed-publish lock-on-loading lock-on-error lock-on-offline" type="button">1회 로그인 승인</button>
+                    <button class="btn btn-danger-outline btn-compact lock-on-loading lock-on-offline" type="button">거절</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab 2: Final Publish Approval Modal (Non-dev summary + Progressive Disclosure + Category + Preview) -->
+              <div id="s5-panel-modal" class="hidden" data-audit-publish-modal="true" style="display:flex;flex-direction:column;gap:10px;">
+                <div class="mock-panel" style="display:flex;flex-direction:column;gap:8px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+                    <span class="badge"><span class="dot-danger"></span> 외부 게시 최종 승인 (1회성)</span>
+                    <span class="mono caption-strong">남은 TTL: 03:48:12 (4시간)</span>
+                  </div>
+                  <div style="font-size:16px;font-weight:600;">
+                    네이버 블로그(<code class="mono">내 맛집블로그</code>)에 <strong>전체 공개</strong>로 발행할까요?
+                  </div>
+                  <div class="caption">카테고리: <strong>성수동 카페</strong> · 태그: <code class="mono">#성수동 #로스터리 #핸드드립</code></div>
+                </div>
+
+                <!-- draft-read Read-Back Verification & Scrollable Preview (POL-PUB-01) -->
+                <div class="mock-banner">
+                  <span class="dot-ok" style="margin-top:5px;"></span>
+                  <div class="body-sm">
+                    <strong>blog_draft_read 재조회 <span class="mono">100%</span> 일치 확인</strong><br/>
+                    채널 서버에서 다시 읽은 제목·본문·캡션·카테고리·공개범위가 원고와 동일합니다.
+                  </div>
+                </div>
+                <div class="mock-panel body-sm" style="max-height:92px;overflow-y:auto;">
+                  <strong>[재조회 최종 본문 미리보기]</strong><br/>
+                  성수동 로스터리 <span class="mono">3</span>곳 방문 가이드 — 평일 <span class="mono">09:00~20:00</span> 운영, 핸드드립 <span class="mono">6,500</span>원. 첨부 사진 <span class="mono">3</span>장 및 출처 링크 정상 포함.
+                </div>
+
+                <!-- Progressive Disclosure Technical Details (Author collapsed / Owner expanded via JS) -->
+                <details class="mock-details" id="s5-tech-details">
+                  <summary><span>▸ 기술 상세 보기 (원고·승인 해시 · 레시피 버전)</span><span class="mono caption">POL-PUB-02</span></summary>
+                  <div class="details-body mono caption">
+                    <div>revision_id: rev_003 · content_sha256: 9a4f8b..c2</div>
+                    <div>action_hash: 7c1e..90 · account_alias: author-a-naver</div>
+                    <div>recipe_version: naver-blog v2.1 · visibility: public · category: 성수동 카페</div>
+                  </div>
+                </details>
+
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn btn-danger-outline btn-compact lock-on-loading lock-on-offline" type="button">거절 (사유)</button>
+                  <button class="btn btn-primary btn-compact fail-closed-publish lock-on-loading lock-on-error lock-on-offline" type="button" style="flex:1;">1회성 최종 발행 승인</button>
+                </div>
+              </div>
+
+              <!-- Tab 3: Expired Publish Card -> One-click Re-verify (POL-PUB-02 #3) -->
+              <div id="s5-panel-expired" class="hidden" data-audit-reverify="true" style="display:flex;flex-direction:column;gap:10px;">
+                <div class="mock-banner">
+                  <span class="dot-warn" style="margin-top:5px;"></span>
+                  <div class="body-sm">
+                    <strong>게시 승인 TTL 만료 (<code class="mono">DraftSaved</code> 상태 보존)</strong><br/>
+                    만료된 기존 <code class="mono">action_hash</code>는 재사용할 수 없습니다. 원격 임시글을 재조회해 새 승인을 발급받으세요.
+                  </div>
+                </div>
+                <div class="mock-panel">
+                  <div class="mock-row"><span>상태</span><span class="status-danger-txt mono">Resolution::Expired</span></div>
+                  <div class="mock-row"><span>보존된 임시저장</span><span class="mono">rev_003 · author-a-naver</span></div>
+                </div>
+                <button class="btn btn-primary btn-compact lock-on-loading lock-on-offline" type="button">Re-verify &amp; Reopen Approval (재조회 후 새 승인)</button>
+              </div>
+
+              <!-- Tab 4: Uncertain Recovery (Step 1 Evidence -> Unlocks Step 2, Re-publish Permanently Locked!) -->
+              <div id="s5-panel-uncertain" class="hidden" data-audit-uncertain="true" style="display:flex;flex-direction:column;gap:10px;">
+                <div class="mock-banner mock-banner-dark">
+                  <span class="dot-warn" style="margin-top:5px;"></span>
+                  <div class="body-sm">
+                    <strong>⚠ 결과 불명 (Uncertain) — 자동 재발행 영구 잠금</strong>
+                    <div class="caption text-on-dark-soft">응답 유실·중단 시 중복 발행을 막기 위해 재발행이 잠깁니다 (<code class="mono">POL-PUB-04</code>).</div>
+                  </div>
+                </div>
+
+                <div class="mock-panel" style="display:flex;flex-direction:column;gap:8px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;">
+                    <strong>Step <span class="mono">1</span> · 원격 증적 수집 (필수)</strong>
+                    <span class="badge mono" id="s5-evidence-badge">미수집</span>
+                  </div>
+                  <div id="s5-evidence-box" class="caption">원격 글 ID · <code class="mono">draft-read</code> · 스크린샷 증적을 먼저 조회해야 Step <span class="mono">2</span> 수동 확정이 열립니다.</div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button id="s5-collect-evidence-btn" class="btn btn-primary btn-compact lock-on-loading lock-on-offline" type="button" style="flex:1;">원격 글 ID · draft-read · 스크린샷 조회</button>
+                    <button class="btn btn-primary btn-compact" type="button" disabled aria-disabled="true" data-audit-uncertain-lock="true">재발행 영구 잠김</button>
+                  </div>
+                </div>
+
+                <div class="mock-panel" style="display:flex;flex-direction:column;gap:8px;">
+                  <strong>Step <span class="mono">2</span> · 사용자 수동 확인 (증적 확인 후 활성)</strong>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button id="s5-confirm-pub-btn" class="btn btn-secondary btn-compact s5-step2-btn lock-on-offline" type="button" disabled aria-disabled="true" style="flex:1;">이미 올라가 있어요 (완료)</button>
+                    <button id="s5-return-draft-btn" class="btn btn-outline btn-compact s5-step2-btn lock-on-offline" type="button" disabled aria-disabled="true">안 올라갔어요 (임시저장으로 복귀)</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="mobile-tabbar" aria-label="모바일 하단 4탭">
+                <a class="mobile-tab-link" href="#screen-S2">홈</a>
+                <a class="mobile-tab-link" href="#screen-S3">대화·원고</a>
+                <a class="mobile-tab-link" href="#screen-S4">평가서</a>
+                <a class="mobile-tab-link active-tab" href="#screen-S5">승인 (S5)</a>
+              </div>
+            </div>
+          </div>
+
+          <div class="screen-footer-flow">
+            <span>연결 경로:</span>
+            <a class="jump-chip" href="#screen-S3">← S3 수정·재작성</a>
+            <a class="jump-chip" href="#screen-S6">→ S6 브라우저/인증 재개</a>
+            <a class="jump-chip" href="#screen-S2">→ S2 완료 복귀</a>
+            <a class="jump-chip" href="#screen-S1">폐기 → S1</a>
+          </div>
+        </article>
+
+        <!-- ===================================================================
+             S6: 실시간 브라우저 관전 (Actionable Initial + PausedSensitive Escalation)
+             =================================================================== -->
+        <article class="screen-card" id="screen-S6" data-screen="S6" data-initial-mode="actionable">
+          <div class="screen-meta-bar">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span class="screen-id">S6</span>
+              <span class="screen-name">실시간 브라우저 관전 (WebRTC)</span>
+            </div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              <span class="pol-tag">POL-MEDIA-01</span>
+              <span class="pol-tag">POL-MEDIA-02</span>
+              <span class="pol-tag">POL-MEDIA-03</span>
+            </div>
+          </div>
+          <div class="screen-tabs">
+            <button class="screen-tab active" type="button" data-s6-mode="streaming">Streaming (1단계)</button>
+            <button class="screen-tab" type="button" data-s6-mode="sensitive">PausedSensitive (인증도움)</button>
+            <button class="screen-tab" type="button" data-s6-mode="fallback">PreviewFallback</button>
+            <button class="screen-tab" type="button" data-s6-mode="phase2">Phase 2 Lease</button>
+          </div>
+
+          <div class="screen-body">
+            <!-- Actionable Initial (MediaState::Idle — UI_SPEC S6 상태표 준수) -->
+            <div class="state-initial-action-view">
+              <div class="badge"><span class="dot-ok"></span> 초기 (Initial · MediaState::Idle)</div>
+              <div class="mock-panel" style="display:flex;flex-direction:column;gap:10px;">
+                <strong>격리된 단일 작업 탭 실시간 관전</strong>
+                <div class="body-sm" style="color:var(--text-secondary);">
+                  Ego 브라우저의 본인 작업 탭 <span class="mono">1</span>개만 DTLS-SRTP로 수신합니다(전체 데스크톱 캡처 금지).<br/>
+                  예상 데이터 사용량: <span class="mono">1 Mbps</span> 기준 시간당 약 <span class="mono">450 MB</span>.
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn btn-primary btn-compact" type="button">관전 시작 (StartBrowserView)</button>
+                  <a class="btn btn-outline btn-compact" href="#screen-S3">S3로 돌아가기</a>
+                </div>
+              </div>
+            </div>
+
+            <div class="state-empty-view">
+              <span class="badge">빈 상태 (Empty) · 열린 Ego 작업 탭 <span class="mono">0</span>개</span>
+              <strong>현재 실행 중인 브라우저 작업 탭이 없습니다</strong>
+              <a class="btn btn-secondary btn-compact" href="#screen-S3">S3 대화로 돌아가기</a>
+            </div>
+            <div class="state-banner state-loading-banner"><span class="status-info-txt">●</span><span><strong>MediaState::Negotiating</strong> — Noise 제어 채널 SDP/ICE 협상 및 단기 TURN 발급 중...</span></div>
+            <div class="state-banner state-error-banner"><span class="dot-danger"></span><span><strong class="status-danger-txt">MediaState::Failed / Revoked</strong> — 단일 탭 격리 불가 시 전체 화면 대체 송출 금지.</span></div>
+            <div class="state-banner state-offline-banner"><span class="dot-warn"></span><span><strong>네트워크 변경 감지</strong> — bounded ICE 재협상 중. 스트림 단절은 절대 발행 명령을 재실행하지 않습니다.</span></div>
+
+            <div class="state-ready-content" style="display:flex;flex-direction:column;gap:10px;flex:1;">
+              <!-- Session Expiry Pre-Warning + Telemetry -->
+              <div class="mock-banner body-sm">
+                <span class="dot-warn" style="margin-top:4px;"></span>
+                <span>세션 만료 사전 안내: <code class="mono">author-a-naver</code> 쿠키 만료 임박 — 작업 전 Mac Host 갱신 권장 (<code class="mono">POL-MEDIA-02</code> #2)</span>
+              </div>
+
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+                <span class="badge" id="s6-state-badge"><span class="dot-ok"></span> Streaming · 수신 전용</span>
+                <span class="mono caption" id="s6-stats">ICE Direct · 720p 12fps · 180ms · 14.2MB</span>
+              </div>
+
+              <!-- Video / Preview Canvas -->
+              <div class="media-stage">
+                <div style="display:flex;justify-content:space-between;font-size:12px;" class="text-on-dark-soft">
+                  <span class="mono">ego-tab #1 · https://editor.blog.naver.com</span>
+                  <span class="mono">프레임→AI 호출: 0회</span>
+                </div>
+                <div style="text-align:center;padding:8px;">
+                  <div style="font-size:16px;font-weight:600;">네이버 스마트에디터 임시저장 진행 중</div>
+                  <div class="caption text-on-dark-soft" style="margin-top:4px;">격리된 단일 작업 탭만 캡처 (전체 데스크톱 송출 금지)</div>
+                </div>
+                <div style="font-size:12px;display:flex;justify-content:space-between;" class="text-on-dark-soft">
+                  <span>전용 프로필: <code class="mono">author-a / author-a-naver</code></span>
+                  <span class="mono">DTLS-SRTP E2E</span>
+                </div>
+
+                <!-- Mandatory PausedSensitive Overlay with Role-Aware Escalation (POL-MEDIA-02 #3!) -->
+                <div id="s6-sensitive-overlay" class="sensitive-overlay hidden" data-audit-sensitive-mask="true">
+                  <strong style="font-size:16px;">🔒 민감한 인증 화면 보호 중 (PausedSensitive)</strong>
+                  <div class="body-sm text-on-dark-soft" style="max-width:400px;">
+                    로그인·2FA·OTP·결제 화면은 영상 송출·녹화·AI 관측·원격 제어가 즉시 차단됩니다.
+                  </div>
+                  <!-- Author Mode: Escalate to Owner Host Auth Help -->
+                  <div class="author-only-view" style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-top:4px;">
+                    <button id="s6-ask-owner-btn" class="btn btn-primary btn-compact lock-on-offline" type="button">Owner에게 Mac 인증 도움 요청하기</button>
+                  </div>
+                  <div id="s6-help-sent-msg" class="caption text-on-dark-soft hidden">✓ Owner에게 Mac 인증 도움 요청을 보냈습니다 (S2/S5 알림 전달 · 대기 중)</div>
+                  <!-- Owner Mode: Resume after Mac Host Auth -->
+                  <div class="owner-only-view" style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-top:4px;">
+                    <button id="s6-owner-resume-btn" class="btn btn-primary btn-compact lock-on-offline" type="button">Mac에서 인증 완료 · 작업 재개</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Remote Media / Lease Controls (Hidden during PausedSensitive!) -->
+              <div id="s6-remote-controls" style="display:flex;flex-direction:column;gap:8px;">
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn btn-secondary btn-compact" type="button">일시정지</button>
+                  <button class="btn btn-secondary btn-compact" type="button">Preview 강등</button>
+                </div>
+                <div id="s6-phase2-slot" class="mock-panel hidden body-sm">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <div>
+                      <strong>Phase <span class="mono">2</span> 원격 Handoff 예약 슬롯</strong> <span class="badge mono">Feature-Flag OFF</span><br/>
+                      <span class="caption">배타적 <code class="mono">BrowserLease</code> · AI 제어 중 · <code class="mono">generation #4</code></span>
+                    </div>
+                    <button class="btn btn-primary btn-compact" type="button" disabled aria-disabled="true">제어권 인계 요청</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Always-Visible Escape Bar (Never trapped even during PausedSensitive!) -->
+              <div id="s6-escape-bar" style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:auto;">
+                <a class="btn btn-outline btn-compact" href="#screen-S3">관전 종료 (→ S3)</a>
+                <a class="btn btn-secondary btn-compact" href="#screen-S5">S5 승인·인증 상태</a>
+              </div>
+            </div>
+          </div>
+
+          <div class="screen-footer-flow">
+            <span>연결 경로:</span>
+            <a class="jump-chip" href="#screen-S3">← S3 대화 복귀</a>
+            <a class="jump-chip" href="#screen-S5">→ S5 인증도움/승인</a>
+            <a class="jump-chip" href="#screen-S1">Revoked → S1 재페어링</a>
+          </div>
+        </article>
+
+        <!-- ===================================================================
+             S7: 운영자(Owner) 관리 콘솔 (Full 6 Tabs + Strict Author Isolation!)
+             =================================================================== -->
+        <article class="screen-card wide" id="screen-S7" data-screen="S7" data-initial-mode="skeleton">
+          <div class="screen-meta-bar">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span class="screen-id">S7</span>
+              <span class="screen-name">운영자(Owner) 관리 콘솔 (Mac Desktop GPUI · 6탭)</span>
+            </div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              <span class="badge">Owner 전용 쓰기</span>
+              <span class="pol-tag">POL-AUTH-01</span>
+              <span class="pol-tag">POL-DATA-01/05</span>
+              <span class="pol-tag">POL-PUB-02/05</span>
+              <span class="pol-tag">POL-BUDGET-03/05</span>
+            </div>
+          </div>
+          <div class="screen-tabs owner-only-view">
+            <button class="screen-tab active" type="button" data-s7-tab="devices">1. 기기·QR</button>
+            <button class="screen-tab" type="button" data-s7-tab="accounts">2. 계정 금고</button>
+            <button class="screen-tab" type="button" data-s7-tab="skills">3. 스킬·PbD 레시피</button>
+            <button class="screen-tab" type="button" data-s7-tab="models">4. 모델·예산·TTL</button>
+            <button class="screen-tab" type="button" data-s7-tab="workflows">5. 워크플로</button>
+            <button class="screen-tab" type="button" data-s7-tab="audit">6. 통계·감사로그</button>
+          </div>
+
+          <div class="screen-body" style="min-height:320px;">
+            <div class="skeleton-stack state-initial-view">
+              <div class="badge">초기 (Initial) · RefreshAdmin(Devices|Skills|Accounts|Stats) 자동 발행</div>
+              <div class="skel-lg"></div>
+            </div>
+            <div class="state-empty-view">
+              <span class="badge">빈 상태 (Empty) · 페어링 기기·계정 <span class="mono">0</span>건</span>
+              <strong>지인 기기를 초대하거나 테스트 계정을 금고에 등록하세요</strong>
+              <button class="btn btn-primary btn-compact owner-only-write" type="button">+ 1회용 초대 QR 생성</button>
+            </div>
+            <div class="state-banner state-loading-banner"><span class="status-info-txt">●</span><span>관리 요청 처리 중 — 계정 저장 시 비밀번호 필드는 전송 직후 메모리에서 소거됩니다.</span></div>
+            <div class="state-banner state-error-banner"><span class="dot-danger"></span><span><strong class="status-danger-txt">UnauthorizedOwnerOnly / SHA-256 변조 스킬 차단</strong> — Keychain 오류 시 기존 키 덮어쓰기 금지(ADR-020).</span></div>
+            <div class="state-banner state-offline-banner"><span class="dot-warn"></span><span><strong>Mac Host 데몬 연결 대기 중</strong> — 모든 관리 쓰기·폐기·설치·취소 버튼이 잠깁니다.</span></div>
+
+            <!-- Strict Author Read-Only Scoped View (ZERO cross-author leakage, ZERO Owner QR, ZERO raw USD!) -->
+            <div class="state-ready-content author-only-view" style="display:flex;flex-direction:column;gap:12px;">
+              <div class="mock-banner author-blocked-notice" data-audit-owner-guard="true">
+                <span class="dot-danger" style="margin-top:4px;"></span>
+                <div class="body-sm">
+                  <strong class="status-danger-txt">지인 Author(Role::Device) 접근 제한 (POL-AUTH-01 · POL-DATA-01)</strong> —
+                  타 저자 기기·예산, Owner 초대 QR, 테스트 계정, 공용 레시피 승격, 원시 USD 원장은 <strong>완전 숨김 및 Host 거부</strong>됩니다.
+                  <em>(상단 바에서 "운영자 Owner (Mac)"로 전환하면 6탭 전체 콘솔을 볼 수 있습니다.)</em>
+                </div>
+              </div>
+              <div class="s7-grid">
+                <div class="mock-panel">
+                  <strong>내 허용 계정 별칭 (읽기 전용 · <code class="mono">author-a</code>)</strong>
+                  <div class="mock-row"><span class="mono">author-a-naver</span><span class="badge">네이버 블로그 · 격리 프로필</span></div>
+                </div>
+                <div class="mock-panel">
+                  <strong>활성 스킬 요약 (읽기 전용)</strong>
+                  <div class="mock-row"><span class="mono">naver-blog v2.1</span><span class="badge">검증됨 · 읽기 전용</span></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Owner-Only Full 6-Tab Console -->
+            <div class="state-ready-content owner-only-view" style="display:flex;flex-direction:column;gap:12px;">
+              <!-- S7 Tab 1: Devices & Static High-Contrast QR -->
+              <div id="s7-panel-devices" class="s7-grid">
+                <div class="mock-panel">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+                    <strong>페어링 기기 목록 (<code class="mono">author_id</code> 바인딩)</strong>
+                    <button class="btn btn-primary btn-compact owner-only-write lock-on-loading lock-on-offline" type="button">+ 기기 추가 (<span class="mono">5분</span> QR)</button>
+                  </div>
+                  <div class="mock-row">
+                    <div><strong>민수의 iPhone <span class="mono">16</span></strong> <span class="badge mono">author-a</span><div class="caption">PAO Relay (Noise IK) · 연결됨</div></div>
+                    <button class="btn btn-danger-outline btn-compact owner-only-write lock-on-loading lock-on-offline" type="button">폐기</button>
+                  </div>
+                  <div class="mock-row">
+                    <div><strong>지현의 Galaxy S<span class="mono">25</span></strong> <span class="badge mono">author-b</span><div class="caption">Android Keystore · 오프라인</div></div>
+                    <button class="btn btn-danger-outline btn-compact owner-only-write lock-on-loading lock-on-offline" type="button">폐기</button>
+                  </div>
+                </div>
+                <div class="mock-panel" style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;">
+                  <div class="qr-static-safe" data-audit-qr-safe="true" aria-label="고대비 페어링 QR 코드 영역">
+                    <div class="qr-grid" aria-hidden="true"></div>
+                    <div class="mono" style="font-size:11px;">05:00 · 1회용 Quiet Zone</div>
+                  </div>
+                  <div style="flex:1;min-width:180px;" class="body-sm">
+                    <strong>지인 <span class="mono">1</span>분 QR 초대 (ADR-<span class="mono">023</span>)</strong>
+                    <p class="caption" style="margin:4px 0 10px;">다크 모드에서도 카메라 인식률을 보장하기 위해 QR 영역만 정적 고대비 흰 배경을 유지합니다.</p>
+                    <button class="btn btn-secondary btn-compact owner-only-write lock-on-offline" type="button">초대 JSON 복사</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- S7 Tab 2: Vault Accounts + Masked Input Form + Per-(author, alias) Ego Profile -->
+              <div id="s7-panel-accounts" class="hidden s7-grid">
+                <div class="mock-panel">
+                  <strong>계정 금고 메타데이터 (<code class="mono">vault.enc</code> · 비밀 미노출)</strong>
+                  <div class="mock-row" style="margin-top:6px;">
+                    <div><strong class="mono">author-a-naver</strong> <span class="badge">운영 · author-a</span><div class="caption">Origin: <code class="mono">https://blog.naver.com</code> · 전용 Ego 프로필 격리(POL-DATA-05)</div></div>
+                    <button class="btn btn-danger-outline btn-compact owner-only-write lock-on-loading lock-on-offline" type="button">삭제</button>
+                  </div>
+                  <div class="mock-row">
+                    <div><strong class="mono">qa-naver-sandbox</strong> <span class="badge">테스트 전용</span><div class="caption">PbD 시연 · Holdout 재생 전용 프로필 (운영 분리)</div></div>
+                    <button class="btn btn-secondary btn-compact owner-only-write lock-on-loading lock-on-offline" type="button">수정</button>
+                  </div>
+                </div>
+                <div class="mock-panel" style="display:flex;flex-direction:column;gap:8px;">
+                  <strong>계정 추가/수정 폼 (비밀번호 복사 차단)</strong>
+                  <input class="mock-input mono" type="text" value="https://blog.naver.com" aria-label="allowed_origins 정확 Origin" />
+                  <input class="mock-input no-copy-secret" type="password" value="••••••••••••" aria-label="비밀번호 (마스킹·비우면 유지)" />
+                  <button class="btn btn-primary btn-compact owner-only-write lock-on-loading lock-on-offline" type="button">금고에 암호화 저장</button>
+                </div>
+              </div>
+
+              <!-- S7 Tab 3: Skills, PbD Test-Account Whitelist & Holdout Promotion -->
+              <div id="s7-panel-skills" class="hidden s7-grid">
+                <div class="mock-panel" style="display:flex;flex-direction:column;gap:8px;">
+                  <strong>버전 고정 채널 레시피 &amp; PbD 시연 (테스트 계정 한정)</strong>
+                  <div class="mock-row">
+                    <div><strong class="mono">naver-blog v2.1</strong> <span class="badge"><span class="dot-ok"></span> Holdout PASS</span><div class="caption">Ctrl+A 금지 · CAPTCHA/2FA 감지 시 자동 우회 금지 → Handoff</div></div>
+                    <button class="btn btn-secondary btn-compact owner-only-write lock-on-loading lock-on-offline" type="button">v2.0 롤백</button>
+                  </div>
+                  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                    <select class="mock-input" aria-label="PbD 테스트 계정 선택" style="flex:1;min-width:200px;">
+                      <option value="qa-naver-sandbox">qa-naver-sandbox (허용: 테스트 전용)</option>
+                      <option value="author-a-naver" disabled>author-a-naver (차단: 운영 계정 PbD 금지)</option>
+                    </select>
+                    <button class="btn btn-primary btn-compact owner-only-write lock-on-loading lock-on-offline" type="button">PbD 시연 시작</button>
+                  </div>
+                </div>
+                <div class="mock-panel">
+                  <strong>공용 성찰 후보 승격 큐 (Candidate-Only)</strong>
+                  <div class="mock-row" style="margin-top:6px;">
+                    <div class="body-sm"><strong>후보 #<span class="mono">19</span></strong> · <code class="mono">SiteMemory</code> 선택자 보강<div class="caption"><span class="dot-ok"></span> Holdout 통과 · Idle LLM <span class="mono">0</span>회</div></div>
+                    <button class="btn btn-primary btn-compact owner-only-write lock-on-loading lock-on-offline" type="button">승격</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- S7 Tab 4: Multi-Provider, PublishIntent TTL (2~24h), Escalation & Loop Guard -->
+              <div id="s7-panel-models" class="hidden s7-grid">
+                <div class="mock-panel">
+                  <strong>Provider · 역할별 라우팅 · 승격 상한 (<code class="mono">max_escalations</code>)</strong>
+                  <div class="mock-row"><span>Claude Code CLI · <code class="mono">blog-writer</code></span><span class="mono caption">Balanced · 승격 ≤ 1 · unknown (CLI)</span></div>
+                  <div class="mock-row"><span>Antigravity CLI (<code class="mono">agy</code>)</span><span class="badge mono">ACP Spike 대기 · unknown (CLI)</span></div>
+                  <div class="mock-row"><span>Direct API (Hard-Cap / 외부 전송 제어)</span><span class="mono caption">비공개 원고 로컬/허용 API 한정</span></div>
+                  <div class="mock-row"><span>루프 <code class="mono">fingerprint</code> 감시</span><span class="badge"><span class="dot-ok"></span> 정상 (동일 실패 <span class="mono">0/2</span>)</span></div>
+                </div>
+                <div class="mock-panel" style="display:flex;flex-direction:column;gap:8px;">
+                  <strong>Root 예산 원장 (일/월) &amp; <code class="mono">PublishIntent</code> TTL</strong>
+                  <div class="mock-row"><span><code class="mono">author-a</code> 일 / 월 한도</span><span class="mono">$1.85 / $10 · $14 / $100</span></div>
+                  <div class="mock-row"><span><code class="mono">author-b</code> 일 / 월 한도</span><span class="mono">$0.00 / $5 · $0 / $50</span></div>
+                  <div class="mock-row">
+                    <span>게시 승인 분리 TTL (POL-PUB-02 #2)</span>
+                    <select class="mock-input mono" aria-label="PublishIntent TTL 설정" style="width:auto;min-height:44px;padding:6px 12px;font-size:14px;">
+                      <option>2시간</option><option selected>4시간 (기본)</option><option>12시간</option><option>24시간</option>
+                    </select>
+                  </div>
+                  <div class="mock-row"><span>Idle 백그라운드 LLM 호출</span><span class="mono">0회 (불변)</span></div>
+                </div>
+              </div>
+
+              <!-- S7 Tab 5: Workflows (Restored AdminTab::Workflows!) -->
+              <div id="s7-panel-workflows" class="hidden s7-grid">
+                <div class="mock-panel">
+                  <strong>실행 중 / 완료 워크플로 (<code class="mono">WorkflowView</code>)</strong>
+                  <div class="mock-row" style="margin-top:6px;">
+                    <div><strong>성수동 로스터리 <span class="mono">4</span>역할 파이프라인</strong><div class="caption">진척 <span class="mono">3/4</span> 단계 · <code class="mono">StepState::Running</code> (<code class="mono">blog-evaluator</code>)</div></div>
+                    <button class="btn btn-danger-outline btn-compact owner-only-write lock-on-loading lock-on-offline" type="button">취소</button>
+                  </div>
+                  <div class="mock-row">
+                    <div><strong>제주 동쪽 <span class="mono">2</span>박<span class="mono">3</span>일 임시저장</strong><div class="caption">진척 <span class="mono">4/4</span> 단계 · <code class="mono">StepState::Done</code></div></div>
+                    <span class="badge mono">Done</span>
+                  </div>
+                </div>
+                <div class="mock-panel body-sm">
+                  <strong>DAG · Worktree 한도 (POL-AUTH-05)</strong>
+                  <p class="caption" style="margin:6px 0;">최대 <span class="mono">20</span>단계, 병렬 <span class="mono">1..=4</span>, <code class="mono">ParallelFanOut</code>은 격리 worktree와 후보 <span class="mono">2..=3</span> 및 명시 예산 없이는 차단됩니다.</p>
+                </div>
+              </div>
+
+              <!-- S7 Tab 6: Stats & Audit Log -->
+              <div id="s7-panel-audit" class="hidden s7-grid">
+                <div class="mock-panel">
+                  <strong>최근 감사 로그 (최대 <span class="mono">500</span>건 · 비밀 스크럽 보장)</strong>
+                  <div class="mock-row"><span class="mono caption">00:02:14 PolicyDecision</span><span class="status-danger-txt mono caption">DENY (blog-writer → browser_goto)</span></div>
+                  <div class="mock-row"><span class="mono caption">00:01:48 PublishIntent</span><span class="mono caption"><span class="dot-ok"></span> ReadyForApproval (7c1e..90)</span></div>
+                </div>
+                <div class="mock-panel">
+                  <strong>통계 KPI (실측 이벤트 기반 · POL-EVAL-05)</strong>
+                  <div class="mock-row"><span>정책 차단 / 승인 거절</span><span class="mono">4건 / 1건</span></div>
+                  <div class="mock-row"><span>실기기 TURN 지연 · Android Keystore</span><span class="badge">미측정 (Unmeasured)</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="screen-footer-flow">
+            <span>연결 경로:</span>
+            <a class="jump-chip" href="#screen-S1">QR 발급 → S1</a>
+            <a class="jump-chip" href="#screen-S2">→ S2 전체 세션</a>
+            <a class="jump-chip" href="#screen-S5">→ S5 승인 감사</a>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- =========================================================================
+       BAND 4 (SOFT GRAY): REAL CONTINUOUS CHECKER & ADVERSARIAL REVIEW LEDGER
+       ========================================================================= -->
+  <section class="band-soft section-scroll" id="audit">
+    <div class="container">
+      <div class="section-eyebrow">Section 4 · Continuous Automated Checker &amp; Adversarial Review</div>
+      <h2 class="display-title">빈곳 상시 체커 &amp; 적대적 리뷰 실측 대시보드</h2>
+      <p class="section-desc">
+        페이지 로드와 모든 테마·역할·상태 전환마다 <strong>BFS 그래프 도달성, DOM 링크↔플로우 정합성, 실제 가시성(<code class="mono">getClientRects</code>) 기반 RBAC 격리, 버튼 <code class="mono">disabled</code> 잠금, 전수 <code class="mono">DESIGN.md</code> 규율</strong>을 실시간 실측합니다.
+      </p>
+
+      <div class="audit-grid">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;gap:8px;flex-wrap:wrap;">
+            <h3 style="margin:0;font-size:18px;font-weight:600;">실시간 DOM·플로우·정책 자동 체커</h3>
+            <button class="btn btn-secondary btn-compact" id="rerunAuditBtn" type="button">지금 재검사</button>
+          </div>
+          <ul class="check-list" id="liveAuditList"></ul>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 16px;font-size:18px;font-weight:600;">적대적 리뷰 Round <span class="mono">1</span> (20건 적발 → 전수 보완)</h3>
+          <ul class="check-list" id="adversarialLedger">
+            <li class="check-item"><span class="check-badge mono">B1</span><div class="min-w-0"><strong>S6 <code class="mono">PausedSensitive</code> 원격 막다른 길 해소</strong><div class="caption">Author `[Owner에게 Mac 인증 도움 요청]` · Owner `[인증 완료·재개]` · S2/S5 지원 배너 · 상시 탈출 바 추가 (`POL-MEDIA-02` #3)</div></div></li>
+            <li class="check-item"><span class="check-badge mono">B2</span><div class="min-w-0"><strong>Author 모드 타 저자 데이터·QR·USD 완전 격리</strong><div class="caption">S7 `author-b`·QR·테스트 계정·감사로그를 `.owner-only-view`로 격리하고 S2에 친화적 쿼터 바 분리 (`POL-DATA-01`)</div></div></li>
+            <li class="check-item"><span class="check-badge mono">B3</span><div class="min-w-0"><strong>전역 상태 Fail-Closed 버튼 잠금 &amp; `Uncertain` 2단계 게이트</strong><div class="caption">`loading`/`error`/`offline` 시 쓰기·발행 버튼 실제 `disabled` 동기화 및 `Uncertain` Step 1 증적 수집 후 Step 2 해제 (`POL-PUB-04`)</div></div></li>
+            <li class="check-item"><span class="check-badge mono">B4</span><div class="min-w-0"><strong>상시 체커 허점 제거 (BFS·DOM 대조·`getClientRects`·전수 검사)</strong><div class="caption">동적 엣지 카운트, DOM `.jump-chip`↔`FLOW_EDGES` 대조, 전 버튼 `44px`/상태색/인라인 hex `0`건 실측</div></div></li>
+            <li class="check-item"><span class="check-badge mono">H1~H9</span><div class="min-w-0"><strong>High 9건 전수 반영</strong><div class="caption">S1/S6 Actionable Initial, S5 4탭(일반 10분·`browser_login`·카테고리·재조회 미리보기·점진 공개), S4 3경로+경로 A+3문항 A/B, S3 `sensitive_leak` 불투명 마스크+`revise`+IME `<textarea>`, S7 6탭+TTL 2~24h, 터치 44px, 인라인 hex 제거, WCAG AA 대비 보강</div></div></li>
+            <li class="check-item"><span class="check-badge mono">M1~L2</span><div class="min-w-0"><strong>Medium 5 · Low 2 전수 반영</strong><div class="caption">Full-bleed 96px 밴드 리듬, `1200px` 컨테이너, Display 400·Body 16px·Mono 수치, S1 접힘 Tailscale+복사 차단, S2~S5 공용 하단 4탭, PbD 테스트 화이트리스트, `Reduce Motion` 가드</div></div></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+  /* =========================================================================
+     1. Canonical Flow Graph (Synced 1:1 with DOM .jump-chip navigation)
+     ========================================================================= */
+  const FLOW_NODES = [
+    { id: 'S1', title: '지인 온보딩 & QR', role: 'Author / Device' },
+    { id: 'S4', title: 'AuthorRubric 평가서', role: 'Author (본인 격리)' },
+    { id: 'S2', title: '홈 · 글 진행 대시보드', role: 'Author / Owner' },
+    { id: 'S3', title: '대화 & 원고 검토', role: 'Author / Owner' },
+    { id: 'S6', title: '실시간 WebRTC 관전', role: 'Author / Owner' },
+    { id: 'S5', title: '승인함 & 최종 게시', role: 'Author / Owner' },
+    { id: 'S7', title: 'Owner 운영 콘솔', role: 'Owner 전용 (Mac)' },
+  ];
+
+  const FLOW_EDGES = [
+    { from: 'S7', to: 'S1', label: '1회용 QR 초대 발급 (5분 TTL)', guard: 'POL-AUTH-01 · Role::Owner 전용' },
+    { from: 'S1', to: 'S4', label: '신규 저자 페어링 완료 → 평가서 3경로 시작', guard: 'POL-DATA-02 · KeyStore 저장 후 pair_code 파기' },
+    { from: 'S1', to: 'S2', label: '기존 저자 페어링 완료 → 홈 진입', guard: 'POL-SCOPE-03 · Noise IK + Welcome' },
+    { from: 'S1', to: 'S7', label: 'Owner QR 발급원 참조 (Mac 콘솔)', guard: 'POL-AUTH-01 · Owner 전용' },
+    { from: 'S4', to: 'S1', label: '온보딩 직후 이전 단계 참조', guard: 'POL-SCOPE-03' },
+    { from: 'S4', to: 'S2', label: 'AuthorRubric vN 승인 확정 → 홈 적용', guard: 'POL-DATA-02 · 실행 중 버전 고정' },
+    { from: 'S4', to: 'S3', label: '기본 기준 첫 글 바로 시작 / 철회 후 원고 재검토', guard: 'POL-DATA-03 · StartWithBaseline' },
+    { from: 'S2', to: 'S3', label: '글 파이프라인 열기 / 첫 글 지시', guard: 'POL-DATA-01 · author_id 격리' },
+    { from: 'S2', to: 'S4', label: '내 평가서 확인·편집', guard: 'POL-DATA-01' },
+    { from: 'S2', to: 'S5', label: '승인 대기 / Uncertain / 인증 도움 긴급 배너', guard: 'POL-PUB-04 · POL-MEDIA-02 #3' },
+    { from: 'S2', to: 'S6', label: '진행 중인 편집 탭 실시간 관전', guard: 'POL-MEDIA-01 · 단일 작업 탭 1개' },
+    { from: 'S2', to: 'S7', label: 'Owner 관리 콘솔 진입 (Mac 전용)', guard: 'POL-AUTH-01 · Device 쓰기 차단' },
+    { from: 'S2', to: 'S1', label: '기기 폐기(Revoked) 시 재페어링 강제', guard: 'POL-SEC-04 · 3초 내 종료' },
+    { from: 'S3', to: 'S3', label: '사실성 Fail(비보상) / Revise → 재작성 루프', guard: 'POL-EVAL-01 · 구 EvalReport 무효화' },
+    { from: 'S3', to: 'S2', label: '세션 목록 복귀', guard: 'AppSection 전환' },
+    { from: 'S3', to: 'S4', label: '적용 중인 AuthorRubric 확인', guard: 'POL-DATA-02' },
+    { from: 'S3', to: 'S6', label: 'channel-editor 임시저장 실시간 관전', guard: 'POL-DATA-05 · 전용 Ego 프로필' },
+    { from: 'S3', to: 'S5', label: 'factuality.gate == pass → draft-save/read → 승인', guard: 'POL-PUB-01 · SHA-256 인계' },
+    { from: 'S6', to: 'S3', label: '관전 종료 (PausedSensitive 포함 상시 탈출)', guard: 'POL-MEDIA-03' },
+    { from: 'S6', to: 'S5', label: 'PausedSensitive → Owner Mac 인증 도움 요청 / 승인 확인', guard: 'POL-MEDIA-02 #3 · 원격 막다른 길 해소' },
+    { from: 'S6', to: 'S1', label: '기기 폐기(MediaState::Revoked) → 재페어링', guard: 'POL-SEC-04' },
+    { from: 'S5', to: 'S5', label: 'TTL 만료 → [Re-verify & Reopen] / Uncertain 2단계 확인', guard: 'POL-PUB-02 #3 · POL-PUB-04' },
+    { from: 'S5', to: 'S6', label: 'Owner Mac 인증 완료 → 작업·관전 재개', guard: 'POL-MEDIA-02 #3' },
+    { from: 'S5', to: 'S2', label: 'Confirmed / 거절 완료 → 홈 복귀', guard: 'POL-PUB-02 · 1회 소비' },
+    { from: 'S5', to: 'S3', label: 'draft-read 불일치·거절 → 원고 수정 복귀', guard: 'POL-PUB-01 · Fail-Closed' },
+    { from: 'S5', to: 'S1', label: '기기 폐기 시 미사용 승인 무효화 → 재페어링', guard: 'POL-SEC-04' },
+    { from: 'S7', to: 'S2', label: '운영 점검 후 전체 세션 대시보드 복귀', guard: 'POL-AUTH-01' },
+    { from: 'S7', to: 'S5', label: '승인·감사 이력 대조', guard: 'POL-AUTH-01' },
+  ];
+
+  let selectedFlowId = 'S6';
+  let uncertainEvidenceCollected = false;
+
+  function renderFlowMap() {
+    document.getElementById('heroEdgeCount').textContent = `${FLOW_EDGES.length} Edges`;
+    const lanes = document.getElementById('flowLanes');
+    const panel = document.getElementById('flowEdgesPanel');
+    const outTargets = new Set(FLOW_EDGES.filter(e => e.from === selectedFlowId && e.to !== selectedFlowId).map(e => e.to));
+    const inSources = new Set(FLOW_EDGES.filter(e => e.to === selectedFlowId && e.from !== selectedFlowId).map(e => e.from));
+
+    lanes.innerHTML = FLOW_NODES.map(n => {
+      const cls = ['flow-node'];
+      if (n.id === selectedFlowId) cls.push('selected');
+      else if (outTargets.has(n.id)) cls.push('highlight-out');
+      else if (inSources.has(n.id)) cls.push('highlight-in');
+      const inCnt = FLOW_EDGES.filter(e => e.to === n.id && e.from !== n.id).length;
+      const outCnt = FLOW_EDGES.filter(e => e.from === n.id && e.to !== n.id).length;
+      return `
+        <button class="${cls.join(' ')}" type="button" data-flow-select="${n.id}" role="listitem">
+          <span class="flow-node-id">${n.id} · IN ${inCnt} / OUT ${outCnt}</span>
+          <span class="flow-node-title">${n.title}</span>
+          <span class="flow-node-role">${n.role}</span>
+        </button>`;
+    }).join('');
+
+    const related = FLOW_EDGES.filter(e => e.from === selectedFlowId || e.to === selectedFlowId);
+    panel.innerHTML = related.map(e => {
+      const dir = e.from === selectedFlowId ? (e.to === selectedFlowId ? '자기 루프' : '진출 →') : '← 진입';
+      return `
+        <div class="edge-item">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span class="mono" style="font-weight:600;">${e.from} → ${e.to}</span>
+            <span class="badge">${dir}</span>
+          </div>
+          <div>${e.label}</div>
+          <div><span class="pol-tag">${e.guard}</span></div>
+        </div>`;
+    }).join('') + `
+      <div class="edge-item" style="justify-content:center;align-items:flex-start;">
+        <strong>${selectedFlowId} 화면 시안으로 이동</strong>
+        <div class="caption">선택한 노드의 6대 상태와 Fail-Closed 가드를 확인하세요.</div>
+        <a class="btn btn-primary btn-compact" href="#screen-${selectedFlowId}" style="margin-top:4px;">${selectedFlowId} 시안 보기</a>
+      </div>`;
+
+    lanes.querySelectorAll('[data-flow-select]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        selectedFlowId = btn.getAttribute('data-flow-select');
+        renderFlowMap();
+      });
+    });
+  }
+
+  /* =========================================================================
+     2. Global Controls, Fail-Closed Lock Engine & Interactive Screen Controls
+     ========================================================================= */
+  let s3BlockedByEval = false;
+
+  function syncFailClosedLocks() {
+    const state = document.documentElement.getAttribute('data-state');
+    const role = document.documentElement.getAttribute('data-role');
+
+    // Reset dynamic locks first (except permanently locked elements)
+    document.querySelectorAll('.lock-on-loading, .lock-on-error, .lock-on-offline, .fail-closed-publish').forEach(btn => {
+      let locked = false;
+      if (state === 'loading' && btn.classList.contains('lock-on-loading')) locked = true;
+      if (state === 'error' && btn.classList.contains('lock-on-error')) locked = true;
+      if (state === 'offline' && btn.classList.contains('lock-on-offline')) locked = true;
+      if (btn.id === 's3-draft-save-btn' && s3BlockedByEval) locked = true;
+      btn.disabled = locked;
+      btn.setAttribute('aria-disabled', String(locked));
+    });
+
+    // S5 Uncertain Step 2 stays locked until Step 1 evidence collected (and always locked when offline)
+    document.querySelectorAll('.s5-step2-btn').forEach(btn => {
+      const locked = !uncertainEvidenceCollected || state === 'offline' || state === 'loading';
+      btn.disabled = locked;
+      btn.setAttribute('aria-disabled', String(locked));
+    });
+
+    // S5 Technical Details: Author collapsed by default, Owner expanded by default
+    const techDetails = document.getElementById('s5-tech-details');
+    if (techDetails) techDetails.open = (role === 'owner');
+  }
+
+  function bindSegmented(attr, htmlAttr) {
+    document.querySelectorAll(`[${attr}]`).forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.documentElement.setAttribute(htmlAttr, btn.getAttribute(attr));
+        document.querySelectorAll(`[${attr}]`).forEach(b => b.classList.toggle('active', b === btn));
+        syncFailClosedLocks();
+        runContinuousAudit();
+      });
+    });
+  }
+
+  // Block copy/cut on masked secrets (UI_SPEC §5.3 #6)
+  document.querySelectorAll('.no-copy-secret').forEach(inp => {
+    ['copy', 'cut'].forEach(ev => inp.addEventListener(ev, e => e.preventDefault()));
+  });
+
+  // S2 urgent toggle
+  document.querySelectorAll('[data-s2-mode]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const m = btn.getAttribute('data-s2-mode');
+      document.querySelectorAll('[data-s2-mode]').forEach(b => b.classList.toggle('active', b === btn));
+      document.getElementById('s2-urgent-stack').classList.toggle('hidden', m !== 'urgent');
+    });
+  });
+
+  // S3 interactions (citations, diff, eval modes, Korean IME guard)
+  document.getElementById('s3-cite-toggle').addEventListener('click', () => {
+    document.getElementById('s3-cite-detail').classList.toggle('hidden');
+  });
+  document.getElementById('s3-diff-toggle').addEventListener('click', () => {
+    document.getElementById('s3-diff-panel').classList.toggle('hidden');
+  });
+
+  let imeComposing = false;
+  const composer = document.getElementById('s3-composer');
+  const imeStatus = document.getElementById('s3-ime-status');
+  composer.addEventListener('compositionstart', () => { imeComposing = true; imeStatus.textContent = '한글 IME 조합 중 — Enter 전송 차단 활성'; });
+  composer.addEventListener('compositionend', () => { imeComposing = false; imeStatus.textContent = 'IME 조합 완료 — Enter 전송 가능'; });
+  composer.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      if (imeComposing || e.isComposing) {
+        imeStatus.textContent = 'IME 조합 중 Enter 차단됨 (오전송 방지)';
+        return;
+      }
+      e.preventDefault();
+      if (composer.value.trim()) {
+        imeStatus.textContent = `전송 시뮬레이션 완료 (${composer.value.trim().length}자)`;
+        composer.value = '';
+      }
+    }
+  });
+
+  document.querySelectorAll('[data-s3-eval]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const m = btn.getAttribute('data-s3-eval');
+      document.querySelectorAll('[data-s3-eval]').forEach(b => b.classList.toggle('active', b === btn));
+      const axisA = document.getElementById('s3-axis-a-status');
+      const axisB = document.getElementById('s3-axis-b-status');
+      const banner = document.getElementById('s3-status-banner');
+      const imgBadge = document.getElementById('s3-img-badge');
+      const imgMask = document.getElementById('s3-img-mask');
+      const draftView = document.getElementById('s3-draft-view');
+      const chatView = document.getElementById('s3-chat-view');
+
+      draftView.classList.toggle('hidden', m === 'chat');
+      chatView.classList.toggle('hidden', m !== 'chat');
+      imgMask.classList.toggle('hidden', m !== 'leak');
+
+      s3BlockedByEval = (m === 'fail' || m === 'leak');
+      banner.classList.add('hidden');
+      axisB.innerHTML = '필수 <span class="mono">5/5</span> · 선호 <span class="mono">3/4</span> · <span class="mono">overall: pass</span>';
+      axisA.innerHTML = '<span class="dot-ok"></span><span>PASS · 지지 <span class="mono">12</span> · 부분 <span class="mono">0</span> · 반박 <span class="mono">0</span> · 확인불가 <span class="mono">0</span></span>';
+      imgBadge.textContent = 'ImageInspector: pass (layout · media_caption · typography · no sensitive_leak)';
+
+      if (m === 'revise') {
+        axisB.innerHTML = '필수 <span class="mono">4/5</span> · 선호 <span class="mono">2/4</span> · <span class="mono">overall: revise</span>';
+        banner.classList.remove('hidden');
+        banner.innerHTML = '<span class="dot-warn" style="margin-top:4px;"></span><div class="body-sm"><strong>스타일 보완 권장 (overall: revise)</strong> — 사실성은 통과했으나 AuthorRubric 필수 <span class="mono">1</span>건 미충족. 재작성 후 재평가합니다.</div>';
+      } else if (m === 'fail') {
+        axisA.innerHTML = '<span class="dot-danger"></span><span class="status-danger-txt">FAIL · 지지 <span class="mono">10</span> · 부분 <span class="mono">1</span> · 반박 <span class="mono">0</span> · 확인불가 <span class="mono">1</span></span>';
+        banner.classList.remove('hidden');
+        banner.innerHTML = '<span class="dot-danger" style="margin-top:4px;"></span><div class="body-sm"><strong class="status-danger-txt">사실성 미충족 — 비보상 잠금 (POL-EVAL-01)</strong><br/>스타일 점수가 100%여도 부분 지지/확인 불가 <span class="mono">1</span>건 이상 시 임시저장이 차단됩니다.</div>';
+      } else if (m === 'leak') {
+        imgBadge.textContent = 'ImageInspector: BLOCK (sensitive_leak 탐지 — 원문 마스킹)';
+      }
+      syncFailClosedLocks();
+      runContinuousAudit();
+    });
+  });
+
+  // S4 tabs & interactive empty jump + 3-question A/B stepper
+  function switchS4Tab(t) {
+    document.querySelectorAll('[data-s4-tab]').forEach(b => b.classList.toggle('active', b.getAttribute('data-s4-tab') === t));
+    ['rules', 'patha', 'ab', 'revoke'].forEach(k => {
+      document.getElementById(`s4-panel-${k}`).classList.toggle('hidden', k !== t);
+    });
+  }
+  document.querySelectorAll('[data-s4-tab]').forEach(btn => btn.addEventListener('click', () => switchS4Tab(btn.getAttribute('data-s4-tab'))));
+  document.querySelectorAll('[data-s4-jump]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.documentElement.setAttribute('data-state', 'ready');
+      document.querySelectorAll('[data-set-state]').forEach(b => b.classList.toggle('active', b.getAttribute('data-set-state') === 'ready'));
+      switchS4Tab(btn.getAttribute('data-s4-jump'));
+      syncFailClosedLocks();
+      runContinuousAudit();
+    });
+  });
+  let abStep = 1;
+  const abLabels = ['1 / 3 · 도입부', '2 / 3 · 어조·문장 호흡', '3 / 3 · 마무리·추천 방식'];
+  document.querySelectorAll('.s4-ab-choice').forEach(btn => {
+    btn.addEventListener('click', () => {
+      abStep = (abStep % 3) + 1;
+      document.getElementById('s4-ab-step').textContent = abLabels[abStep - 1];
+    });
+  });
+
+  // S5 tabs & Uncertain 2-Step evidence collection
+  document.querySelectorAll('[data-s5-tab]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const t = btn.getAttribute('data-s5-tab');
+      document.querySelectorAll('[data-s5-tab]').forEach(b => b.classList.toggle('active', b === btn));
+      ['inbox', 'modal', 'expired', 'uncertain'].forEach(k => {
+        document.getElementById(`s5-panel-${k}`).classList.toggle('hidden', k !== t);
+      });
+      syncFailClosedLocks();
+      runContinuousAudit();
+    });
+  });
+  document.getElementById('s5-collect-evidence-btn').addEventListener('click', () => {
+    uncertainEvidenceCollected = true;
+    document.getElementById('s5-evidence-badge').textContent = '증적 수집 완료';
+    document.getElementById('s5-evidence-box').innerHTML =
+      '원격 글 ID: <code class="mono">post_22369184021</code> · <code class="mono">draft-read</code> + 스크린샷 증적 확보 완료 — 이제 Step <span class="mono">2</span>에서 수동 판정하세요.';
+    syncFailClosedLocks();
+    runContinuousAudit();
+  });
+
+  // S6 modes + PausedSensitive Escalation & Owner Resume
+  function setS6Mode(m) {
+    document.querySelectorAll('[data-s6-mode]').forEach(b => b.classList.toggle('active', b.getAttribute('data-s6-mode') === m));
+    const overlay = document.getElementById('s6-sensitive-overlay');
+    const remoteControls = document.getElementById('s6-remote-controls');
+    const phase2 = document.getElementById('s6-phase2-slot');
+    const badge = document.getElementById('s6-state-badge');
+    const stats = document.getElementById('s6-stats');
+
+    overlay.classList.toggle('hidden', m !== 'sensitive');
+    remoteControls.classList.toggle('hidden', m === 'sensitive');
+    phase2.classList.toggle('hidden', m !== 'phase2');
+
+    if (m === 'streaming') {
+      badge.innerHTML = '<span class="dot-ok"></span> Streaming · 수신 전용';
+      stats.textContent = 'ICE Direct · 720p 12fps · 180ms · 14.2MB';
+    } else if (m === 'sensitive') {
+      badge.innerHTML = '<span class="dot-danger"></span> PausedSensitive · 송출 차단';
+      stats.textContent = '영상 버퍼 폐기 · 원격 제어 숨김 · 탈출 경로 유지';
+    } else if (m === 'fallback') {
+      badge.innerHTML = '<span class="dot-warn"></span> PreviewFallback · 저주기 프리뷰';
+      stats.textContent = 'Noise Preview · 0.5fps JPEG · UDP/TURN 불가 강등';
+    } else if (m === 'phase2') {
+      badge.innerHTML = '<span class="status-info-txt">●</span> Phase 2 예약 · BrowserLease';
+      stats.textContent = 'Feature-Flag OFF · generation #4 바인딩';
+    }
+    runContinuousAudit();
+  }
+  document.querySelectorAll('[data-s6-mode]').forEach(btn => btn.addEventListener('click', () => setS6Mode(btn.getAttribute('data-s6-mode'))));
+  document.getElementById('s6-ask-owner-btn').addEventListener('click', () => {
+    document.getElementById('s6-help-sent-msg').classList.remove('hidden');
+  });
+  document.getElementById('s6-owner-resume-btn').addEventListener('click', () => setS6Mode('streaming'));
+
+  // S7 6 tabs
+  document.querySelectorAll('[data-s7-tab]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const t = btn.getAttribute('data-s7-tab');
+      document.querySelectorAll('[data-s7-tab]').forEach(b => b.classList.toggle('active', b === btn));
+      ['devices', 'accounts', 'skills', 'models', 'workflows', 'audit'].forEach(k => {
+        document.getElementById(`s7-panel-${k}`).classList.toggle('hidden', k !== t);
+      });
+    });
+  });
+
+  /* =========================================================================
+     3. Honest, Real-DOM Continuous Integrity Checker (Zero False-PASS!)
+     ========================================================================= */
+  function isRendered(el) {
+    return el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  }
+
+  function runContinuousAudit() {
+    const checks = [];
+    const required = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7'];
+    const screens = [...document.querySelectorAll('[data-screen]')];
+    const screenIds = screens.map(el => el.getAttribute('data-screen'));
+
+    // 1. All 7 screens present + 6-state matrix (42 cells)
+    const missingStates = [];
+    for (const s of screens) {
+      const id = s.getAttribute('data-screen');
+      const initMode = s.getAttribute('data-initial-mode');
+      const initSel = initMode === 'actionable' ? '.state-initial-action-view' : '.state-initial-view';
+      for (const sel of [initSel, '.state-loading-banner', '.state-ready-content', '.state-empty-view', '.state-error-banner', '.state-offline-banner']) {
+        if (!s.querySelector(sel)) missingStates.push(`${id}:${sel}`);
+      }
+    }
+    checks.push({
+      ok: required.every(id => screenIds.includes(id)) && missingStates.length === 0,
+      title: `전 화면(7/7) × 6대 상태 매트릭스 (42/42, POL-UI-02)`,
+      detail: missingStates.length ? `누락: ${missingStates.join(', ')}` : 'S1·S6 Actionable Initial 포함 전 화면 6대 상태 완비',
+    });
+
+    // 2. Real Graph Reachability (BFS from S1) + Non-Self-Loop In/Out + DOM .jump-chip <-> FLOW_EDGES Parity
+    const visited = new Set(['S1']);
+    const queue = ['S1'];
+    while (queue.length) {
+      const cur = queue.shift();
+      for (const e of FLOW_EDGES) {
+        if (e.from === cur && !visited.has(e.to)) { visited.add(e.to); queue.push(e.to); }
+      }
+    }
+    const unreachable = required.filter(id => !visited.has(id));
+    const deadEnds = required.filter(id => !FLOW_EDGES.some(e => e.from === id && e.to !== id));
+    const orphans = required.filter(id => !FLOW_EDGES.some(e => e.to === id && e.from !== id));
+    const domMismatches = [];
+    const edgeSet = new Set(FLOW_EDGES.map(e => `${e.from}->${e.to}`));
+    screens.forEach(s => {
+      const from = s.getAttribute('data-screen');
+      s.querySelectorAll('.screen-footer-flow .jump-chip[href^="#screen-"]').forEach(a => {
+        const to = a.getAttribute('href').replace('#screen-', '');
+        if (!edgeSet.has(`${from}->${to}`)) domMismatches.push(`${from}->${to}`);
+      });
+    });
+    checks.push({
+      ok: unreachable.length === 0 && deadEnds.length === 0 && orphans.length === 0 && domMismatches.length === 0,
+      title: `플로우 BFS 도달성 & DOM 링크 1:1 정합 (${FLOW_EDGES.length} Edges)`,
+      detail: (unreachable.length || deadEnds.length || orphans.length || domMismatches.length)
+        ? `미도달:${unreachable} 막다른길:${deadEnds} 고립:${orphans} DOM불일치:${domMismatches}`
+        : 'S1 출발 전 화면 BFS 도달, 비-자기루프 IN/OUT ≥ 1, DOM footer 링크와 100% 일치',
+    });
+
+    // 3. Real Rendered RBAC & Cross-Author Leakage Check (getClientRects!)
+    const role = document.documentElement.getAttribute('data-role');
+    const visibleOwnerNodes = [...document.querySelectorAll('.owner-only-write, .owner-only-view')].filter(isRendered);
+    const rbacOk = role === 'author' ? visibleOwnerNodes.length === 0 : true;
+    checks.push({
+      ok: rbacOk,
+      title: `실측 RBAC·저자 격리 검증 (현재: ${role}, POL-AUTH-01 · POL-DATA-01)`,
+      detail: role === 'author'
+        ? `Author 모드에서 실측 노출된 Owner/타 저자(author-b)/QR/원시 USD 요소: ${visibleOwnerNodes.length}건`
+        : `Owner 모드 활성 (관리 콘솔 6탭 및 원시 예산 원장 접근 허용)`,
+    });
+
+    // 4. Real Fail-Closed Button Lock & Uncertain 2-Step Gate
+    const state = document.documentElement.getAttribute('data-state');
+    const pubBtns = [...document.querySelectorAll('.fail-closed-publish')];
+    const pubLockedWhenBad = (state === 'loading' || state === 'error' || state === 'offline')
+      ? pubBtns.every(b => b.disabled)
+      : true;
+    const uncertainLock = document.querySelector('[data-audit-uncertain-lock]')?.disabled === true;
+    const step2Safe = uncertainEvidenceCollected
+      ? true
+      : [...document.querySelectorAll('.s5-step2-btn')].every(b => b.disabled);
+    const loginHasSessionBtn = [...document.querySelector('[data-audit-login-card]').querySelectorAll('button')].some(b => /세션 동안|ApproveForSession/i.test(b.textContent));
+    const pubHasSessionBtn = [...document.querySelector('[data-audit-publish-modal]').querySelectorAll('button')].some(b => /세션 동안|ApproveForSession/i.test(b.textContent));
+    checks.push({
+      ok: pubLockedWhenBad && uncertainLock && step2Safe && !loginHasSessionBtn && !pubHasSessionBtn,
+      title: 'Fail-Closed 버튼 잠금 · 1회성 승인 · Uncertain 2단계 (POL-PUB-02/04)',
+      detail: `상태(${state}) 발행잠금=${pubLockedWhenBad} · Uncertain 재발행잠금=${uncertainLock} · Step2 가드=${step2Safe} · ApproveForSession 금지=${!loginHasSessionBtn && !pubHasSessionBtn}`,
+    });
+
+    // 5. Non-Short-Circuit PausedSensitive Check (Escalation CTA + Escape Bar + Control Hide)
+    const overlay = document.getElementById('s6-sensitive-overlay');
+    const hasEscalation = !!overlay.querySelector('#s6-ask-owner-btn') && !!overlay.querySelector('#s6-owner-resume-btn');
+    const escapeVisible = isRendered(document.getElementById('s6-escape-bar')) || state === 'initial' || state === 'empty';
+    const remoteHiddenWhenSensitive = overlay.classList.contains('hidden') || document.getElementById('s6-remote-controls').classList.contains('hidden');
+    checks.push({
+      ok: hasEscalation && escapeVisible && remoteHiddenWhenSensitive,
+      title: 'S6 PausedSensitive 인증 에스컬레이션 & 상시 탈출 (POL-MEDIA-02 #3)',
+      detail: `Author/Owner 양방향 버튼=${hasEscalation} · 탈출 바 유지=${escapeVisible} · 민감 시 원격 제어 숨김=${remoteHiddenWhenSensitive}`,
+    });
+
+    // 6. Full-Sweep DESIGN.md Discipline Check (ALL buttons, ALL display titles, ZERO inline hex!)
+    const allBtns = [...document.querySelectorAll('button.btn, a.btn')];
+    const badFillBtns = allBtns.filter(b => {
+      const bg = getComputedStyle(b).backgroundColor;
+      return bg === 'rgb(5, 177, 105)' || bg === 'rgb(207, 32, 47)' || bg === 'rgb(244, 176, 0)';
+    });
+    const visiblePrimaries = allBtns.filter(b => b.classList.contains('btn-primary') && isRendered(b));
+    const smallPrimaries = visiblePrimaries.filter(b => b.getBoundingClientRect().height < 43.5);
+    const nonPillPrimaries = visiblePrimaries.filter(b => getComputedStyle(b).borderTopLeftRadius !== '100px');
+    const badDisplayTitles = [...document.querySelectorAll('.display-title')].filter(el => getComputedStyle(el).fontWeight !== '400');
+    const inlineHexEls = [...document.querySelectorAll('[style]')].filter(el => /#[0-9a-fA-F]{3,8}/.test(el.getAttribute('style') || ''));
+    const qrEl = document.querySelector('[data-audit-qr-safe]');
+    const qrWhite = getComputedStyle(qrEl).backgroundColor === 'rgb(255, 255, 255)';
+
+    checks.push({
+      ok: badFillBtns.length === 0 && smallPrimaries.length === 0 && nonPillPrimaries.length === 0 && badDisplayTitles.length === 0 && inlineHexEls.length === 0 && qrWhite,
+      title: 'DESIGN.md 전수 규율 실측 (전 버튼·Display 400·인라인 Hex 0·QR 고대비)',
+      detail: `상태색 채움=${badFillBtns.length} · 44px 미달 CTA=${smallPrimaries.length} · 비-Pill=${nonPillPrimaries.length} · Display≠400=${badDisplayTitles.length} · 인라인 Hex=${inlineHexEls.length} · QR 흰배경=${qrWhite}`,
+    });
+
+    const passed = checks.filter(c => c.ok).length;
+    const total = checks.length;
+    const allOk = passed === total;
+
+    const pill = document.getElementById('liveAuditPill');
+    pill.innerHTML = allOk
+      ? `<span class="dot-ok"></span> 상시 체커 <span class="mono">${passed}/${total}</span> PASS`
+      : `<span class="dot-danger"></span> 상시 체커 <span class="mono">${passed}/${total}</span> 이슈 발견`;
+    document.getElementById('heroAuditScore').textContent = `${passed}/${total} PASS`;
+
+    document.getElementById('liveAuditList').innerHTML = checks.map(c => `
+      <li class="check-item">
+        <span class="check-badge ${c.ok ? '' : 'fail'}">${c.ok ? 'PASS' : 'FAIL'}</span>
+        <div class="min-w-0"><strong>${c.title}</strong><div class="caption">${c.detail}</div></div>
+      </li>`).join('');
+  }
+
+  bindSegmented('data-set-theme', 'data-theme');
+  bindSegmented('data-set-role', 'data-role');
+  bindSegmented('data-set-state', 'data-state');
+  document.getElementById('rerunAuditBtn').addEventListener('click', runContinuousAudit);
+
+  renderFlowMap();
+  syncFailClosedLocks();
+  runContinuousAudit();
+</script>
+</body>
+</html>
