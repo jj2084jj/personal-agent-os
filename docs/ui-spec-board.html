@@ -1059,9 +1059,23 @@
                       </div>
                       <div class="t-cap mono">https://www.coupang.com/np/search</div>
                       <div>고정 템플릿으로 상위 3개 판매처 가격·로켓배송 여부를 수집했습니다. (로그인·결제 미접근)</div>
-                      <div style="display:flex;gap:4px;margin-top:2px;">
+                      <div style="display:flex;gap:4px;margin-top:2px;flex-wrap:wrap;">
                         <span class="badge">최저 349,000원</span>
+                        <span class="badge txt-info">복사 · 공유</span>
                         <span class="badge txt-info">S6 실시간 관전 →</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="bubble-row">
+                    <div class="bubble-a" style="border-color:var(--accent-primary);">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+                        <strong>답변 필요 (WaitingForInput)</strong>
+                        <span class="pol">DecisionGate</span>
+                      </div>
+                      <div>로켓배송 상품만 비교할까요, 일반배송도 포함할까요?</div>
+                      <div style="display:flex;gap:4px;margin-top:2px;">
+                        <button class="fav-chip s3-fav-insert" type="button" data-prompt="로켓배송 상품만 비교해줘">로켓배송만</button>
+                        <button class="fav-chip s3-fav-insert" type="button" data-prompt="전체 배송 포함해서 최저가로 비교해줘">전체 포함</button>
                       </div>
                     </div>
                   </div>
@@ -1626,7 +1640,7 @@
           </div>
         </div>
         <div class="row-line">
-          <span>승인 요청 · 완료 알림</span>
+          <span>승인 요청 · 완료 알림 <span class="t-cap">(앱 활성/로컬 한정 · APNs/FCM 미지원)</span></span>
           <label class="t-cap" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
             <input type="checkbox" checked /> 알림 켜짐
           </label>
