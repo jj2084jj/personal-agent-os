@@ -1,5 +1,8 @@
 //! Pure domain rules: task transitions, tool policy, approval integrity. No IO.
 
+pub mod coordinator;
+pub mod orchestration;
+
 use pao_protocol::{ApprovalId, ApprovalRequest, Risk, TaskId, TaskState, WorkflowSpec};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -136,10 +139,7 @@ pub fn validate_workflow(w: &WorkflowSpec) -> Result<Vec<usize>, String> {
         return Err("step ids must be unique".into());
     }
     for s in &w.steps {
-        let id_ok = !s.id.is_empty()
-            && s.id.len() <= 32
-            && s.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-        if !id_ok {
+        if !is_valid_slug(&s.id, 32) {
             return Err(format!("bad step id {:?} (a-z, 0-9, -; max 32)", s.id));
         }
         if s.prompt.trim().is_empty() || s.prompt.len() > 8000 {
@@ -173,6 +173,109 @@ pub fn validate_workflow(w: &WorkflowSpec) -> Result<Vec<usize>, String> {
         return Err("dependency cycle".into());
     }
     Ok(order)
+}
+
+/// Lower-case ASCII slug (`[a-z0-9-]+`) bounded by `max_len`.
+pub fn is_valid_slug(id: &str, max_len: usize) -> bool {
+    !id.is_empty()
+        && id.len() <= max_len
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Safe CLI model argument: non-empty, no leading `-` (option injection), ASCII safe set, max 100 chars.
+pub fn is_valid_model_name(model: &str) -> bool {
+    !model.starts_with('-')
+        && !model.is_empty()
+        && model.len() <= 100
+        && model.chars().all(|c| c.is_ascii_alphanumeric() || "._:-[]".contains(c))
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn valid_authority(authority: &str) -> bool {
+    if authority.is_empty()
+        || authority.starts_with('.')
+        || authority.ends_with('.')
+        || authority.contains(['/', '?', '#', '@', '\\'])
+        || authority.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((addr, tail)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty() || addr.contains(['[', ']']) {
+            return false;
+        }
+        return match tail.strip_prefix(':') {
+            Some(port) => valid_port(port),
+            None => tail.is_empty(),
+        };
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        !host.is_empty() && !host.contains(':') && valid_port(port)
+    } else {
+        true
+    }
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    let lower = authority.to_ascii_lowercase();
+    if matches!(lower.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return true;
+    }
+    if let Some(port) = lower.strip_prefix("[::1]:") {
+        return valid_port(port);
+    }
+    match lower.rsplit_once(':') {
+        Some((host, port)) => matches!(host, "localhost" | "127.0.0.1") && valid_port(port),
+        None => false,
+    }
+}
+
+/// Extracts normalized `scheme://host[:port]` (ASCII lowercase) from an http(s) URL or origin.
+/// When `default_https` is true, bare hosts (`example.com/login`) default to `https://`.
+/// Rejects whitespace, control chars, backslashes, invalid ports, and `@` userinfo.
+pub fn extract_origin(url: &str, default_https: bool) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => {
+            let s_lower = s.to_ascii_lowercase();
+            if s_lower != "https" && s_lower != "http" {
+                return None;
+            }
+            (s_lower, r)
+        }
+        None if default_https => ("https".to_string(), trimmed),
+        None => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if !valid_authority(authority) {
+        return None;
+    }
+    Some(format!("{scheme}://{}", authority.to_ascii_lowercase()))
+}
+
+/// `scheme://host[:port]` with nothing else, https only (`http://` allowed for exact localhost / 127.0.0.1 / [::1]).
+pub fn check_https_origin(o: &str) -> Result<(), String> {
+    if let Some(rest) = o.strip_prefix("https://") {
+        if valid_authority(rest) {
+            return Ok(());
+        }
+        return Err(format!("origin must be scheme://host[:port] only: {o}"));
+    }
+    if let Some(rest) = o.strip_prefix("http://")
+        && is_loopback_authority(rest)
+    {
+        return Ok(());
+    }
+    Err(format!("origin must be https://host: {o}"))
 }
 
 #[derive(Debug, PartialEq)]
@@ -365,6 +468,44 @@ mod tests {
         let mut w = wf(&[("a", &[])]);
         w.budget_usd = Some(-1.0);
         assert!(validate_workflow(&w).is_err());
+    }
+
+    #[test]
+    fn shared_validators_cover_slug_model_and_origin() {
+        assert!(is_valid_slug("blog-pm-1", 64));
+        assert!(!is_valid_slug("", 64));
+        assert!(!is_valid_slug("Blog", 64));
+        assert!(!is_valid_slug("a".repeat(33).as_str(), 32));
+
+        assert!(is_valid_model_name("claude-sonnet-4-5"));
+        assert!(is_valid_model_name("sonnet[1m]"));
+        assert!(!is_valid_model_name(""));
+        assert!(!is_valid_model_name("--dangerously-skip-permissions"));
+        assert!(!is_valid_model_name("bad model"));
+
+        assert_eq!(
+            extract_origin("HTTPS://Blog.Naver.com:8443/post?id=1", false),
+            Some("https://blog.naver.com:8443".into())
+        );
+        assert_eq!(extract_origin("naver.com/login", false), None);
+        assert_eq!(extract_origin("naver.com/login", true), Some("https://naver.com".into()));
+        assert_eq!(extract_origin("https://evil@naver.com", true), None);
+        assert_eq!(extract_origin("javascript:alert(1)", true), None);
+        assert_eq!(extract_origin("https://naver.com\\evil.com", false), None);
+        assert_eq!(extract_origin("https://naver.com\t/evil", false), None);
+        assert_eq!(extract_origin("https://example.com:0", false), None);
+        assert_eq!(extract_origin("https://example.com:99999", false), None);
+
+        assert!(check_https_origin("https://example.com").is_ok());
+        assert!(check_https_origin("http://localhost:3000").is_ok());
+        assert!(check_https_origin("http://127.0.0.1:8080").is_ok());
+        assert!(check_https_origin("http://localhost.evil.com").is_err());
+        assert!(check_https_origin("http://127.0.0.1.evil.com").is_err());
+        assert!(check_https_origin("http://localhost:99999").is_err());
+        assert!(check_https_origin("https://example.com\\evil").is_err());
+        assert!(check_https_origin("https://example.com\t").is_err());
+        assert!(check_https_origin("http://evil.com").is_err());
+        assert!(check_https_origin("https://example.com/path").is_err());
     }
 
     proptest! {

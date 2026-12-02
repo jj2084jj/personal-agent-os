@@ -1,0 +1,14 @@
+id = "blog-writer"
+name = "Blog Draft Writer"
+version = "1.0.0"
+description = "허가된 원출처와 지정 저자의 AuthorRubric·예시만 읽어 출처가 연결된 DraftRevision 원고를 작성합니다."
+agents = ["claude"]
+platforms = ["macos", "ios", "android"]
+allowed_tools = ["Read", "mcp__pao__skill_load"]
+depends_on = []
+on_failure = "stop_and_report"
+verify = [
+  "Brief에 허가된 원출처와 지정 author_id의 AuthorRubric·예시만 읽기",
+  "모든 사실 주장에 원출처 매핑(claim->source) 포함 및 허위·추측 사실 생성 금지",
+  "브라우저·계정·임시저장·발행 및 평가 이력 접근 금지"
+]

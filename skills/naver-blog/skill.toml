@@ -1,0 +1,22 @@
+id = "naver-blog"
+name = "Naver Blog Channel Editor"
+version = "2.0.0"
+description = "네이버 블로그 스마트에디터에서 MCP 채널 도구를 통해 승인된 원고를 임시저장·재조회 검증·소유자 해시 승인 후 발행합니다."
+agents = ["claude"]
+platforms = ["macos", "ios", "android"]
+allowed_tools = [
+  "mcp__pao__blog_draft_save",
+  "mcp__pao__blog_draft_read",
+  "mcp__pao__blog_publish",
+  "mcp__pao__browser_screenshot",
+  "mcp__pao__browser_handoff",
+  "mcp__pao__browser_resume"
+]
+depends_on = []
+on_failure = "stop_and_report"
+verify = [
+  "Bash·임의 JS·직접 로그인 금지, 허가된 MCP 채널 도구와 네이버 블로그 출처만 사용",
+  "Ctrl+A 사용 금지 및 캡션·단락 편집 시 Home+Shift+End 한 줄 선택 원칙 준수",
+  "blog_draft_save 후 blog_draft_read 재조회 대조 및 소유자 해시 승인 후 blog_publish 실행",
+  "발행 결과 Uncertain 시 자동 재시도 금지(fail-closed) 및 즉시 보고"
+]

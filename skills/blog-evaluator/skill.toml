@@ -1,0 +1,14 @@
+id = "blog-evaluator"
+name = "Blog Draft Evaluator"
+version = "1.0.0"
+description = "DraftRevision을 원출처와 AuthorRubric에 대조해 사실성과 저자 스타일을 분리 판정하고 EvalReport JSON을 반환합니다."
+agents = ["claude"]
+platforms = ["macos", "ios", "android"]
+allowed_tools = ["Read", "mcp__pao__skill_load"]
+depends_on = []
+on_failure = "stop_and_report"
+verify = [
+  "사실성(supported/partially_supported/contradicted/unverifiable)과 저자 스타일(AuthorRubric)을 엄격히 분리 판정",
+  "높은 스타일 점수로 사실 오류를 절대 상쇄하지 않음(Non-Compensation)",
+  "원고 직접 수정·임시저장·발행 금지 및 구조화된 EvalReport JSON만 반환"
+]

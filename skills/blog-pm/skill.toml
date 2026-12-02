@@ -1,0 +1,15 @@
+id = "blog-pm"
+name = "Blog PM Orchestrator"
+version = "1.0.0"
+description = "사용자 지시를 브리프로 구조화하고 author_id와 AuthorRubric 버전을 고정해 작성·평가·수정·채널 편집 워크플로를 조율합니다."
+agents = ["claude"]
+platforms = ["macos", "ios", "android"]
+allowed_tools = ["mcp__pao__workflow_run", "mcp__pao__skill_list", "mcp__pao__skill_load", "Read"]
+depends_on = []
+on_failure = "stop_and_report"
+verify = [
+  "Brief에 author_id와 AuthorRubric 버전을 명시·고정하고 실행 중 임의 변경 금지",
+  "에이전트 간 원고 전달은 DraftRevision ID와 SHA-256 해시 참조만 사용(채팅 복붙·축약 금지)",
+  "직접 원고 작성, 평가 자체 통과(self-approval), 직접 발행 및 브라우저 조작 금지",
+  "수정 루프 최대 횟수 초과 또는 해결 불가 오류 시 즉시 stop_and_report"
+]
