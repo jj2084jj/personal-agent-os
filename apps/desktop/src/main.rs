@@ -4,6 +4,16 @@
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use std::path::PathBuf;
 
+fn default_workspace(home: &std::path::Path, configured: Option<String>, is_remote_invite: bool) -> String {
+    if let Some(ws) = configured {
+        let trimmed = ws.trim();
+        if !trimmed.is_empty() && (!is_remote_invite || !trimmed.starts_with('/')) {
+            return trimmed.to_string();
+        }
+    }
+    if is_remote_invite { String::new() } else { home.join("Desktop/work").display().to_string() }
+}
+
 fn main() {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let pao_home = pao_client::pao_home().unwrap_or_default();
@@ -17,7 +27,7 @@ fn main() {
         }
     };
     let addr = std::env::var("PAO_ADDR").unwrap_or_else(|_| "127.0.0.1:7878".into());
-    let default_ws = std::env::var("PAO_WORKSPACE").unwrap_or_else(|_| home.join("Desktop/work").display().to_string());
+    let default_ws = default_workspace(&home, std::env::var("PAO_WORKSPACE").ok(), invite.is_some());
 
     // The network runs on Tokio; GPUI has its own executor. Channels bridge them.
     // Leaked: it must outlive `run`'s closure, which GPUI drops right after launch.
@@ -78,4 +88,20 @@ fn main() {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_workspace;
+    use std::path::Path;
+
+    #[test]
+    fn remote_invite_defaults_to_empty_device_workspace() {
+        let home = Path::new("/Users/test");
+        assert_eq!(default_workspace(home, None, false), "/Users/test/Desktop/work");
+        assert_eq!(default_workspace(home, None, true), "");
+        assert_eq!(default_workspace(home, Some("/Users/test/Desktop/work".into()), true), "");
+        assert_eq!(default_workspace(home, Some("notes".into()), true), "notes");
+        assert_eq!(default_workspace(home, Some("/tmp/custom".into()), false), "/tmp/custom");
+    }
 }

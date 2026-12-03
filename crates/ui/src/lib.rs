@@ -394,7 +394,12 @@ impl ChatApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let composer = cx.new(|cx| TextInput::new(cx, "메시지나 웹·블로그 작업 지시를 입력하세요", ""));
-        let workspace = cx.new(|cx| TextInput::new(cx, "작업 폴더 경로", &default_ws).single_line());
+        let ws_placeholder = if IS_REMOTE_IOS {
+            "작업 폴더 (비우면 기기 전용 폴더 자동 사용)"
+        } else {
+            "작업 폴더 경로 (원격 기기는 비워두면 자동 할당)"
+        };
+        let workspace = cx.new(|cx| TextInput::new(cx, ws_placeholder, &default_ws).single_line());
         let session_search_input = cx.new(|cx| TextInput::new(cx, "세션·주제 검색", "").single_line());
         let rename_input = cx.new(|cx| TextInput::new(cx, "세션 별칭 입력 (비우면 기본값)", "").single_line());
         let fav_label_input = cx.new(|cx| TextInput::new(cx, "즐겨찾기 이름 (예: 쿠팡 최저가 확인)", "").single_line());

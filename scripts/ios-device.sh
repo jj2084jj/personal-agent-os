@@ -10,7 +10,7 @@ udid="$1"
 : "${PAO_RELAY_URL:?set PAO_RELAY_URL}"
 invite="$(./target/release/pao-host pair | grep '^{')"
 out="target/ios-device"
-PAO_INVITE="$invite" PAO_WORKSPACE="${PAO_WORKSPACE:-$HOME/Desktop/work}" \
+PAO_INVITE="$invite" PAO_WORKSPACE="${PAO_WORKSPACE:-}" \
     xcodebuild -project ios/AgentOS.xcodeproj -target AgentOS -configuration Release -sdk iphoneos \
     -destination "id=$udid" -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
     SYMROOT="$(pwd)/$out" build -quiet
