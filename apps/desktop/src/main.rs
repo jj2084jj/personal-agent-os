@@ -57,6 +57,9 @@ fn main() {
         if let Some(path) = std::env::var_os("PAO_SNAPSHOT") {
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                if let Ok(theme) = std::env::var("PAO_SNAPSHOT_THEME") {
+                    let _ = window.update(cx, |app, window, cx| app.set_appearance_by_name(&theme, window, cx));
+                }
                 if let Ok(view) = std::env::var("PAO_SNAPSHOT_VIEW") {
                     let _ = window.update(cx, |app, _, cx| app.show(&view, cx));
                 }

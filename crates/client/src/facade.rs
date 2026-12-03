@@ -12,6 +12,7 @@
 
 use crate::{ClientEvent, Connection, Item, Session, State, WorkflowView};
 use pao_protocol::*;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -38,6 +39,146 @@ pub enum AppSection {
     Artifacts,
     Workflows,
     Admin,
+    Settings,
+}
+
+/// User-selected visual appearance preference (`Personal Settings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppearanceMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl AppearanceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "시스템",
+            Self::Light => "라이트",
+            Self::Dark => "다크",
+        }
+    }
+}
+
+/// Task/conversation mode for a session (`S2`/`S3` & `Personal Settings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SessionMode {
+    #[default]
+    GeneralChat,
+    BrowserTask,
+    BlogPost,
+}
+
+impl SessionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BrowserTask => "웹(ego-browser)",
+            Self::GeneralChat => "일반 대화",
+            Self::BlogPost => "블로그",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::BrowserTask => "웹작업",
+            Self::GeneralChat => "일반",
+            Self::BlogPost => "블로그",
+        }
+    }
+}
+
+/// Quick-insert prompt or slash-skill favorite (`POL-UI-03`).
+/// Clicking a favorite only inserts `body` into the composer and never auto-sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptFavoriteVm {
+    pub id: String,
+    pub label: String,
+    pub body: String,
+    pub mode: SessionMode,
+    pub pinned: bool,
+}
+
+/// Device-local non-sensitive user preferences (`Personal Settings`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserPreferencesVm {
+    pub appearance: AppearanceMode,
+    pub default_session_mode: SessionMode,
+    pub default_model: Option<String>,
+    pub cellular_preview_fallback: bool,
+    pub notifications_enabled: bool,
+}
+
+impl Default for UserPreferencesVm {
+    fn default() -> Self {
+        Self {
+            appearance: AppearanceMode::System,
+            default_session_mode: SessionMode::GeneralChat,
+            default_model: None,
+            cellular_preview_fallback: true,
+            notifications_enabled: true,
+        }
+    }
+}
+
+/// Rejects API keys, bearer tokens, and inline passwords in `PromptFavoriteVm` (`POL-UI-03`).
+pub fn contains_secret_pattern(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const FORBIDDEN: &[&str] = &[
+        "sk-ant-",
+        "sk-proj-",
+        "sk-live-",
+        "bearer ",
+        "bearer\t",
+        "password=",
+        "passwd=",
+        "pwd=",
+        "secret=",
+        "api_key=",
+        "apikey=",
+        "access_token=",
+        "refresh_token=",
+        "-----begin ",
+        "ghp_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+    ];
+    FORBIDDEN.iter().any(|pat| lower.contains(pat))
+}
+
+/// Built-in starter favorites for common web, chat, and blog workflows (`POL-UI-03`).
+pub fn default_prompt_favorites() -> Vec<PromptFavoriteVm> {
+    vec![
+        PromptFavoriteVm {
+            id: "fav-web-lowest-price".into(),
+            label: "웹 최저가 비교".into(),
+            body: "지정한 쇼핑몰에서 상품 모델명 기준 최저가와 배송 조건을 비교 표로 정리해줘: ".into(),
+            mode: SessionMode::BrowserTask,
+            pinned: true,
+        },
+        PromptFavoriteVm {
+            id: "fav-web-page-summary".into(),
+            label: "웹 페이지 요약".into(),
+            body: "아래 웹 페이지의 핵심 사실과 기준일·이용 조건을 원출처 중심으로 요약해줘: ".into(),
+            mode: SessionMode::BrowserTask,
+            pinned: true,
+        },
+        PromptFavoriteVm {
+            id: "fav-skill-browser-operator".into(),
+            label: "/browser-operator".into(),
+            body: "/browser-operator ".into(),
+            mode: SessionMode::BrowserTask,
+            pinned: true,
+        },
+        PromptFavoriteVm {
+            id: "fav-skill-naver-blog".into(),
+            label: "/naver-blog".into(),
+            body: "/naver-blog ".into(),
+            mode: SessionMode::BlogPost,
+            pinned: true,
+        },
+    ]
 }
 
 /// Unidirectional user intents accepted by `AppFacade`.
@@ -63,6 +204,14 @@ pub enum AppIntent {
     DeleteAccount(String),
     InstallSkill(PathBuf),
     SetSkillEnabled { id: String, enabled: bool },
+    UpdateUserPreferences(UserPreferencesVm),
+    SetAppearance(AppearanceMode),
+    SetSessionMode { session_id: SessionId, mode: SessionMode },
+    RenameSession { session_id: SessionId, title: Option<String> },
+    SetSessionFilter { query: String, mode_filter: Option<SessionMode>, busy_only: bool },
+    SavePromptFavorite { id: Option<String>, label: String, body: String, mode: SessionMode, pinned: bool },
+    TogglePromptFavoritePin { id: String },
+    DeletePromptFavorite { id: String },
 }
 
 /// Admin data slices refreshed through the facade.
@@ -93,6 +242,8 @@ pub enum FacadeError {
     NoActiveSession,
     EmptyMessage,
     NoRunningTask,
+    SecretInFavoriteForbidden,
+    FavoriteNotFound,
 }
 
 impl fmt::Display for FacadeError {
@@ -103,6 +254,8 @@ impl fmt::Display for FacadeError {
             Self::NoActiveSession => write!(f, "no session is currently selected"),
             Self::EmptyMessage => write!(f, "message text cannot be empty"),
             Self::NoRunningTask => write!(f, "active session has no running task to cancel"),
+            Self::SecretInFavoriteForbidden => write!(f, "secrets or credentials cannot be saved in prompt favorites"),
+            Self::FavoriteNotFound => write!(f, "prompt favorite was not found"),
         }
     }
 }
@@ -116,6 +269,8 @@ pub struct SessionSummaryVm {
     pub agent: AgentKind,
     pub model: Option<String>,
     pub workspace: PathBuf,
+    pub title: Option<String>,
+    pub mode: SessionMode,
     pub busy: bool,
     pub pending_approvals: usize,
     pub cost_usd: f64,
@@ -129,6 +284,8 @@ impl From<&Session> for SessionSummaryVm {
             agent: s.agent,
             model: s.model.clone(),
             workspace: s.workspace.clone(),
+            title: None,
+            mode: SessionMode::GeneralChat,
             busy: s.busy(),
             pending_approvals: s.pending_approvals().count(),
             cost_usd: s.cost_usd,
@@ -175,6 +332,11 @@ pub struct AppSnapshot {
     pub active_session: Option<ActiveSessionVm>,
     pub pending_approvals: Vec<ApprovalCardVm>,
     pub workflows: Vec<WorkflowView>,
+    pub user_preferences: UserPreferencesVm,
+    pub prompt_favorites: Vec<PromptFavoriteVm>,
+    pub session_query: String,
+    pub session_mode_filter: Option<SessionMode>,
+    pub session_busy_only: bool,
 }
 
 /// Read-only, borrowed projection of the admin query cache plus the audit trail and
@@ -199,7 +361,15 @@ pub struct AppFacade<T: CommandTransport = Connection> {
     state: State,
     selected_session: Option<SessionId>,
     pending_create: Option<CommandId>,
+    pending_create_mode: Option<SessionMode>,
     section: AppSection,
+    user_preferences: UserPreferencesVm,
+    prompt_favorites: Vec<PromptFavoriteVm>,
+    session_modes: HashMap<SessionId, SessionMode>,
+    session_titles: HashMap<SessionId, String>,
+    session_query: String,
+    session_mode_filter: Option<SessionMode>,
+    session_busy_only: bool,
 }
 
 impl<T: CommandTransport> AppFacade<T> {
@@ -209,7 +379,15 @@ impl<T: CommandTransport> AppFacade<T> {
             state: State::default(),
             selected_session: None,
             pending_create: None,
+            pending_create_mode: None,
             section: AppSection::Chat,
+            user_preferences: UserPreferencesVm::default(),
+            prompt_favorites: default_prompt_favorites(),
+            session_modes: HashMap::new(),
+            session_titles: HashMap::new(),
+            session_query: String::new(),
+            session_mode_filter: None,
+            session_busy_only: false,
         }
     }
 
@@ -220,12 +398,28 @@ impl<T: CommandTransport> AppFacade<T> {
 
     /// Applies an incoming host/connection event and keeps selection consistent.
     pub fn on_event(&mut self, event: &ClientEvent) {
-        if let ClientEvent::Host(HostMsg::CommandResult { cmd_id, outcome: Outcome::Ok { session_id: Some(sid), .. } }) =
-            event
-            && self.pending_create == Some(*cmd_id)
-        {
-            self.selected_session = Some(*sid);
-            self.pending_create = None;
+        match event {
+            ClientEvent::Host(HostMsg::CommandResult {
+                cmd_id,
+                outcome: Outcome::Ok { session_id: Some(sid), .. },
+            }) if self.pending_create == Some(*cmd_id) => {
+                self.selected_session = Some(*sid);
+                self.pending_create = None;
+                if let Some(mode) = self.pending_create_mode.take() {
+                    self.session_modes.insert(*sid, mode);
+                }
+            }
+            ClientEvent::Host(HostMsg::Event(Event { session_id, body: EventBody::SessionCreated { .. }, .. }))
+                if self.state.session(*session_id).is_none() =>
+            {
+                let default_mode = self.pending_create_mode.unwrap_or(self.user_preferences.default_session_mode);
+                self.session_modes.entry(*session_id).or_insert(default_mode);
+            }
+            ClientEvent::Host(HostMsg::Event(Event { session_id, body: EventBody::SessionClosed, .. })) => {
+                self.session_modes.remove(session_id);
+                self.session_titles.remove(session_id);
+            }
+            _ => {}
         }
 
         self.state.apply(event);
@@ -239,6 +433,22 @@ impl<T: CommandTransport> AppFacade<T> {
         if self.selected_session.is_none() {
             self.selected_session = self.state.sessions.last().map(|s| s.id);
         }
+    }
+
+    /// Creates a new session pre-tagged with the desired `SessionMode`.
+    pub fn create_session_with_mode(
+        &mut self,
+        agent: AgentKind,
+        model: Option<String>,
+        workspace: PathBuf,
+        mode: SessionMode,
+    ) -> Result<DispatchAck, FacadeError> {
+        self.pending_create_mode = Some(mode);
+        let res = self.dispatch(AppIntent::CreateSession { agent, model, workspace });
+        if res.is_err() {
+            self.pending_create_mode = None;
+        }
+        res
     }
 
     /// Single explicit command/query entry point for all UI actions.
@@ -258,6 +468,9 @@ impl<T: CommandTransport> AppFacade<T> {
             AppIntent::CreateSession { agent, model, workspace } => {
                 let id = self.send_cmd(Command::CreateSession { agent, model, workspace })?;
                 self.pending_create = Some(id);
+                if self.pending_create_mode.is_none() {
+                    self.pending_create_mode = Some(self.user_preferences.default_session_mode);
+                }
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::CloseSession(session_id) => {
@@ -333,7 +546,174 @@ impl<T: CommandTransport> AppFacade<T> {
             AppIntent::SetSkillEnabled { id, enabled } => {
                 Ok(DispatchAck::QuerySent(self.send_query(Query::SetSkillEnabled { id, enabled })?))
             }
+            AppIntent::UpdateUserPreferences(prefs) => {
+                self.user_preferences = prefs;
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::SetAppearance(appearance) => {
+                self.user_preferences.appearance = appearance;
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::SetSessionMode { session_id, mode } => {
+                if self.state.session(session_id).is_none() {
+                    return Err(FacadeError::NoActiveSession);
+                }
+                self.session_modes.insert(session_id, mode);
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::RenameSession { session_id, title } => {
+                if self.state.session(session_id).is_none() {
+                    return Err(FacadeError::NoActiveSession);
+                }
+                match title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    Some(clean) => {
+                        self.session_titles.insert(session_id, clean.to_string());
+                    }
+                    None => {
+                        self.session_titles.remove(&session_id);
+                    }
+                }
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::SetSessionFilter { query, mode_filter, busy_only } => {
+                self.session_query = query;
+                self.session_mode_filter = mode_filter;
+                self.session_busy_only = busy_only;
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::SavePromptFavorite { id, label, body, mode, pinned } => {
+                let body_trimmed = body.trim();
+                if body_trimmed.is_empty() {
+                    return Err(FacadeError::EmptyMessage);
+                }
+                if contains_secret_pattern(&label) || contains_secret_pattern(&body) {
+                    return Err(FacadeError::SecretInFavoriteForbidden);
+                }
+                let clean_label = {
+                    let trimmed = label.trim();
+                    if trimmed.is_empty() {
+                        let first_line = body_trimmed.lines().next().unwrap_or(body_trimmed).trim();
+                        let mut short: String = first_line.chars().take(18).collect();
+                        if first_line.chars().count() > 18 {
+                            short.push('…');
+                        }
+                        short
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
+                let preserved_body = if body_trimmed.starts_with('/') && body.ends_with(' ') {
+                    format!("{body_trimmed} ")
+                } else {
+                    body_trimmed.to_string()
+                };
+                if let Some(existing_id) = id.as_deref()
+                    && let Some(slot) = self.prompt_favorites.iter_mut().find(|f| f.id == existing_id)
+                {
+                    slot.label = clean_label;
+                    slot.body = preserved_body;
+                    slot.mode = mode;
+                    slot.pinned = pinned;
+                    return Ok(DispatchAck::LocalStateChanged);
+                }
+                let fav_id = id.unwrap_or_else(|| format!("fav-{}", Uuid::now_v7()));
+                self.prompt_favorites.push(PromptFavoriteVm {
+                    id: fav_id,
+                    label: clean_label,
+                    body: preserved_body,
+                    mode,
+                    pinned,
+                });
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::TogglePromptFavoritePin { id } => {
+                let slot =
+                    self.prompt_favorites.iter_mut().find(|f| f.id == id).ok_or(FacadeError::FavoriteNotFound)?;
+                slot.pinned = !slot.pinned;
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::DeletePromptFavorite { id } => {
+                let before = self.prompt_favorites.len();
+                self.prompt_favorites.retain(|f| f.id != id);
+                if self.prompt_favorites.len() == before {
+                    return Err(FacadeError::FavoriteNotFound);
+                }
+                Ok(DispatchAck::LocalStateChanged)
+            }
         }
+    }
+
+    fn session_summary(&self, s: &Session) -> SessionSummaryVm {
+        let mut summary = SessionSummaryVm::from(s);
+        summary.title = self.session_titles.get(&s.id).cloned();
+        summary.mode = self.session_modes.get(&s.id).copied().unwrap_or(self.user_preferences.default_session_mode);
+        summary
+    }
+
+    /// Current user preferences (`Personal Settings`).
+    pub fn user_preferences(&self) -> &UserPreferencesVm {
+        &self.user_preferences
+    }
+
+    /// Saved prompt favorites ordered with pinned items first (`POL-UI-03`).
+    pub fn prompt_favorites(&self) -> Vec<PromptFavoriteVm> {
+        let mut out: Vec<PromptFavoriteVm> = self.prompt_favorites.iter().filter(|f| f.pinned).cloned().collect();
+        out.extend(self.prompt_favorites.iter().filter(|f| !f.pinned).cloned());
+        out
+    }
+
+    /// Returns the mode assigned to `session_id` (falling back to default preference).
+    pub fn session_mode(&self, session_id: SessionId) -> SessionMode {
+        self.session_modes.get(&session_id).copied().unwrap_or(self.user_preferences.default_session_mode)
+    }
+
+    /// Returns the custom title alias assigned to `session_id`, if any.
+    pub fn session_title(&self, session_id: SessionId) -> Option<&str> {
+        self.session_titles.get(&session_id).map(String::as_str)
+    }
+
+    /// Current session search query text.
+    pub fn session_query(&self) -> &str {
+        &self.session_query
+    }
+
+    /// Current session mode filter (`None` means all modes).
+    pub fn session_mode_filter(&self) -> Option<SessionMode> {
+        self.session_mode_filter
+    }
+
+    /// True when the session list is filtered to running/pending-approval sessions only.
+    pub fn session_busy_only(&self) -> bool {
+        self.session_busy_only
+    }
+
+    /// Sessions matching `session_query`, `session_mode_filter`, and `session_busy_only`.
+    pub fn filtered_sessions(&self) -> Vec<SessionSummaryVm> {
+        let q = self.session_query.trim().to_lowercase();
+        self.state
+            .sessions
+            .iter()
+            .map(|s| self.session_summary(s))
+            .filter(|s| {
+                if self.session_busy_only && !s.busy && s.pending_approvals == 0 {
+                    return false;
+                }
+                if let Some(mode) = self.session_mode_filter
+                    && s.mode != mode
+                {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                let ws = s.workspace.to_string_lossy().to_lowercase();
+                let title_match = s.title.as_ref().is_some_and(|t| t.to_lowercase().contains(&q));
+                let model_match = s.model.as_ref().is_some_and(|m| m.to_lowercase().contains(&q));
+                let mode_match =
+                    s.mode.label().to_lowercase().contains(&q) || s.mode.short_label().to_lowercase().contains(&q);
+                ws.contains(&q) || title_match || model_match || mode_match
+            })
+            .collect()
     }
 
     /// Light projection for always-visible chrome; see [`AppOverviewVm`].
@@ -341,7 +721,7 @@ impl<T: CommandTransport> AppFacade<T> {
         AppOverviewVm {
             connected: self.state.connected,
             status: self.state.status.clone(),
-            sessions: self.state.sessions.iter().map(SessionSummaryVm::from).collect(),
+            sessions: self.state.sessions.iter().map(|s| self.session_summary(s)).collect(),
             pending_approvals: self
                 .state
                 .pending_approvals()
@@ -356,7 +736,7 @@ impl<T: CommandTransport> AppFacade<T> {
         let AppOverviewVm { connected, status, sessions, pending_approvals } = self.overview();
 
         let active_session = self.selected_session.and_then(|id| self.state.session(id)).map(|s| ActiveSessionVm {
-            summary: SessionSummaryVm::from(s),
+            summary: self.session_summary(s),
             items: s.items.clone(),
             streaming: s.streaming.clone(),
             task: s.task.clone(),
@@ -372,6 +752,11 @@ impl<T: CommandTransport> AppFacade<T> {
             active_session,
             pending_approvals,
             workflows: self.state.workflows.clone(),
+            user_preferences: self.user_preferences.clone(),
+            prompt_favorites: self.prompt_favorites(),
+            session_query: self.session_query.clone(),
+            session_mode_filter: self.session_mode_filter,
+            session_busy_only: self.session_busy_only,
         }
     }
 
@@ -805,5 +1190,185 @@ mod tests {
         let panel = app.admin_panel();
         assert!(panel.invite.is_none());
         assert!(panel.artifact.is_none());
+    }
+
+    #[test]
+    fn user_preferences_and_prompt_favorites_enforce_secret_guard_and_pin_ordering() {
+        let mut app: AppFacade<MockTransport> = AppFacade::new(None);
+
+        // Starter favorites are pre-populated with web/blog workflows and zero secrets.
+        let initial = app.prompt_favorites();
+        assert_eq!(initial.len(), 4);
+        assert!(initial.iter().any(|f| f.label == "웹 최저가 비교" && f.mode == SessionMode::BrowserTask));
+        assert!(initial.iter().any(|f| f.label == "웹 페이지 요약" && f.mode == SessionMode::BrowserTask));
+        assert!(initial.iter().any(|f| f.label == "/browser-operator" && f.body == "/browser-operator "));
+        assert!(initial.iter().any(|f| f.label == "/naver-blog" && f.mode == SessionMode::BlogPost));
+
+        // Reject secret patterns in body or label (POL-UI-03).
+        for bad_body in [
+            "내 키는 sk-ant-api03-1234567890",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9",
+            "네이버 로그인 password=supersecret",
+            "API_KEY=abcd1234",
+        ] {
+            assert_eq!(
+                app.dispatch(AppIntent::SavePromptFavorite {
+                    id: None,
+                    label: "잘못된 프롬프트".into(),
+                    body: bad_body.into(),
+                    mode: SessionMode::GeneralChat,
+                    pinned: false,
+                }),
+                Err(FacadeError::SecretInFavoriteForbidden),
+                "secret body must be rejected: {bad_body}"
+            );
+        }
+        assert_eq!(
+            app.dispatch(AppIntent::SavePromptFavorite {
+                id: None,
+                label: "sk-ant-leak".into(),
+                body: "정상 본문".into(),
+                mode: SessionMode::GeneralChat,
+                pinned: false,
+            }),
+            Err(FacadeError::SecretInFavoriteForbidden)
+        );
+        assert_eq!(
+            app.dispatch(AppIntent::SavePromptFavorite {
+                id: None,
+                label: "빈 본문".into(),
+                body: "   ".into(),
+                mode: SessionMode::GeneralChat,
+                pinned: false,
+            }),
+            Err(FacadeError::EmptyMessage)
+        );
+
+        // Add an unpinned favorite, toggle pin, and delete.
+        assert_eq!(
+            app.dispatch(AppIntent::SavePromptFavorite {
+                id: Some("custom-1".into()),
+                label: String::new(),
+                body: "과장 형용사 빼고 사실 위주로 다듬어줘".into(),
+                mode: SessionMode::BlogPost,
+                pinned: false,
+            }),
+            Ok(DispatchAck::LocalStateChanged)
+        );
+        let after_add = app.prompt_favorites();
+        assert_eq!(after_add.len(), 5);
+        assert_eq!(after_add.last().unwrap().id, "custom-1");
+        assert!(!after_add.last().unwrap().pinned);
+        assert!(!after_add.last().unwrap().label.is_empty(), "empty label auto-derives from body");
+
+        assert_eq!(
+            app.dispatch(AppIntent::TogglePromptFavoritePin { id: "custom-1".into() }),
+            Ok(DispatchAck::LocalStateChanged)
+        );
+        assert!(app.prompt_favorites().iter().find(|f| f.id == "custom-1").unwrap().pinned);
+
+        assert_eq!(
+            app.dispatch(AppIntent::DeletePromptFavorite { id: "custom-1".into() }),
+            Ok(DispatchAck::LocalStateChanged)
+        );
+        assert_eq!(app.prompt_favorites().len(), 4);
+        assert_eq!(
+            app.dispatch(AppIntent::DeletePromptFavorite { id: "missing".into() }),
+            Err(FacadeError::FavoriteNotFound)
+        );
+
+        // UserPreferencesVm updates round-trip through snapshot.
+        let prefs = UserPreferencesVm {
+            appearance: AppearanceMode::Dark,
+            default_session_mode: SessionMode::BrowserTask,
+            default_model: Some("sonnet".into()),
+            cellular_preview_fallback: false,
+            notifications_enabled: false,
+        };
+        assert_eq!(app.dispatch(AppIntent::UpdateUserPreferences(prefs.clone())), Ok(DispatchAck::LocalStateChanged));
+        assert_eq!(app.snapshot().user_preferences, prefs);
+        assert_eq!(app.dispatch(AppIntent::SetAppearance(AppearanceMode::Light)), Ok(DispatchAck::LocalStateChanged));
+        assert_eq!(app.user_preferences().appearance, AppearanceMode::Light);
+    }
+
+    #[test]
+    fn session_modes_aliases_and_filters_project_cleanly() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+
+        // Set default mode to BrowserTask, then create s1 via default and s2 with explicit BlogPost mode.
+        app.dispatch(AppIntent::UpdateUserPreferences(UserPreferencesVm {
+            default_session_mode: SessionMode::BrowserTask,
+            ..UserPreferencesVm::default()
+        }))
+        .unwrap();
+
+        let (s1, s2, s3, t2) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        app.on_event(&host_ev(
+            1,
+            s1,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: Some("sonnet".into()),
+                workspace: "/web".into(),
+            },
+        ));
+        let DispatchAck::CommandSent(cmd2) = app
+            .create_session_with_mode(AgentKind::Claude, Some("opus".into()), "/blog".into(), SessionMode::BlogPost)
+            .unwrap()
+        else {
+            panic!("expected CommandSent");
+        };
+        app.on_event(&host_ev(
+            2,
+            s2,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: Some("opus".into()),
+                workspace: "/blog".into(),
+            },
+        ));
+        app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
+            cmd_id: cmd2,
+            outcome: Outcome::Ok { session_id: Some(s2), task_id: None },
+        }));
+        app.on_event(&host_ev(
+            3,
+            s3,
+            None,
+            EventBody::SessionCreated { agent: AgentKind::Claude, model: None, workspace: "/chat".into() },
+        ));
+        app.dispatch(AppIntent::SetSessionMode { session_id: s3, mode: SessionMode::GeneralChat }).unwrap();
+        app.dispatch(AppIntent::RenameSession { session_id: s2, title: Some("성수동 맛집 리뷰".into()) }).unwrap();
+        app.on_event(&host_ev(4, s2, Some(t2), EventBody::TaskStateChanged { state: TaskState::Running }));
+
+        assert_eq!(app.session_mode(s1), SessionMode::BrowserTask);
+        assert_eq!(app.session_mode(s2), SessionMode::BlogPost);
+        assert_eq!(app.session_mode(s3), SessionMode::GeneralChat);
+        assert_eq!(app.session_title(s2), Some("성수동 맛집 리뷰"));
+
+        // Mode filter: BrowserTask only -> [s1].
+        app.dispatch(AppIntent::SetSessionFilter {
+            query: String::new(),
+            mode_filter: Some(SessionMode::BrowserTask),
+            busy_only: false,
+        })
+        .unwrap();
+        assert_eq!(app.filtered_sessions().iter().map(|s| s.id).collect::<Vec<_>>(), vec![s1]);
+
+        // Busy-only filter -> [s2].
+        app.dispatch(AppIntent::SetSessionFilter { query: String::new(), mode_filter: None, busy_only: true }).unwrap();
+        assert_eq!(app.filtered_sessions().iter().map(|s| s.id).collect::<Vec<_>>(), vec![s2]);
+
+        // Query search matches custom session alias.
+        app.dispatch(AppIntent::SetSessionFilter { query: "성수동".into(), mode_filter: None, busy_only: false })
+            .unwrap();
+        assert_eq!(app.filtered_sessions().iter().map(|s| s.id).collect::<Vec<_>>(), vec![s2]);
+
+        // Clearing alias falls back to None.
+        app.dispatch(AppIntent::RenameSession { session_id: s2, title: Some("  ".into()) }).unwrap();
+        assert_eq!(app.session_title(s2), None);
     }
 }
