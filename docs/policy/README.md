@@ -19,7 +19,8 @@
 
 | 영역 | 파일 | 다루는 것 |
 | --- | --- | --- |
-| ORCH | `docs/policy/orch.md` | Build Plane 오케스트레이션 사전 티켓 할당, 경로 충돌 직렬화, 격리 worktree 병렬 실행, 보류 티켓 재확인 규칙 |
+| ORCH | `docs/policy/orch.md` | Build Plane 오케스트레이션 사전 티켓 할당, 경로 충돌 직렬화, 격리 worktree 병렬 실행, 보류 티켓 재확인, 기본 세션 오케스트레이션 모드 및 공통 코드 우선·토큰 최소화 병렬 개발 규칙 |
+| UX | `docs/policy/ux.md` | 채팅 모델 셀렉트, 모바일 저장 프롬프트·관전 표시, 좌측 aside 슬라이드 네비게이션, iOS 네이티브 입력 선택, 스트리밍 독립 스크롤 및 역방향 대화 히스토리 페이징 규칙 |
 
 영역 접두어는 다른 번호 체계(발견 접두어는 `project.config.json`의 `findingPrefixes`, 결정 `D`, 질문 `Q`, 검사 `I`·`P`·`W`, 관문 `M`)와 겹치지 않는다. 검사가 이를 지킨다.
 

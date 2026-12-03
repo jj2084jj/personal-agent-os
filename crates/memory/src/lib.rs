@@ -277,10 +277,12 @@ pub struct NewAuthorRubric {
     pub created_at_ms: Option<i64>,
 }
 
-/// Session execution mode (`S3` mode selector & `PromptFavorite` filter, `POL-UI-03`).
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Session execution mode (`S3` mode selector & `PromptFavorite` filter, `POL-UI-03`, `ORCH-05`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionTaskMode {
+    #[default]
+    Orchestration,
     GeneralChat,
     BrowserTask,
     BlogPost,
@@ -289,6 +291,7 @@ pub enum SessionTaskMode {
 impl SessionTaskMode {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Orchestration => "orchestration",
             Self::GeneralChat => "general_chat",
             Self::BrowserTask => "browser_task",
             Self::BlogPost => "blog_post",
@@ -297,6 +300,7 @@ impl SessionTaskMode {
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
+            "orchestration" => Some(Self::Orchestration),
             "general_chat" => Some(Self::GeneralChat),
             "browser_task" => Some(Self::BrowserTask),
             "blog_post" => Some(Self::BlogPost),
@@ -361,7 +365,7 @@ impl UserPreferencesRecord {
         Self {
             author_id: author_id.into(),
             theme: "system".into(),
-            default_mode: SessionTaskMode::GeneralChat,
+            default_mode: SessionTaskMode::Orchestration,
             default_model: None,
             cellular_preview_fallback: true,
             notifications_enabled: true,
@@ -2173,5 +2177,25 @@ mod tests {
 
         store.delete_prompt_favorite(None, true, "shared-1").unwrap();
         assert!(store.list_prompt_favorites("author-a", None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_task_mode_defaults_to_orchestration_and_preserves_legacy_wire_strings() {
+        assert_eq!(SessionTaskMode::default(), SessionTaskMode::Orchestration);
+        assert_eq!(SessionTaskMode::Orchestration.as_str(), "orchestration");
+        assert_eq!(SessionTaskMode::parse("orchestration"), Some(SessionTaskMode::Orchestration));
+        assert_eq!(SessionTaskMode::parse("general_chat"), Some(SessionTaskMode::GeneralChat));
+        assert_eq!(SessionTaskMode::parse("browser_task"), Some(SessionTaskMode::BrowserTask));
+        assert_eq!(SessionTaskMode::parse("blog_post"), Some(SessionTaskMode::BlogPost));
+        assert_eq!(SessionTaskMode::parse("unknown"), None);
+
+        let prefs = UserPreferencesRecord::default_for("author-default");
+        assert_eq!(prefs.default_mode, SessionTaskMode::Orchestration);
+
+        let store = MemoryStore::in_memory().unwrap();
+        assert_eq!(
+            store.user_preferences_or_default("author-default").unwrap().default_mode,
+            SessionTaskMode::Orchestration
+        );
     }
 }
