@@ -31,6 +31,17 @@
 - 티스토리 기본모드/마크다운/HTML 모드 전환 시 헤딩(`H2`/`H3`), 코드블록, 표, 인용구, 이미지 캡션 및 대체 텍스트(`alt`)가 깨지지 않는지 확인합니다.
 - 긴 본문은 단락 손실 없이 반영되었는지 저장 후 즉시 재조회해 비교합니다.
 
+### 도메인 하네스 압축 지침 (실측 REA 기반 — 장애 시 `docs/guides/tistory-blog-editor.md` 참조)
+- **URL 라우팅**: `^https?://[^/]+\.tistory\.com/manage/(newpost|post/\d+|newnotice|newpage|newtemplate)([/?#].*)?$` (커스텀 도메인은 경로 `/manage/newpost` + `#post-editor-app` 및 `Config.service === 'tistory'`로 2차 판별)
+- **네이티브 `confirm` 5지점**: 진입 자동저장(`"이어서 작성하시겠습니까"` — 임시저장 목록 선택 시 취소, 자동저장 복원 시 확인), 임시저장 불러오기(`"불러오시겠습니까"`), 임시저장 삭제, 모드 전환(`기본모드↔마크다운↔HTML`), 이탈 방지(`beforeunload`)
+- **핵심 영역·실측 Gotchas**:
+  - 본문은 동일 출처 iframe `#editor-tistory_ifr`(TinyMCE 4.9.6). 기존 임시저장본의 `figure[data-ke-type="image"]`를 덮어쓰지 않고 보존해야 `[##_Image|kage@..._##]` 치환 메타데이터가 유지됩니다.
+  - `맞춤법` 실행 시 상단 툴바를 `.grammar_wrapper`가 가로채므로, 툴바 조작 전 `.grammar_close`(`종료`)를 먼저 닫아야 합니다.
+  - `글자색`(`#mceu_7`)·`배경색`(`#mceu_8`) 내부 `.mce-open`은 `0×0` 히트박스이므로 상위 컨테이너 자체를 대상으로 합니다.
+  - 한글 슬러그 인코딩 오타 시 404 대신 무권한 화면이 뜨며, `blog.kakaocdn.net` 이미지는 페이지 내 `fetch` 시 CORS가 차단됩니다.
+  - 태그 입력(`input#tagText`) 후 Enter/쉼표 등록, 저장 확인 문구 `"작성 중인 글이 저장되었습니다."` 대조.
+  - **Ref**: 상세 6대 영역·번들 역분석 원문은 `docs/guides/tistory-blog-editor.md` (셀렉터 실패·UI 개편 시에만 조회).
+
 ## 3. 표준 실행 파이프라인
 
 ### 1단계: 입력 무결성 확인

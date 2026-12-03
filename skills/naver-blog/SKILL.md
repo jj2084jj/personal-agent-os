@@ -27,6 +27,17 @@
   - 대량 편집이나 이미지 캡션 일괄 반영 시 중간 단계마다 임시저장(`blog_draft_save`)을 수행해 유실을 방지합니다.
   - 핸드오프 중 사용자가 실수로 내용을 삭제했다면 즉시 저장하지 말고 `Ctrl+Z` / `Cmd+Z`로 복구한 뒤 재조회(`blog_draft_read`)로 상태를 확인합니다.
 
+### 도메인 하네스 압축 지침 (실측 REA 기반 — 장애 시 `docs/guides/naver-blog-editor.md` 참조)
+- **표준 진입 규칙 (아이디 하드코딩 금지)**: 사용자가 특정 `blogId`를 명시하지 않은 한 `https://section.blog.naver.com/`의 `글쓰기`(`GoBlogWrite.naver`, `target="_blank"` 새 탭)로 진입해 현재 로그인된 블로그(`blog.naver.com/{blogId}?Redirect=Write&`)로 연결합니다.
+- **프레임·입력 원칙**: 전체 UI는 `iframe#mainFrame`(`PostWriteForm.naver`) 내부에 격리되어 있으며, SmartEditor ONE 가상 문서 모델 특성상 가짜 DOM 수정이 증발하므로 어댑터의 진짜 입력(Real Input) 또는 검증된 문서 모델 반영 경로만 사용합니다.
+- **실측 Blocker 핵심 요약**:
+  - 진입 직후 자동저장 복구 모달(`.se-popup-alert-confirm`), 우측 도움말 패널(`.se-help-panel-close-button`), 열려 있는 발행 레이어를 먼저 정리해야 툴바 포인터 차단을 막을 수 있습니다.
+  - 지연 로딩(Lazy-load) 이미지는 각 `.se-component`를 스크롤해 실제 CDN URL을 로드한 뒤(`Referer: https://blog.naver.com/`) 검수하며, 원본 이미지·EXIF 유실 없이 배치하고 메인 컷 1장에 `대표`(`represent: true`)를 지정합니다.
+  - `수식`·`장소` 모달은 `Escape`만으로 닫히지 않으므로 `.se-popup-close-button` 닫기 버튼을 확인하고, `장소` 삽입은 `검색 → 항목 클릭 → 추가 → 확인` 3단계 확정을 따릅니다.
+  - 표·코드·이미지 선택 시 2단 속성 툴바(`.se-property-toolbar`) DOM이 언마운트되므로 서식 조작 전 텍스트 문단(`.se-text-paragraph`)에 다시 포커스합니다.
+  - 상단 본문 해시태그는 공백으로 구분해 `getTags()` 발행 태그와 자동 연동되는지 재조회로 확인하고, 저장 후 `"임시저장이 완료되었습니다."` 토스트를 검증합니다.
+  - **Ref**: 상세 6대 영역·Blocker 8종·리뷰 표준 템플릿 원문은 `docs/guides/naver-blog-editor.md` (셀렉터 실패·UI 개편 시에만 조회).
+
 ### 블로그 글 구조 참고 (맛집·방문 리뷰 섹션 템플릿)
 승인된 `DraftRevision`이 맛집/방문 리뷰 구조를 따를 때, 스마트에디터 컴포넌트 배치와 캡션 정렬을 아래 순서 기준으로 대조합니다. *(주의: 승인된 원고에 없는 항목을 채널 편집자가 임의로 추가하지 않습니다.)*
 
