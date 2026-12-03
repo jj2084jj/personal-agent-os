@@ -64,10 +64,14 @@ impl AppearanceMode {
     }
 }
 
-/// Task/conversation mode for a session (`S2`/`S3` & `Personal Settings`).
+/// Default number of latest chat transcript items rendered per page (`UX-05`, `D-011`).
+pub const DEFAULT_CHAT_PAGE_SIZE: usize = 30;
+
+/// Task/conversation mode for a session (`S2`/`S3` & `Personal Settings`, `ORCH-05`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SessionMode {
     #[default]
+    Orchestration,
     GeneralChat,
     BrowserTask,
     BlogPost,
@@ -76,6 +80,7 @@ pub enum SessionMode {
 impl SessionMode {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Orchestration => "오케스트레이션",
             Self::BrowserTask => "웹(ego-browser)",
             Self::GeneralChat => "일반 대화",
             Self::BlogPost => "블로그",
@@ -84,6 +89,7 @@ impl SessionMode {
 
     pub fn short_label(self) -> &'static str {
         match self {
+            Self::Orchestration => "오케스트",
             Self::BrowserTask => "웹작업",
             Self::GeneralChat => "일반",
             Self::BlogPost => "블로그",
@@ -92,6 +98,7 @@ impl SessionMode {
 
     pub fn as_wire_str(self) -> &'static str {
         match self {
+            Self::Orchestration => "orchestration",
             Self::GeneralChat => "general_chat",
             Self::BrowserTask => "browser_task",
             Self::BlogPost => "blog_post",
@@ -100,10 +107,137 @@ impl SessionMode {
 
     pub fn from_wire_str(raw: &str) -> Self {
         match raw {
+            "orchestration" => Self::Orchestration,
+            "general_chat" => Self::GeneralChat,
             "browser_task" => Self::BrowserTask,
             "blog_post" => Self::BlogPost,
-            _ => Self::GeneralChat,
+            _ => Self::Orchestration,
         }
+    }
+}
+
+/// Outcome of classifying a prompt under `SessionMode::Orchestration` (`ORCH-05`, `D-006`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntentClassification {
+    Matched(SessionMode),
+    Ambiguous { question: String },
+}
+
+/// Classifies an orchestration prompt into a concrete `SessionMode`, or returns an explicit
+/// clarifying question when the input is vague, too short, or spans conflicting modes (`ORCH-05`).
+pub fn classify_orchestration_intent(input: &str) -> IntentClassification {
+    let trimmed = input.trim();
+    let lower = trimmed.to_lowercase();
+
+    let ask_back = || {
+        IntentClassification::Ambiguous {
+        question: "어떤 작업 모드로 진행할까요? (웹 작업 / 블로그 작성 / 일반 대화·코드) 원하는 작업 내용을 한 줄로 알려주세요."
+            .to_string(),
+    }
+    };
+
+    if trimmed.is_empty() {
+        return ask_back();
+    }
+
+    const GENERIC_INPUTS: &[&str] = &[
+        "해줘",
+        "처리해",
+        "처리해줘",
+        "이거 처리해",
+        "이거 해줘",
+        "부탁해",
+        "부탁해줘",
+        "도와줘",
+        "진행해",
+        "시작해",
+        "알아서 해줘",
+        "do it",
+        "help",
+        "please",
+    ];
+    if GENERIC_INPUTS.iter().any(|g| lower == *g) {
+        return ask_back();
+    }
+
+    const BROWSER_CUES: &[&str] = &[
+        "http://",
+        "https://",
+        "ego-browser",
+        "/browser",
+        "브라우저",
+        "웹",
+        "사이트",
+        "페이지",
+        "크롤링",
+        "스크래핑",
+        "최저가",
+        "쇼핑몰",
+        "관전",
+        "spectate",
+        "browser",
+        "website",
+        "webpage",
+        "scrape",
+        "crawl",
+        "url",
+    ];
+    const BLOG_CUES: &[&str] = &[
+        "/naver-blog",
+        "블로그",
+        "포스팅",
+        "포스트",
+        "티스토리",
+        "글 작성",
+        "글 써",
+        "초안",
+        "원고",
+        "아티클",
+        "기사",
+        "blog",
+        "article",
+        "draft",
+        "publish",
+    ];
+    const GENERAL_CUES: &[&str] = &[
+        "코드",
+        "버그",
+        "리팩터",
+        "리팩토링",
+        "테스트",
+        "함수",
+        "컴파일",
+        "설명해",
+        "알려줘",
+        "질문",
+        "요약해",
+        "번역",
+        "비교해",
+        "정리해",
+        "rust",
+        "cargo",
+        "git",
+        "sql",
+        "api",
+        "code",
+        "bug",
+        "refactor",
+        "test",
+        "explain",
+        "summarize",
+        "translate",
+        "chat",
+    ];
+
+    let has_browser = BROWSER_CUES.iter().any(|cue| lower.contains(cue));
+    let has_blog = BLOG_CUES.iter().any(|cue| lower.contains(cue));
+    let has_general = GENERAL_CUES.iter().any(|cue| lower.contains(cue));
+
+    match (has_browser, has_blog, has_general) {
+        (true, false, _) => IntentClassification::Matched(SessionMode::BrowserTask),
+        (false, true, _) => IntentClassification::Matched(SessionMode::BlogPost),
+        (false, false, true) => IntentClassification::Matched(SessionMode::GeneralChat),
+        _ => ask_back(),
     }
 }
 
@@ -132,7 +266,7 @@ impl Default for UserPreferencesVm {
     fn default() -> Self {
         Self {
             appearance: AppearanceMode::System,
-            default_session_mode: SessionMode::GeneralChat,
+            default_session_mode: SessionMode::Orchestration,
             default_model: None,
             cellular_preview_fallback: true,
             notifications_enabled: true,
@@ -234,6 +368,7 @@ pub enum AppIntent {
     SwitchToPreviewFallback,
     RequestOwnerHostAuthHelp { reason: String },
     CompleteOwnerHostAuthHelp,
+    LoadOlderMessages { session_id: SessionId, step: usize },
 }
 
 /// Admin data slices refreshed through the facade.
@@ -310,7 +445,7 @@ impl From<&Session> for SessionSummaryVm {
             model: s.model.clone(),
             workspace: s.workspace.clone(),
             title: None,
-            mode: SessionMode::GeneralChat,
+            mode: SessionMode::Orchestration,
             busy: s.busy(),
             pending_approvals: s.pending_approvals().count(),
             cost_usd: s.cost_usd,
@@ -324,6 +459,8 @@ impl From<&Session> for SessionSummaryVm {
 pub struct ActiveSessionVm {
     pub summary: SessionSummaryVm,
     pub items: Vec<Item>,
+    pub has_more_history: bool,
+    pub total_items: usize,
     pub streaming: String,
     pub task: Option<(TaskId, TaskState)>,
     pub artifacts: Vec<PathBuf>,
@@ -472,6 +609,7 @@ pub struct AppFacade<T: CommandTransport = Connection> {
     prompt_favorites: Vec<PromptFavoriteVm>,
     session_modes: HashMap<SessionId, SessionMode>,
     session_titles: HashMap<SessionId, String>,
+    visible_item_limits: HashMap<SessionId, usize>,
     session_query: String,
     session_mode_filter: Option<SessionMode>,
     session_busy_only: bool,
@@ -492,6 +630,7 @@ impl<T: CommandTransport> AppFacade<T> {
             prompt_favorites: default_prompt_favorites(),
             session_modes: HashMap::new(),
             session_titles: HashMap::new(),
+            visible_item_limits: HashMap::new(),
             session_query: String::new(),
             session_mode_filter: None,
             session_busy_only: false,
@@ -527,6 +666,7 @@ impl<T: CommandTransport> AppFacade<T> {
             ClientEvent::Host(HostMsg::Event(Event { session_id, body: EventBody::SessionClosed, .. })) => {
                 self.session_modes.remove(session_id);
                 self.session_titles.remove(session_id);
+                self.visible_item_limits.remove(session_id);
             }
             ClientEvent::Host(HostMsg::QueryResult { result: QueryResult::PromptFavorites { favorites }, .. }) => {
                 self.prompt_favorites = favorites
@@ -824,6 +964,14 @@ impl<T: CommandTransport> AppFacade<T> {
                 }
                 Ok(DispatchAck::LocalStateChanged)
             }
+            AppIntent::LoadOlderMessages { session_id, step } => {
+                let total = self.state.session(session_id).ok_or(FacadeError::NoActiveSession)?.items.len();
+                let current = self.visible_item_limits.get(&session_id).copied().unwrap_or(DEFAULT_CHAT_PAGE_SIZE);
+                let increment = if step == 0 { DEFAULT_CHAT_PAGE_SIZE } else { step };
+                let next = current.saturating_add(increment).min(total);
+                self.visible_item_limits.insert(session_id, next);
+                Ok(DispatchAck::LocalStateChanged)
+            }
         }
     }
 
@@ -919,12 +1067,19 @@ impl<T: CommandTransport> AppFacade<T> {
     pub fn snapshot(&self) -> AppSnapshot {
         let AppOverviewVm { connected, status, sessions, pending_approvals } = self.overview();
 
-        let active_session = self.selected_session.and_then(|id| self.state.session(id)).map(|s| ActiveSessionVm {
-            summary: self.session_summary(s),
-            items: s.items.clone(),
-            streaming: s.streaming.clone(),
-            task: s.task.clone(),
-            artifacts: s.artifacts.clone(),
+        let active_session = self.selected_session.and_then(|id| self.state.session(id)).map(|s| {
+            let total_items = s.items.len();
+            let visible_limit = self.visible_item_limits.get(&s.id).copied().unwrap_or(DEFAULT_CHAT_PAGE_SIZE);
+            let start = total_items.saturating_sub(visible_limit);
+            ActiveSessionVm {
+                summary: self.session_summary(s),
+                items: s.items[start..].to_vec(),
+                has_more_history: start > 0,
+                total_items,
+                streaming: s.streaming.clone(),
+                task: s.task.clone(),
+                artifacts: s.artifacts.clone(),
+            }
         });
 
         AppSnapshot {
@@ -1784,5 +1939,85 @@ mod tests {
         let providers = panel.providers.as_ref().expect("providers projected");
         assert_eq!(providers.len(), 1);
         assert!(providers[0].gate_ready);
+    }
+
+    #[test]
+    fn session_mode_defaults_to_orchestration_and_classifies_intents() {
+        assert_eq!(SessionMode::default(), SessionMode::Orchestration);
+        assert_eq!(SessionMode::Orchestration.label(), "오케스트레이션");
+        assert_eq!(SessionMode::Orchestration.short_label(), "오케스트");
+        assert_eq!(SessionMode::Orchestration.as_wire_str(), "orchestration");
+        assert_eq!(SessionMode::from_wire_str("orchestration"), SessionMode::Orchestration);
+        assert_eq!(SessionMode::from_wire_str("general_chat"), SessionMode::GeneralChat);
+        assert_eq!(SessionMode::from_wire_str("browser_task"), SessionMode::BrowserTask);
+        assert_eq!(SessionMode::from_wire_str("blog_post"), SessionMode::BlogPost);
+        assert_eq!(UserPreferencesVm::default().default_session_mode, SessionMode::Orchestration);
+
+        assert_eq!(
+            classify_orchestration_intent("https://example.com 웹 페이지 최저가 비교해줘"),
+            IntentClassification::Matched(SessionMode::BrowserTask)
+        );
+        assert_eq!(
+            classify_orchestration_intent("네이버 블로그 초안 작성해줘"),
+            IntentClassification::Matched(SessionMode::BlogPost)
+        );
+        assert_eq!(
+            classify_orchestration_intent("Rust 코드 리팩토링 방법 설명해줘"),
+            IntentClassification::Matched(SessionMode::GeneralChat)
+        );
+
+        for vague in ["", "   ", "해줘", "이거 처리해", "부탁해", "웹 크롤링해서 블로그 포스팅해줘"]
+        {
+            assert!(
+                matches!(classify_orchestration_intent(vague), IntentClassification::Ambiguous { .. }),
+                "expected Ambiguous ask-back for `{vague}`"
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_chat_pagination_slices_latest_tail_and_loads_older_messages() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        let sid = Uuid::now_v7();
+        app.on_event(&host_ev(
+            1,
+            sid,
+            None,
+            EventBody::SessionCreated { agent: AgentKind::Mock, model: None, workspace: "/w".into() },
+        ));
+
+        let total = DEFAULT_CHAT_PAGE_SIZE + 25;
+        for i in 0..total {
+            let tid = Uuid::now_v7();
+            app.on_event(&host_ev((i + 2) as u64, sid, Some(tid), EventBody::TaskCreated { text: format!("msg-{i}") }));
+        }
+
+        let snap = app.snapshot();
+        let active = snap.active_session.expect("active session");
+        assert_eq!(active.total_items, total);
+        assert!(active.has_more_history);
+        assert_eq!(active.items.len(), DEFAULT_CHAT_PAGE_SIZE);
+        assert!(matches!(&active.items[0], Item::User(t) if t == "msg-25"));
+        assert!(matches!(active.items.last().unwrap(), Item::User(t) if t == &format!("msg-{}", total - 1)));
+
+        // Load 15 older messages -> 45 visible, still 10 hidden.
+        assert_eq!(
+            app.dispatch(AppIntent::LoadOlderMessages { session_id: sid, step: 15 }),
+            Ok(DispatchAck::LocalStateChanged)
+        );
+        let active = app.snapshot().active_session.unwrap();
+        assert_eq!(active.items.len(), DEFAULT_CHAT_PAGE_SIZE + 15);
+        assert!(active.has_more_history);
+        assert!(matches!(&active.items[0], Item::User(t) if t == "msg-10"));
+
+        // Load remaining older messages -> clamped to total, has_more_history == false.
+        assert_eq!(
+            app.dispatch(AppIntent::LoadOlderMessages { session_id: sid, step: 50 }),
+            Ok(DispatchAck::LocalStateChanged)
+        );
+        let active = app.snapshot().active_session.unwrap();
+        assert_eq!(active.items.len(), total);
+        assert!(!active.has_more_history);
+        assert!(matches!(&active.items[0], Item::User(t) if t == "msg-0"));
     }
 }
