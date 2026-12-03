@@ -1,6 +1,7 @@
 //! Pure domain rules: task transitions, tool policy, approval integrity. No IO.
 
 pub mod coordinator;
+pub mod holdout;
 pub mod orchestration;
 
 use pao_protocol::{ApprovalId, ApprovalRequest, Risk, TaskId, TaskState, WorkflowSpec};
