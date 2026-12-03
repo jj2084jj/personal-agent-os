@@ -1,6 +1,7 @@
 //! The single actor that owns all state. Every change is an event: appended to
 //! SQLite, applied to the in-memory projection, then broadcast. Boot = replay.
 
+use crate::memory_bridge::HostMemory;
 use pao_agents::{AgentControl, AgentEvent, AgentHandle, StartSpec};
 use pao_core::{ApprovalError, Decision, PolicyCtx};
 use pao_protocol::*;
@@ -171,9 +172,14 @@ pub struct Subscription {
 pub struct EngineHandle {
     tx: mpsc::UnboundedSender<Msg>,
     owners: SessionOwners,
+    memory: HostMemory,
 }
 
 impl EngineHandle {
+    pub fn memory(&self) -> &HostMemory {
+        &self.memory
+    }
+
     pub async fn command(&self, cmd_id: CommandId, cmd: Command) -> Outcome {
         self.command_scoped(cmd_id, cmd, OwnershipScope::Owner).await
     }
@@ -238,6 +244,7 @@ struct Pending {
 pub struct Engine {
     cfg: Config,
     store: Store,
+    memory: HostMemory,
     sessions: HashMap<SessionId, Session>,
     owners: SessionOwners,
     approval_sessions: HashMap<ApprovalId, SessionId>,
@@ -259,15 +266,26 @@ fn err(code: ErrorCode, message: impl Into<String>) -> Outcome {
 }
 
 impl Engine {
+    /// Returns the Host's `pao-memory` bridge handle (`<data_dir>/memory.db`).
+    pub fn memory(&self) -> &HostMemory {
+        &self.memory
+    }
+
     /// Replays the log, marks work that was in flight as interrupted, starts the actor.
     pub fn spawn(cfg: Config, store: Store) -> pao_store::Result<EngineHandle> {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (live, _) = broadcast::channel(4096);
         let cfg_dir = cfg.data_dir.clone();
         let owners = Arc::new(RwLock::new(Self::load_owners(&cfg_dir)));
+        let memory = if cfg_dir.is_dir() { HostMemory::open_in_data_dir(&cfg_dir) } else { HostMemory::in_memory() }
+            .map_err(|e| match e {
+                pao_memory::MemoryError::Db(db_err) => db_err,
+                other => pao_store::Error::InvalidParameterName(other.to_string()),
+            })?;
         let mut e = Engine {
             cfg,
             store,
+            memory: memory.clone(),
             sessions: HashMap::new(),
             owners: owners.clone(),
             approval_sessions: HashMap::new(),
@@ -302,7 +320,7 @@ impl Engine {
                 }
             }
         });
-        Ok(EngineHandle { tx, owners })
+        Ok(EngineHandle { tx, owners, memory })
     }
 
     fn load_owners(data_dir: &Path) -> HashMap<SessionId, OwnershipScope> {
@@ -855,6 +873,9 @@ impl Engine {
             "events.db",
             "events.db-wal",
             "events.db-shm",
+            "memory.db",
+            "memory.db-wal",
+            "memory.db-shm",
             "vault.enc",
             "accounts.json",
             "devices.json",
