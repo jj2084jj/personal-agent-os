@@ -339,10 +339,13 @@ pub enum ApprovalResponse {
     },
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
+    #[default]
     Claude,
+    Agy,
+    Codex,
     /// Scripted fake agent for tests.
     Mock,
 }

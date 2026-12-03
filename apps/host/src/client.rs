@@ -54,7 +54,12 @@ pub async fn run(url: &str, token: String) -> anyhow::Result<()> {
                     continue;
                 }
                 Some("/new") => Command::CreateSession {
-                    agent: if parts.next() == Some("mock") { AgentKind::Mock } else { AgentKind::Claude },
+                    agent: match parts.next() {
+                        Some("mock") => AgentKind::Mock,
+                        Some("agy") => AgentKind::Agy,
+                        Some("codex") => AgentKind::Codex,
+                        _ => AgentKind::Claude,
+                    },
                     workspace: parts.next().map(Into::into).unwrap_or(std::env::current_dir()?),
                     model: parts.next().map(Into::into),
                 },

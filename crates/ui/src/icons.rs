@@ -29,6 +29,8 @@ pub enum LucideIcon {
     ArrowDown,
     /// Model selector dropdown (`chevron-down`).
     ChevronDown,
+    /// Stop generation (`square`).
+    StopSquare,
 }
 
 /// Renders a Lucide vector icon scaled to `size` (in logical pixels) using `color`.
@@ -134,6 +136,9 @@ pub fn lucide_icon(icon: LucideIcon, size: f32, color: Hsla) -> impl IntoElement
                 }
                 LucideIcon::ChevronDown => {
                     draw_polyline(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)], false);
+                }
+                LucideIcon::StopSquare => {
+                    draw_polyline(&[(6.0, 6.0), (18.0, 6.0), (18.0, 18.0), (6.0, 18.0)], true);
                 }
             }
         },

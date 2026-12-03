@@ -1,7 +1,9 @@
 //! AI CLI adapters. Each runs the CLI as a child process and normalizes its
 //! stream into `AgentEvent`s. The host answers every tool permission request.
 
+mod agy;
 mod claude;
+mod codex;
 mod mock;
 pub mod providers;
 
@@ -66,6 +68,10 @@ pub struct StartSpec {
     pub resume_token: Option<String>,
     /// Path to the `claude` binary.
     pub claude_bin: PathBuf,
+    /// Path to the `agy` (Antigravity CLI) binary.
+    pub agy_bin: PathBuf,
+    /// Path to the `codex` binary.
+    pub codex_bin: PathBuf,
     /// Extra paths the agent's shell must not read (e.g. the host data dir).
     pub deny_read: Vec<PathBuf>,
     /// The host's MCP server (browser/account/skill tools), if enabled.
@@ -91,6 +97,8 @@ pub fn start(spec: StartSpec, events: UnboundedSender<AgentEvent>) -> std::io::R
     let (tx, rx) = unbounded_channel();
     match spec.kind {
         AgentKind::Claude => claude::spawn(spec, rx, events)?,
+        AgentKind::Agy => agy::spawn(spec, rx, events)?,
+        AgentKind::Codex => codex::spawn(spec, rx, events)?,
         AgentKind::Mock => mock::spawn(spec, rx, events),
     }
     Ok(AgentHandle { control: tx })

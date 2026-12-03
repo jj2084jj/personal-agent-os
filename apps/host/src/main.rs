@@ -46,6 +46,8 @@ async fn main() -> anyhow::Result<()> {
             let token = pao_host::load_or_create_token(&dir)?;
             let cfg = Config {
                 claude_bin: std::env::var_os("PAO_CLAUDE_BIN").map(PathBuf::from).unwrap_or_else(|| "claude".into()),
+                agy_bin: std::env::var_os("PAO_AGY_BIN").map(PathBuf::from).unwrap_or_else(|| "agy".into()),
+                codex_bin: std::env::var_os("PAO_CODEX_BIN").map(PathBuf::from).unwrap_or_else(|| "codex".into()),
                 mcp: Some((std::env::current_exe()?, ego_bin())),
                 task_budget_usd: std::env::var("PAO_TASK_BUDGET_USD").ok().and_then(|v| v.parse().ok()),
                 ..Config::new(dir.clone())

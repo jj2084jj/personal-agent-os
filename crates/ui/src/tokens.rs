@@ -26,6 +26,10 @@ pub const RADIUS_INPUT_MD: f32 = 12.0;
 pub const QR_SURFACE_LIGHT_HEX: u32 = 0xffffff;
 /// Static high-contrast QR module ink (`#0a0b0d`) preserved across Light and Dark modes (ADR-023).
 pub const QR_MODULE_DARK_HEX: u32 = 0x0a0b0d;
+/// Static subtle QR border (`#dee1e6`) preserved across Light and Dark modes (ADR-023).
+pub const QR_BORDER_LIGHT_HEX: u32 = 0xdee1e6;
+/// Minimum interactive touch target height on compact/mobile viewports (`DESIGN.md` 44px CTA height).
+pub const TOUCH_TARGET_MIN_COMPACT: f32 = 44.0;
 
 /// Exact 24-bit RGB hex values mapped 1:1 from root `DESIGN.md` (`Coinbase-design-analysis`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +201,13 @@ impl DesignTokens {
             AppearanceMode::Dark => Self::coinbase_dark(),
             AppearanceMode::System => Self::for_window_appearance(window_appearance),
         }
+    }
+
+    /// Translucent text selection highlight derived from `accent_primary`.
+    pub fn selection_bg(&self) -> Hsla {
+        let mut c = self.accent_primary;
+        c.a = if self.is_dark { 0.32 } else { 0.22 };
+        c
     }
 }
 

@@ -257,6 +257,7 @@ pub struct PromptFavoriteVm {
 pub struct UserPreferencesVm {
     pub appearance: AppearanceMode,
     pub default_session_mode: SessionMode,
+    pub default_agent: AgentKind,
     pub default_model: Option<String>,
     pub cellular_preview_fallback: bool,
     pub notifications_enabled: bool,
@@ -267,10 +268,31 @@ impl Default for UserPreferencesVm {
         Self {
             appearance: AppearanceMode::System,
             default_session_mode: SessionMode::Orchestration,
+            default_agent: AgentKind::Claude,
             default_model: None,
             cellular_preview_fallback: true,
             notifications_enabled: true,
         }
+    }
+}
+
+/// Human-readable display name for an [`AgentKind`] across desktop and mobile UIs.
+pub fn agent_display_label(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Claude => "Claude Code",
+        AgentKind::Agy => "Antigravity (agy)",
+        AgentKind::Codex => "Codex CLI",
+        AgentKind::Mock => "Mock",
+    }
+}
+
+/// Compact pill label for an [`AgentKind`].
+pub fn agent_short_label(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Claude => "Claude",
+        AgentKind::Agy => "agy",
+        AgentKind::Codex => "Codex",
+        AgentKind::Mock => "Mock",
     }
 }
 
@@ -604,6 +626,7 @@ pub struct AppFacade<T: CommandTransport = Connection> {
     selected_session: Option<SessionId>,
     pending_create: Option<CommandId>,
     pending_create_mode: Option<SessionMode>,
+    pending_send_sessions: HashMap<SessionId, bool>,
     section: AppSection,
     user_preferences: UserPreferencesVm,
     prompt_favorites: Vec<PromptFavoriteVm>,
@@ -625,6 +648,7 @@ impl<T: CommandTransport> AppFacade<T> {
             selected_session: None,
             pending_create: None,
             pending_create_mode: None,
+            pending_send_sessions: HashMap::new(),
             section: AppSection::Chat,
             user_preferences: UserPreferencesVm::default(),
             prompt_favorites: default_prompt_favorites(),
@@ -663,10 +687,36 @@ impl<T: CommandTransport> AppFacade<T> {
                 let default_mode = self.pending_create_mode.unwrap_or(self.user_preferences.default_session_mode);
                 self.session_modes.entry(*session_id).or_insert(default_mode);
             }
+            ClientEvent::Disconnected { .. } => {
+                self.pending_send_sessions.clear();
+            }
+            ClientEvent::Host(HostMsg::Event(Event {
+                session_id,
+                body: EventBody::TaskCreated { .. } | EventBody::TaskStateChanged { .. },
+                ..
+            })) => {
+                let pending_cancel = self.pending_send_sessions.remove(session_id).unwrap_or(false);
+                if pending_cancel
+                    && let EventBody::TaskCreated { .. } = &match event {
+                        ClientEvent::Host(HostMsg::Event(ev)) => &ev.body,
+                        _ => unreachable!(),
+                    }
+                    && let Event { task_id: Some(tid), .. } = match event {
+                        ClientEvent::Host(HostMsg::Event(ev)) => ev,
+                        _ => unreachable!(),
+                    }
+                {
+                    let _ = self.send_cmd(Command::Cancel { task_id: *tid });
+                }
+            }
+            ClientEvent::Host(HostMsg::CommandResult { outcome: Outcome::Err { .. }, .. }) => {
+                self.pending_send_sessions.clear();
+            }
             ClientEvent::Host(HostMsg::Event(Event { session_id, body: EventBody::SessionClosed, .. })) => {
                 self.session_modes.remove(session_id);
                 self.session_titles.remove(session_id);
                 self.visible_item_limits.remove(session_id);
+                self.pending_send_sessions.remove(session_id);
             }
             ClientEvent::Host(HostMsg::QueryResult { result: QueryResult::PromptFavorites { favorites }, .. }) => {
                 self.prompt_favorites = favorites
@@ -759,6 +809,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 }
                 let session_id = self.selected_session.ok_or(FacadeError::NoActiveSession)?;
                 let id = self.send_cmd(Command::SendMessage { session_id, text: trimmed.to_string() })?;
+                self.pending_send_sessions.insert(session_id, false);
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::SetModel { model } => {
@@ -775,14 +826,21 @@ impl<T: CommandTransport> AppFacade<T> {
             }
             AppIntent::CancelActiveTask => {
                 let session_id = self.selected_session.ok_or(FacadeError::NoActiveSession)?;
-                let task_id = self
+                if let Some(task_id) = self
                     .state
                     .session(session_id)
                     .filter(|s| s.busy())
                     .and_then(|s| s.task.as_ref().map(|(tid, _)| *tid))
-                    .ok_or(FacadeError::NoRunningTask)?;
-                let id = self.send_cmd(Command::Cancel { task_id })?;
-                Ok(DispatchAck::CommandSent(id))
+                {
+                    self.pending_send_sessions.remove(&session_id);
+                    let id = self.send_cmd(Command::Cancel { task_id })?;
+                    Ok(DispatchAck::CommandSent(id))
+                } else if let Some(pending_cancel) = self.pending_send_sessions.get_mut(&session_id) {
+                    *pending_cancel = true;
+                    Ok(DispatchAck::LocalStateChanged)
+                } else {
+                    Err(FacadeError::NoRunningTask)
+                }
             }
             AppIntent::EmergencyStop => {
                 let id = self.send_cmd(Command::EmergencyStop)?;
@@ -979,6 +1037,9 @@ impl<T: CommandTransport> AppFacade<T> {
         let mut summary = SessionSummaryVm::from(s);
         summary.title = self.session_titles.get(&s.id).cloned();
         summary.mode = self.session_modes.get(&s.id).copied().unwrap_or(self.user_preferences.default_session_mode);
+        if self.pending_send_sessions.contains_key(&s.id) {
+            summary.busy = true;
+        }
         summary
     }
 
@@ -1041,9 +1102,11 @@ impl<T: CommandTransport> AppFacade<T> {
                 let ws = s.workspace.to_string_lossy().to_lowercase();
                 let title_match = s.title.as_ref().is_some_and(|t| t.to_lowercase().contains(&q));
                 let model_match = s.model.as_ref().is_some_and(|m| m.to_lowercase().contains(&q));
+                let agent_match = agent_display_label(s.agent).to_lowercase().contains(&q)
+                    || agent_short_label(s.agent).to_lowercase().contains(&q);
                 let mode_match =
                     s.mode.label().to_lowercase().contains(&q) || s.mode.short_label().to_lowercase().contains(&q);
-                ws.contains(&q) || title_match || model_match || mode_match
+                ws.contains(&q) || title_match || model_match || agent_match || mode_match
             })
             .collect()
     }
@@ -1655,7 +1718,8 @@ mod tests {
         let prefs = UserPreferencesVm {
             appearance: AppearanceMode::Dark,
             default_session_mode: SessionMode::BrowserTask,
-            default_model: Some("sonnet".into()),
+            default_agent: AgentKind::Agy,
+            default_model: Some("gemini-2.5-pro".into()),
             cellular_preview_fallback: false,
             notifications_enabled: false,
         };
@@ -2019,5 +2083,41 @@ mod tests {
         assert_eq!(active.items.len(), total);
         assert!(!active.has_more_history);
         assert!(matches!(&active.items[0], Item::User(t) if t == "msg-0"));
+    }
+
+    #[test]
+    fn stop_generation_works_during_cold_spawn_and_multi_agent_labels_resolve() {
+        assert_eq!(agent_display_label(AgentKind::Claude), "Claude Code");
+        assert_eq!(agent_display_label(AgentKind::Agy), "Antigravity (agy)");
+        assert_eq!(agent_display_label(AgentKind::Codex), "Codex CLI");
+        assert_eq!(agent_short_label(AgentKind::Agy), "agy");
+
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+        let sid = Uuid::now_v7();
+        app.on_event(&host_ev(
+            1,
+            sid,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Agy,
+                model: Some("gemini-2.5-pro".into()),
+                workspace: "/agy-ws".into(),
+            },
+        ));
+
+        // Immediately after SendMessage (before TaskCreated arrives), session reports busy and can be cancelled.
+        assert!(matches!(
+            app.dispatch(AppIntent::SendMessage { text: "테스트 질문".into() }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert!(app.snapshot().active_session.unwrap().summary.busy);
+        assert_eq!(app.dispatch(AppIntent::CancelActiveTask), Ok(DispatchAck::LocalStateChanged));
+
+        // When TaskCreated arrives from Host, the queued cancel automatically sends Command::Cancel { task_id }.
+        let tid = Uuid::now_v7();
+        app.on_event(&host_ev(2, sid, Some(tid), EventBody::TaskCreated { text: "테스트 질문".into() }));
+        let sent = app.transport.as_ref().unwrap().commands.borrow();
+        assert!(sent.iter().any(|(_, cmd)| matches!(cmd, Command::Cancel { task_id } if *task_id == tid)));
     }
 }
