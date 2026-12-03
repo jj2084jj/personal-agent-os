@@ -3,6 +3,15 @@
 //! successful pairing), a build-time `PAO_INVITE`, or the onboarding screen
 //! (paste the invite copied on the Mac). The device key also lives in the Keychain.
 
+/// Default workspace sent by iOS/remote device clients (`Role::Device`).
+/// Empty path tells `pao-host` to assign `device-workspaces/<device_id>` automatically.
+#[cfg(any(target_os = "ios", test))]
+fn default_device_workspace(configured: Option<&str>) -> String {
+    match configured.map(str::trim) {
+        Some(path) if !path.is_empty() && !path.starts_with('/') => path.to_string(),
+        _ => String::new(),
+    }
+}
 /// Trims whitespace/newlines and strips accidental matching surrounding quotes
 /// (e.g., from shell snippets or iPhone clipboard copy/paste).
 #[cfg(any(target_os = "ios", test))]
@@ -84,7 +93,7 @@ fn main() {
             WindowOptions::default(),
             initial,
             Some(Box::new(connect)),
-            WORKSPACE.unwrap_or("/").to_string(),
+            default_device_workspace(WORKSPACE),
         );
         cx.activate(true);
     });
@@ -97,7 +106,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_invite;
+    use super::{default_device_workspace, sanitize_invite};
+
+    #[test]
+    fn default_device_workspace_avoids_forbidden_absolute_paths() {
+        assert_eq!(default_device_workspace(None), "");
+        assert_eq!(default_device_workspace(Some("/")), "");
+        assert_eq!(default_device_workspace(Some("/Users/joeun/Desktop/work")), "");
+        assert_eq!(default_device_workspace(Some("  ")), "");
+        assert_eq!(default_device_workspace(Some("work")), "work");
+        assert_eq!(default_device_workspace(Some(" blog/drafts ")), "blog/drafts");
+    }
 
     #[test]
     fn sanitize_invite_trims_whitespace_and_surrounding_quotes() {
