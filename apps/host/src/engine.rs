@@ -20,6 +20,8 @@ mod workflow;
 pub struct Config {
     pub data_dir: PathBuf,
     pub claude_bin: PathBuf,
+    pub agy_bin: PathBuf,
+    pub codex_bin: PathBuf,
     pub approval_ttl_ms: i64,
     /// `pao-host` binary + ego-browser path, to give agents the MCP tools.
     pub mcp: Option<(PathBuf, PathBuf)>,
@@ -32,6 +34,8 @@ impl Config {
         Self {
             data_dir,
             claude_bin: "claude".into(),
+            agy_bin: "agy".into(),
+            codex_bin: "codex".into(),
             approval_ttl_ms: 10 * 60 * 1000,
             mcp: None,
             task_budget_usd: None,
@@ -815,6 +819,8 @@ impl Engine {
     fn ensure_agent(&mut self, session_id: SessionId) -> Result<(), String> {
         let tx = self.tx.clone();
         let claude_bin = self.cfg.claude_bin.clone();
+        let agy_bin = self.cfg.agy_bin.clone();
+        let codex_bin = self.cfg.codex_bin.clone();
         // Pick up skills installed since boot; keep the old registry if the new one fails.
         match pao_skills::Registry::load(&self.cfg.data_dir) {
             Ok(r) => self.skills = r,
@@ -848,6 +854,8 @@ impl Engine {
             workspace: s.workspace.clone(),
             resume_token: s.resume_token.clone(),
             claude_bin,
+            agy_bin,
+            codex_bin,
             deny_read,
             append_system_prompt: self.cfg.mcp.is_some().then_some(skill_index),
             mcp,

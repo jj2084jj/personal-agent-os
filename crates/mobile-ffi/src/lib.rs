@@ -7,7 +7,7 @@ use pao_client::facade::{
     FacadeError, MediaViewState, MediaViewVm, PromptFavoriteVm, SessionMode, SessionSummaryVm, UncertainPublishVm,
     UserPreferencesVm,
 };
-use pao_protocol::{ApprovalId, ApprovalResponse, Command, CommandId, HostMsg, Query, SessionId, Uuid};
+use pao_protocol::{AgentKind, ApprovalId, ApprovalResponse, Command, CommandId, HostMsg, Query, SessionId, Uuid};
 use pao_vault::KeyStore;
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
@@ -120,9 +120,11 @@ impl From<FfiAppearanceMode> for AppearanceMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FfiSessionMode {
+    #[default]
+    Orchestration,
     GeneralChat,
     BrowserTask,
     BlogPost,
@@ -131,6 +133,7 @@ pub enum FfiSessionMode {
 impl From<SessionMode> for FfiSessionMode {
     fn from(v: SessionMode) -> Self {
         match v {
+            SessionMode::Orchestration => Self::Orchestration,
             SessionMode::GeneralChat => Self::GeneralChat,
             SessionMode::BrowserTask => Self::BrowserTask,
             SessionMode::BlogPost => Self::BlogPost,
@@ -141,9 +144,42 @@ impl From<SessionMode> for FfiSessionMode {
 impl From<FfiSessionMode> for SessionMode {
     fn from(v: FfiSessionMode) -> Self {
         match v {
+            FfiSessionMode::Orchestration => Self::Orchestration,
             FfiSessionMode::GeneralChat => Self::GeneralChat,
             FfiSessionMode::BrowserTask => Self::BrowserTask,
             FfiSessionMode::BlogPost => Self::BlogPost,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FfiAgentKind {
+    #[default]
+    Claude,
+    Agy,
+    Codex,
+    Mock,
+}
+
+impl From<AgentKind> for FfiAgentKind {
+    fn from(v: AgentKind) -> Self {
+        match v {
+            AgentKind::Claude => Self::Claude,
+            AgentKind::Agy => Self::Agy,
+            AgentKind::Codex => Self::Codex,
+            AgentKind::Mock => Self::Mock,
+        }
+    }
+}
+
+impl From<FfiAgentKind> for AgentKind {
+    fn from(v: FfiAgentKind) -> Self {
+        match v {
+            FfiAgentKind::Claude => Self::Claude,
+            FfiAgentKind::Agy => Self::Agy,
+            FfiAgentKind::Codex => Self::Codex,
+            FfiAgentKind::Mock => Self::Mock,
         }
     }
 }
@@ -195,6 +231,8 @@ impl From<&PromptFavoriteVm> for FfiPromptFavorite {
 pub struct FfiUserPreferences {
     pub appearance: FfiAppearanceMode,
     pub default_session_mode: FfiSessionMode,
+    #[serde(default)]
+    pub default_agent: FfiAgentKind,
     pub default_model: Option<String>,
     pub cellular_preview_fallback: bool,
     pub notifications_enabled: bool,
@@ -205,6 +243,7 @@ impl From<&UserPreferencesVm> for FfiUserPreferences {
         Self {
             appearance: v.appearance.into(),
             default_session_mode: v.default_session_mode.into(),
+            default_agent: v.default_agent.into(),
             default_model: v.default_model.clone(),
             cellular_preview_fallback: v.cellular_preview_fallback,
             notifications_enabled: v.notifications_enabled,
@@ -217,6 +256,7 @@ impl From<FfiUserPreferences> for UserPreferencesVm {
         Self {
             appearance: v.appearance.into(),
             default_session_mode: v.default_session_mode.into(),
+            default_agent: v.default_agent.into(),
             default_model: v.default_model,
             cellular_preview_fallback: v.cellular_preview_fallback,
             notifications_enabled: v.notifications_enabled,
@@ -229,6 +269,8 @@ pub struct FfiSessionSummary {
     pub id: SessionId,
     pub title: Option<String>,
     pub mode: FfiSessionMode,
+    #[serde(default)]
+    pub agent: FfiAgentKind,
     pub workspace: String,
     pub model: Option<String>,
     pub busy: bool,
@@ -243,6 +285,7 @@ impl From<&SessionSummaryVm> for FfiSessionSummary {
             id: v.id,
             title: v.title.clone(),
             mode: v.mode.into(),
+            agent: v.agent.into(),
             workspace: v.workspace.to_string_lossy().into_owned(),
             model: v.model.clone(),
             busy: v.busy,
