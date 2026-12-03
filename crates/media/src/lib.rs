@@ -3,6 +3,9 @@
 //!
 //! No I/O, no AI/LLM triggers, and no full-desktop capture fallback.
 
+pub mod preview;
+pub mod signaling;
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
