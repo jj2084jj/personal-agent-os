@@ -3,6 +3,13 @@
 
 mod claude;
 mod mock;
+pub mod providers;
+
+pub use providers::{
+    AuthorQuotaState, BillingMode, CapabilityFlags, ConnectionProfile, DataEgressPolicy, ModelCatalogEntry,
+    ModelVerificationState, ProviderError, ProviderKind, ProviderRegistry, ProviderRejectionReason,
+    ProviderSelectionRequest, RolloutStage, RuntimeKind, SelectedProvider,
+};
 
 use pao_protocol::AgentKind;
 use serde_json::Value;
