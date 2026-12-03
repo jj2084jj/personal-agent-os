@@ -178,7 +178,7 @@ personal-agent-os/
 │   ├── e2e/                          # Noise IK 종단간 암호화
 │   ├── client/                       # UI 비의존 클라이언트 + 명시적 AppFacade/ViewModel
 │   ├── ui/                           # 공유 GPUI 프레젠테이션 (디자인 교체 가능 계층)
-│   ├── memory/                       # [v2.1 P1 예정] 개인화 메모리 (SQLite FTS5 + Scoped Context)
+│   ├── memory/                       # 개인화 메모리 (SQLite FTS5 5계층 + AuthorRubric + PromptFavorite)
 │   └── media/                        # [v2.1 P4 예정] WebRTC 탭 스트리밍 + Preview Fallback
 │
 ├── apps/                             # [실행 바이너리 — 조합 계층]
