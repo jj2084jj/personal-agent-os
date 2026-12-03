@@ -72,6 +72,24 @@ pub enum Query {
         id: String,
         enabled: bool,
     },
+    /// Lists caller's isolated personal favorites and owner-shared templates.
+    PromptFavorites,
+    /// Saves a personal favorite for the caller's author scope.
+    SavePromptFavorite {
+        id: String,
+        label: String,
+        body: String,
+        mode: String,
+        pinned: bool,
+    },
+    /// Deletes a prompt favorite owned by the caller.
+    DeletePromptFavorite {
+        id: String,
+    },
+    /// Lists registered provider profiles and fail-closed gate readiness.
+    Providers,
+    /// Lists pending uncertain publish intents requiring manual verification.
+    UncertainPublishes,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -84,7 +102,39 @@ pub enum QueryResult {
     Accounts { accounts: Vec<AccountInfo> },
     Stats { stats: StatsInfo },
     Artifact { artifact: ArtifactContent },
+    PromptFavorites { favorites: Vec<PromptFavoriteWire> },
+    Providers { providers: Vec<ProviderStatusWire> },
+    UncertainPublishes { publishes: Vec<UncertainPublishWire> },
     Error { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptFavoriteWire {
+    pub id: String,
+    pub label: String,
+    pub body: String,
+    pub mode: String,
+    pub pinned: bool,
+    pub shared: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStatusWire {
+    pub id: String,
+    pub provider: String,
+    pub runtime: String,
+    pub billing: String,
+    pub egress: String,
+    pub gate_ready: bool,
+    pub gate_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncertainPublishWire {
+    pub id: String,
+    pub channel: String,
+    pub account_alias: String,
+    pub revision_hash: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

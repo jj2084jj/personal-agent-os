@@ -513,3 +513,124 @@ async fn device_role_command_and_query_scoped_to_owner_device() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ws_protocol_v1_e2e_favorites_providers_and_isolation() {
+    let dir = std::env::temp_dir().join(format!("pao-ws-v21-e2e-{}", Uuid::now_v7()));
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let data_dir = dir.join("data");
+
+    let pair = |name: &str| {
+        let code = pao_host::devices::new_pairing_code(&data_dir).unwrap();
+        let pub_key = pao_e2e::generate().public;
+        let hello = pao_e2e::DeviceHello { pair_code: Some(code), device_name: name.into() };
+        pao_host::devices::authorize(&data_dir, &pub_key, &hello).unwrap()
+    };
+    let dev_a = pair("Device A");
+    let dev_b = pair("Device B");
+
+    let engine = Engine::spawn(Config::new(data_dir.clone()), pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let sessions: pao_host::server::DeviceSessions = Default::default();
+    {
+        let mut guard = sessions.write().unwrap();
+        guard.insert("tok-a".into(), pao_host::server::DeviceIdentity { id: dev_a.id.clone(), name: dev_a.name });
+        guard.insert("tok-b".into(), pao_host::server::DeviceIdentity { id: dev_b.id.clone(), name: dev_b.name });
+    }
+    let gw = pao_host::server::Gateway::local(engine, "owner-secret".into(), data_dir.clone());
+    tokio::spawn(pao_host::server::serve_with_sessions(listener, gw, sessions));
+
+    let (mut ws_a, _) = connect(&url, "tok-a", PROTOCOL_VERSION, Some(0)).await;
+    let (mut ws_b, _) = connect(&url, "tok-b", PROTOCOL_VERSION, Some(0)).await;
+    let (mut a_ev, mut b_ev) = (vec![], vec![]);
+
+    // 1. Device A saves a favorite and reads it back via Query::PromptFavorites.
+    let save_res = send_query_collect(
+        &mut ws_a,
+        Query::SavePromptFavorite {
+            id: "fav-a-1".into(),
+            label: "블로그 사실 점검".into(),
+            body: "과장 표현을 빼고 원출처 기준으로 정리해줘".into(),
+            mode: "blog_post".into(),
+            pinned: true,
+        },
+        &mut a_ev,
+    )
+    .await;
+    assert_eq!(save_res, QueryResult::Done);
+
+    match send_query_collect(&mut ws_a, Query::PromptFavorites, &mut a_ev).await {
+        QueryResult::PromptFavorites { favorites } => {
+            assert_eq!(favorites.len(), 1);
+            assert_eq!(favorites[0].id, "fav-a-1");
+            assert_eq!(favorites[0].mode, "blog_post");
+            assert!(favorites[0].pinned);
+            assert!(!favorites[0].shared);
+        }
+        other => panic!("expected PromptFavorites for Device A, got {other:?}"),
+    }
+
+    // 2. Device B cannot see or delete Device A's personal favorite (author_id isolation).
+    match send_query_collect(&mut ws_b, Query::PromptFavorites, &mut b_ev).await {
+        QueryResult::PromptFavorites { favorites } => {
+            assert!(favorites.is_empty(), "Device B must not see Device A favorites: {favorites:?}");
+        }
+        other => panic!("expected empty PromptFavorites for Device B, got {other:?}"),
+    }
+    assert!(matches!(
+        send_query_collect(&mut ws_b, Query::DeletePromptFavorite { id: "fav-a-1".into() }, &mut b_ev).await,
+        QueryResult::Error { .. }
+    ));
+
+    // 3. Secret in favorite (`sk-ant-...`) is rejected with QueryResult::Error (POL-UI-03).
+    assert!(matches!(
+        send_query_collect(
+            &mut ws_a,
+            Query::SavePromptFavorite {
+                id: "fav-secret".into(),
+                label: "Leak".into(),
+                body: "use sk-ant-api03-secretvalue1234".into(),
+                mode: "general_chat".into(),
+                pinned: false,
+            },
+            &mut a_ev,
+        )
+        .await,
+        QueryResult::Error { .. }
+    ));
+
+    // 4. Device A can delete its own favorite cleanly.
+    assert_eq!(
+        send_query_collect(&mut ws_a, Query::DeletePromptFavorite { id: "fav-a-1".into() }, &mut a_ev).await,
+        QueryResult::Done
+    );
+    match send_query_collect(&mut ws_a, Query::PromptFavorites, &mut a_ev).await {
+        QueryResult::PromptFavorites { favorites } => assert!(favorites.is_empty()),
+        other => panic!("expected empty PromptFavorites after delete, got {other:?}"),
+    }
+
+    // 5. Query::Providers returns claude-cli gate_ready == true and agy-cli gate_ready == false (POL-AUTH-04).
+    match send_query_collect(&mut ws_a, Query::Providers, &mut a_ev).await {
+        QueryResult::Providers { providers } => {
+            let claude = providers.iter().find(|p| p.id == "claude-cli").expect("claude-cli present");
+            assert!(claude.gate_ready, "claude-cli must be gate_ready");
+            assert!(claude.gate_reason.is_none());
+
+            let agy = providers.iter().find(|p| p.id == "agy-cli").expect("agy-cli present");
+            assert!(!agy.gate_ready, "agy-cli must be fail-closed (POL-AUTH-04)");
+            assert!(agy.gate_reason.is_some());
+        }
+        other => panic!("expected Providers result, got {other:?}"),
+    }
+
+    // 6. Query::UncertainPublishes succeeds cleanly when no pending uncertain publishes exist.
+    assert_eq!(
+        send_query_collect(&mut ws_a, Query::UncertainPublishes, &mut a_ev).await,
+        QueryResult::UncertainPublishes { publishes: vec![] }
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

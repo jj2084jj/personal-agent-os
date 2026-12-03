@@ -372,6 +372,9 @@ pub struct Admin {
     pub stats: Option<StatsInfo>,
     pub invite: Option<String>,
     pub artifact: Option<ArtifactContent>,
+    pub prompt_favorites: Option<Vec<PromptFavoriteWire>>,
+    pub providers: Option<Vec<ProviderStatusWire>>,
+    pub uncertain_publishes: Option<Vec<UncertainPublishWire>>,
     pub error: Option<String>,
 }
 
@@ -430,6 +433,9 @@ impl State {
                     QueryResult::Stats { stats } => a.stats = Some(stats.clone()),
                     QueryResult::Invite { json } => a.invite = Some(json.clone()),
                     QueryResult::Artifact { artifact } => a.artifact = Some(artifact.clone()),
+                    QueryResult::PromptFavorites { favorites } => a.prompt_favorites = Some(favorites.clone()),
+                    QueryResult::Providers { providers } => a.providers = Some(providers.clone()),
+                    QueryResult::UncertainPublishes { publishes } => a.uncertain_publishes = Some(publishes.clone()),
                     QueryResult::Done => {}
                     QueryResult::Error { message } => a.error = Some(message.clone()),
                 }
