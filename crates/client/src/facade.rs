@@ -35,7 +35,10 @@ impl CommandTransport for Connection {
 /// Design-agnostic top-level navigation section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppSection {
+    Home,
     Chat,
+    Approvals,
+    BrowserView,
     Artifacts,
     Workflows,
     Admin,
@@ -212,6 +215,9 @@ pub enum AppIntent {
     SavePromptFavorite { id: Option<String>, label: String, body: String, mode: SessionMode, pinned: bool },
     TogglePromptFavoritePin { id: String },
     DeletePromptFavorite { id: String },
+    SwitchToPreviewFallback,
+    RequestOwnerHostAuthHelp { reason: String },
+    CompleteOwnerHostAuthHelp,
 }
 
 /// Admin data slices refreshed through the facade.
@@ -311,6 +317,83 @@ pub struct ApprovalCardVm {
     pub request: ApprovalRequest,
 }
 
+/// Uncertain remote publish record requiring explicit user verification (`S5`, `POL-PUB-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncertainPublishVm {
+    pub id: String,
+    pub channel: String,
+    pub account_alias: String,
+    pub revision_hash: String,
+    pub summary: String,
+}
+
+/// Live browser spectator state machine (`S6`, `POL-MEDIA-01..04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MediaViewState {
+    #[default]
+    Idle,
+    Negotiating,
+    Streaming,
+    PreviewFallback,
+    PausedSensitive,
+    HandedOff,
+    Revoked,
+    Failed,
+}
+
+impl MediaViewState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "대기 중",
+            Self::Negotiating => "연결 협상 중",
+            Self::Streaming => "실시간 관전 중",
+            Self::PreviewFallback => "저대역폭 프리뷰",
+            Self::PausedSensitive => "민감 화면 차단됨",
+            Self::HandedOff => "Mac 직접 인증 진행 중",
+            Self::Revoked => "관전 권한 회수됨",
+            Self::Failed => "연결 실패",
+        }
+    }
+}
+
+/// Receive-only browser spectator read-model (`S6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaViewVm {
+    pub state: MediaViewState,
+    pub tab_label: String,
+    pub is_receive_only: bool,
+    pub sensitive_reason: Option<String>,
+    pub auth_help_requested: bool,
+    pub bitrate_hint: String,
+}
+
+impl Default for MediaViewVm {
+    fn default() -> Self {
+        Self {
+            state: MediaViewState::Idle,
+            tab_label: String::new(),
+            is_receive_only: true,
+            sensitive_reason: None,
+            auth_help_requested: false,
+            bitrate_hint: "자동".into(),
+        }
+    }
+}
+
+/// Returns `true` for high-risk tools that must always be approved one action at a time
+/// and must never offer `ApproveForSession` (`POL-PUB-02`, `POL-MEDIA-04`).
+pub fn is_always_ask_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "mcp__pao__browser_login"
+            | "mcp__pao__browser_resume"
+            | "mcp__pao__blog_publish"
+            | "browser_login"
+            | "browser_resume"
+            | "blog_publish"
+    )
+}
+
 /// Cheap projection (no transcript clone) for chrome that renders every frame:
 /// sidebar, header badges and the approval inbox.
 #[derive(Debug, Clone, PartialEq)]
@@ -331,6 +414,8 @@ pub struct AppSnapshot {
     pub sessions: Vec<SessionSummaryVm>,
     pub active_session: Option<ActiveSessionVm>,
     pub pending_approvals: Vec<ApprovalCardVm>,
+    pub uncertain_publishes: Vec<UncertainPublishVm>,
+    pub media_view: MediaViewVm,
     pub workflows: Vec<WorkflowView>,
     pub user_preferences: UserPreferencesVm,
     pub prompt_favorites: Vec<PromptFavoriteVm>,
@@ -370,6 +455,8 @@ pub struct AppFacade<T: CommandTransport = Connection> {
     session_query: String,
     session_mode_filter: Option<SessionMode>,
     session_busy_only: bool,
+    uncertain_publishes: Vec<UncertainPublishVm>,
+    media_view: MediaViewVm,
 }
 
 impl<T: CommandTransport> AppFacade<T> {
@@ -388,6 +475,8 @@ impl<T: CommandTransport> AppFacade<T> {
             session_query: String::new(),
             session_mode_filter: None,
             session_busy_only: false,
+            uncertain_publishes: Vec::new(),
+            media_view: MediaViewVm::default(),
         }
     }
 
@@ -640,6 +729,36 @@ impl<T: CommandTransport> AppFacade<T> {
                 }
                 Ok(DispatchAck::LocalStateChanged)
             }
+            AppIntent::SwitchToPreviewFallback => {
+                self.media_view.bitrate_hint = "저대역폭 프리뷰".into();
+                if self.media_view.state != MediaViewState::PausedSensitive {
+                    self.media_view.state = MediaViewState::PreviewFallback;
+                }
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::RequestOwnerHostAuthHelp { reason } => {
+                self.media_view.state = MediaViewState::PausedSensitive;
+                self.media_view.auth_help_requested = true;
+                let trimmed = reason.trim();
+                if !trimmed.is_empty() {
+                    self.media_view.sensitive_reason = Some(trimmed.to_string());
+                }
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::CompleteOwnerHostAuthHelp => {
+                self.media_view.auth_help_requested = false;
+                self.media_view.sensitive_reason = None;
+                if matches!(self.media_view.state, MediaViewState::PausedSensitive | MediaViewState::HandedOff) {
+                    self.media_view.state = if self.media_view.tab_label.is_empty() {
+                        MediaViewState::Idle
+                    } else if self.user_preferences.cellular_preview_fallback {
+                        MediaViewState::PreviewFallback
+                    } else {
+                        MediaViewState::Streaming
+                    };
+                }
+                Ok(DispatchAck::LocalStateChanged)
+            }
         }
     }
 
@@ -751,6 +870,8 @@ impl<T: CommandTransport> AppFacade<T> {
             sessions,
             active_session,
             pending_approvals,
+            uncertain_publishes: self.uncertain_publishes.clone(),
+            media_view: self.media_view.clone(),
             workflows: self.state.workflows.clone(),
             user_preferences: self.user_preferences.clone(),
             prompt_favorites: self.prompt_favorites(),
@@ -815,6 +936,38 @@ impl<T: CommandTransport> AppFacade<T> {
     /// Clears the cached pairing invite before requesting a fresh one.
     pub fn clear_admin_invite(&mut self) {
         self.state.admin.invite = None;
+    }
+
+    /// Current uncertain publishes requiring manual remote verification (`S5`).
+    pub fn uncertain_publishes(&self) -> &[UncertainPublishVm] {
+        &self.uncertain_publishes
+    }
+
+    /// Replaces the list of uncertain publishes (e.g. from host events or tests).
+    pub fn set_uncertain_publishes(&mut self, publishes: Vec<UncertainPublishVm>) {
+        self.uncertain_publishes = publishes;
+    }
+
+    /// Adds a single uncertain publish entry if its `id` is not already present.
+    pub fn push_uncertain_publish(&mut self, publish: UncertainPublishVm) {
+        if !self.uncertain_publishes.iter().any(|u| u.id == publish.id) {
+            self.uncertain_publishes.push(publish);
+        }
+    }
+
+    /// Removes a resolved uncertain publish entry by `id`.
+    pub fn resolve_uncertain_publish(&mut self, id: &str) {
+        self.uncertain_publishes.retain(|u| u.id != id);
+    }
+
+    /// Current live browser spectator read-model (`S6`).
+    pub fn media_view(&self) -> &MediaViewVm {
+        &self.media_view
+    }
+
+    /// Updates the live browser spectator read-model (e.g. from host media events or tests).
+    pub fn set_media_view(&mut self, media_view: MediaViewVm) {
+        self.media_view = media_view;
     }
 
     fn send_cmd(&self, cmd: Command) -> Result<CommandId, FacadeError> {
@@ -1370,5 +1523,92 @@ mod tests {
         // Clearing alias falls back to None.
         app.dispatch(AppIntent::RenameSession { session_id: s2, title: Some("  ".into()) }).unwrap();
         assert_eq!(app.session_title(s2), None);
+    }
+
+    #[test]
+    fn sections_media_view_uncertain_publishes_and_always_ask_tool_rules() {
+        let mut app: AppFacade<MockTransport> = AppFacade::new(None);
+
+        // S2 / S5 / S6 top-level sections round-trip through snapshot.
+        for sec in [AppSection::Home, AppSection::Approvals, AppSection::BrowserView] {
+            assert_eq!(app.dispatch(AppIntent::SelectSection(sec)), Ok(DispatchAck::LocalStateChanged));
+            assert_eq!(app.snapshot().section, sec);
+        }
+
+        // ALWAYS_ASK tools must always hide ApproveForSession.
+        for tool in [
+            "mcp__pao__browser_login",
+            "mcp__pao__browser_resume",
+            "mcp__pao__blog_publish",
+            "browser_login",
+            "browser_resume",
+            "blog_publish",
+        ] {
+            assert!(is_always_ask_tool(tool), "expected always-ask for {tool}");
+        }
+        for tool in ["Bash", "Write", "mcp__pao__blog_draft_save", "mcp__pao__workflow_run"] {
+            assert!(!is_always_ask_tool(tool), "expected session-approvable for {tool}");
+        }
+
+        // Uncertain publish projection & resolution.
+        let uncertain = UncertainPublishVm {
+            id: "pub-1".into(),
+            channel: "naver-blog".into(),
+            account_alias: "main".into(),
+            revision_hash: "abcdef123456".into(),
+            summary: "발행 응답 타임아웃으로 원격 게시 여부 불명".into(),
+        };
+        app.push_uncertain_publish(uncertain.clone());
+        app.push_uncertain_publish(uncertain.clone()); // deduplicated by id
+        assert_eq!(app.snapshot().uncertain_publishes, vec![uncertain]);
+        app.resolve_uncertain_publish("pub-1");
+        assert!(app.snapshot().uncertain_publishes.is_empty());
+
+        // MediaViewState labels & S6 intents.
+        for st in [
+            MediaViewState::Idle,
+            MediaViewState::Negotiating,
+            MediaViewState::Streaming,
+            MediaViewState::PreviewFallback,
+            MediaViewState::PausedSensitive,
+            MediaViewState::HandedOff,
+            MediaViewState::Revoked,
+            MediaViewState::Failed,
+        ] {
+            assert!(!st.label().is_empty());
+        }
+
+        app.set_media_view(MediaViewVm {
+            state: MediaViewState::Streaming,
+            tab_label: "쇼핑몰 최저가 검색".into(),
+            is_receive_only: true,
+            sensitive_reason: None,
+            auth_help_requested: false,
+            bitrate_hint: "720p · 1.2Mbps".into(),
+        });
+        assert_eq!(app.dispatch(AppIntent::SwitchToPreviewFallback), Ok(DispatchAck::LocalStateChanged));
+        assert_eq!(app.media_view().state, MediaViewState::PreviewFallback);
+        assert_eq!(app.media_view().bitrate_hint, "저대역폭 프리뷰");
+
+        // RequestOwnerHostAuthHelp forces PausedSensitive and sets auth_help_requested.
+        assert_eq!(
+            app.dispatch(AppIntent::RequestOwnerHostAuthHelp { reason: "네이버 2단계 인증 필요".into() }),
+            Ok(DispatchAck::LocalStateChanged)
+        );
+        let mv = app.snapshot().media_view;
+        assert_eq!(mv.state, MediaViewState::PausedSensitive);
+        assert!(mv.auth_help_requested);
+        assert_eq!(mv.sensitive_reason.as_deref(), Some("네이버 2단계 인증 필요"));
+
+        // Switching to preview fallback must never unmask PausedSensitive.
+        assert_eq!(app.dispatch(AppIntent::SwitchToPreviewFallback), Ok(DispatchAck::LocalStateChanged));
+        assert_eq!(app.media_view().state, MediaViewState::PausedSensitive);
+
+        // CompleteOwnerHostAuthHelp clears the sensitive mask and resumes cleanly.
+        assert_eq!(app.dispatch(AppIntent::CompleteOwnerHostAuthHelp), Ok(DispatchAck::LocalStateChanged));
+        let resumed = app.snapshot().media_view;
+        assert!(!resumed.auth_help_requested);
+        assert!(resumed.sensitive_reason.is_none());
+        assert_eq!(resumed.state, MediaViewState::PreviewFallback);
     }
 }
