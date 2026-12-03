@@ -295,8 +295,12 @@ mod tests {
     use super::*;
 
     fn tmp() -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let d = std::env::temp_dir().join(format!(
-            "pao-skills-{}",
+            "pao-skills-{}-{}-{seq}",
+            std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::create_dir_all(&d).unwrap();

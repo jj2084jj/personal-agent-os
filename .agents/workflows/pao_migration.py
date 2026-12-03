@@ -21,7 +21,8 @@ import json
 import re
 import subprocess
 
-ROOT = Path(WORKSPACES[0]) if WORKSPACES else Path.cwd()
+# Repo root: explicit arg > run_workflow Cwd. (WORKSPACES[0] may be a parent dir such as $HOME.)
+ROOT = Path(args.get("repo_root") or Path.cwd()).resolve()
 REGISTRY_PATH = ROOT / ".agents" / "orchestration" / "registry.json"
 REGISTRY = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
 
@@ -36,7 +37,10 @@ CHECKPOINT_DIR = Path(PROTO["durable_run"]["checkpoint_dir"])
 
 MILESTONE = args.get("milestone", "P0")
 GOAL = args.get("goal", f"PAO v2.1 {MILESTONE} 마일스톤 분석 및 구현")
-SPEC_PATH = args.get("spec_path", "/Users/joeun/Downloads/PAO-architecture-v2.1-migration.md")
+SPEC_PATH = args.get(
+    "spec_path",
+    "docs/PRD.md (§5.2 P0~P5), docs/POLICY.md, docs/UI_SPEC.md, docs/ORCHESTRATION.md, DESIGN.md",
+)
 PLAN_ONLY = bool(args.get("plan_only", False))
 FAN_OUT = int(args.get("fan_out", 1))
 FEATURE_SLUG = re.sub(r"[^a-z0-9-]+", "-", str(args.get("feature_slug", MILESTONE.lower())).lower()).strip("-") or "feature"
@@ -62,13 +66,18 @@ def save_checkpoint(state: dict) -> None:
     CHECKPOINT_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+# Directory where agents actually edit code: the feature worktree once Phase 0 runs, else ROOT.
+WORK_ROOT = ROOT
+
+
 def snapshot_workspace() -> dict:
     snap = {}
-    for p in ROOT.rglob("*"):
-        if any(part in SKIP_DIRS for part in p.parts):
+    for p in WORK_ROOT.rglob("*"):
+        rel = p.relative_to(WORK_ROOT)
+        if any(part in SKIP_DIRS for part in rel.parts):
             continue
         if p.is_file():
-            snap[p.relative_to(ROOT).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+            snap[rel.as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
     return snap
 
 
@@ -116,7 +125,12 @@ def assert_write_paths(before: dict, allowed_globs: list[str], stage_label: str)
         )
 
 
+MODEL_OVERRIDE = args.get("model_override")  # e.g. "inherit" when a tier's quota is exhausted
+
+
 def resolve_model(agent_id: str) -> str:
+    if MODEL_OVERRIDE:
+        return str(MODEL_OVERRIDE)
     return TIERS[BUILD_AGENTS[agent_id]["model_tier"]]["workflow_model"]
 
 
@@ -142,6 +156,8 @@ def build_role_preamble(agent_id: str) -> str:
     skill_section = f"\n\n{skills}" if skills else ""
     return (
         f"당신은 PAO 오케스트레이션의 `{cfg['name']}` ({cfg['id']}) 에이전트입니다.\n"
+        f"작업 디렉터리(모든 읽기·쓰기·cargo 명령의 기준, 절대 경로): {WORK_ROOT}\n"
+        f"이 디렉터리 밖의 저장소 사본(예: 메인 워킹트리 {ROOT})은 절대 수정하지 마세요.\n"
         f"{write_rule}\n"
         f"핵심 책임:\n{responsibilities}\n"
         f"금지 사항:\n{denied}\n"
@@ -278,7 +294,9 @@ REFLECTION_SCHEMA = {
 }
 
 state = load_checkpoint()
-pm = agent(prompt=build_role_preamble("pm"), role="PM (코디네이터)", model=resolve_model("pm"))
+if state["phases"].get("worktree"):
+    WORK_ROOT = Path(state["phases"]["worktree"]["path"])
+pm = None  # created after Phase 0 so its preamble points at the feature worktree
 
 
 async def run_with_decision_gate(
@@ -355,6 +373,10 @@ if CREATE_WORKTREE and worktree_info is None:
     state["phases"]["worktree"] = worktree_info
     save_checkpoint(state)
     log(f"Worktree ready: {worktree_info['branch']} @ {worktree_info['path']}")
+
+if worktree_info:
+    WORK_ROOT = Path(worktree_info["path"])
+pm = agent(prompt=build_role_preamble("pm"), role="PM (코디네이터)", model=resolve_model("pm"))
 
 # ---------------------------------------------------------------------------
 # Phase 1: PM Scope Review & Scoped TODO Allocation per Agent

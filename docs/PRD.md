@@ -40,13 +40,13 @@ Personal Agent OS(PAO)가 해결하려는 핵심 문제는 두 가지가 분리�
 | 영역 | 포함 항목 | 구현 상태 |
 | --- | --- | --- |
 | **코어 실행·신뢰 경계** | Mac Host `Single Actor`(`apps/host/src/engine.rs`), SQLite 이벤트 로그(`crates/store`), Policy/Approval 해시(`crates/core`) | `[현행]` |
-| **v2.1 코어 거버넌스 (P0/P3)** | `orchestration.rs`/`coordinator.rs`의 Host 연동, 트랜잭션 기반 명령-이벤트-발행의도 통합, `Root Budget Ledger` + 루프 감지, Credential Broker 분리, `Holdout Fixture` + Candidate-Only 성찰(`reflector`) | `[부분 구현/미연동]` · `[확정설계]` |
-| **개인화 메모리 & 평가서 (P1)** | `crates/memory`(5계층, SQLite FTS5, `author_id` 격리, 2,000/3,000토큰 상한 검색), `AuthorRubric` 2경로 온보딩·버전 관리·철회 추적 | `[확정설계]` |
-| **블로그 4역할 E2E 파이프라인** | `blog-pm` → `blog-writer` → `blog-evaluator` → `channel-editor` (+ `browser-operator`, `image-inspector`), `Brief`·`DraftRevision`(ID+SHA-256 인계)·`EvalReport`(사실성/취향 분리) | `[부분 구현/미연동]` · `[확정설계]` |
-| **채널 PbD 및 어댑터 (P2/P5)** | Ego 시연 녹화(`StartTeaching`/`StopTeaching`), 버전 고정 레시피(`workflow.json`+`tests.json`), 목표 확장 MCP 도구 4종(`mcp__pao__blog_draft_save`, `mcp__pao__blog_draft_read`, `mcp__pao__blog_publish`, `mcp__pao__browser_finish`), 네이버 → 티스토리 어댑터, `PublishIntent` + `Uncertain` 복구 | `[확정설계]` |
-| **지인 배포·모바일·원격 전송** | PAO E2E Relay(Noise IK) + QR 1회 스캔 기본 경로, Tailscale Direct 운영자 옵션, iOS(`Swift/SwiftUI`) + Android(`Kotlin/Jetpack Compose`) 네이티브 앱 + `crates/client`(`AppFacade`/UniFFI) 공유, `KeyStore` 포트(`AppleKeychainStore`·`MemoryKeyStore` `[현행]` / Android Keystore `[확정설계]`), Mac 데스크톱(GPUI) Owner 콘솔(`AppFacade::dispatch`/`on_event` 연결 완료) | `[현행]`(Relay/E2E/iOS GPUI/Mac/`KeyStore` trait·`AppleKeychainStore`·`AppFacade::dispatch`) · `[부분 구현/미연동]`(`crates/ui` `AppSnapshot`/`AppSection` 전면 이관) · `[확정설계]`(네이티브/Android Keystore/UniFFI) |
+| **v2.1 코어 거버넌스 (P0/P3)** | Host `(role, device_id, author_id)` 소유권 격리(`OwnershipScope`), 단일 SQLite 트랜잭션 명령-이벤트 커밋, `PublishIntent` 영속 Outbox + `Uncertain` 복구(`crates/store`), `RootBudgetLedger` + `LoopGuard`(`crates/core`) `[현행]` · `AgentRegistry` Host 전수 강제, Credential Broker IPC 분리, `Holdout Fixture` + Candidate-Only 성찰(`reflector`) `[부분 구현/미연동]` · `[확정설계]` | `[현행]`(P0 코어·격리·저장소) · `[부분 구현/미연동]` · `[확정설계]`(P3/IPC) |
+| **개인화 메모리 & 평가서 (P1)** | `crates/memory`(5계층, SQLite FTS5, `author_id` 격리, 2,000토큰 상한 검색, `revoke_author_consent` + tombstone), `AuthorRubric` 2경로 온보딩·버전·롤백, `PromptFavorite` 비밀 가드·`UserPreferences` | `[현행]`(도메인·SQLite FTS5 저장소) · `[부분 구현/미연동]`(Host 엔진 E2E 연결) |
+| **블로그 4역할 E2E 파이프라인** | `blog-pm` → `blog-writer` → `blog-evaluator` → `channel-editor` (+ `browser-operator`, `image-inspector`), `Brief`·`DraftRevision`(ID+정규 SHA-256 봉인, 4,000자 무손실)·`EvalReport`(사실성 비보상/취향 분리)·`PublishApprovalPayload` | `[현행]`(도메인 타입·7종 내장 스킬·역할 상한) · `[부분 구현/미연동]`(Host E2E 실행) |
+| **채널 PbD 및 어댑터 (P2/P5)** | Ego 시연 녹화(`StartTeaching`/`StopTeaching`), 버전 고정 레시피(`workflow.json`+`tests.json`), 목표 확장 MCP 도구 4종(`mcp__pao__blog_draft_save`, `mcp__pao__blog_draft_read`, `mcp__pao__blog_publish`, `mcp__pao__browser_finish`), 네이버 → 티스토리 어댑터, `PublishIntent` + `Uncertain` 복구(`crates/store` `[현행]`) | `[현행]`(`PublishIntent` 저장소) · `[확정설계]`(PbD·MCP 4종·어댑터) |
+| **지인 배포·모바일·원격 전송** | PAO E2E Relay(Noise IK) + QR 1회 스캔 기본 경로, Tailscale Direct 운영자 옵션, iOS(`Swift/SwiftUI`) + Android(`Kotlin/Jetpack Compose`) 네이티브 앱 + `crates/client`(`AppFacade`/UniFFI) 공유, `KeyStore` 포트(`AppleKeychainStore` `ThisDeviceOnly`·iCloud 미동기화·`zeroize`·`pair_code` 미저장·`MemoryKeyStore` `[현행]` / Android Keystore `[확정설계]`), Mac 데스크톱(GPUI) 콘솔(`AppFacade` 읽기모델 전환 완료) | `[현행]`(Relay/E2E/iOS GPUI/Mac/`KeyStore` 강화/`AppFacade` 읽기모델) · `[확정설계]`(SwiftUI/Compose 네이티브·Android Keystore·UniFFI) |
 | **WebRTC 탭 관전·Handoff (P4)** | `crates/media`: 1단계 수신 전용 Ego 단일 탭 관전(`receive-only-tab-viewing`) + Preview Fallback + 민감 화면 차단(`PausedSensitive` 최우선) → 2단계 배타적 `BrowserLease` 원격 Handoff(`exclusive-lease-remote-handoff`, 비민감 편집·비로그인 CAPTCHA 보조 한정) | `[확정설계]` · `[미검증]` |
-| **디자인 저결합·멀티 모델 (P5)** | `project.config.json#design` ↔ 루트 `DESIGN.md`(`coinbase`, 570줄) 연결 완료 `[현행]`, 이를 `DesignTokens` 추상 계층·`S1~S7` 6대 상태 테마 매핑으로 적용, 멀티 Provider/Runtime(Claude Code/Antigravity CLI(`agy`)/Codex/Gemini CLI/OpenCode/Direct/Local API) | `[현행]`(`DESIGN.md`) · `[확정설계]`(`DesignTokens`/멀티 Provider) · `[미검증]` |
+| **디자인 저결합·멀티 모델 (P1/P5)** | `project.config.json#design` ↔ 루트 `DESIGN.md`(`coinbase`, 570줄) 및 `crates/ui/src/tokens.rs`(`DesignTokens::coinbase_light/dark` 23토큰·이모지 0건) `[현행]`, 멀티 Provider/Runtime(Claude Code/Antigravity CLI(`agy`)/Codex/Gemini CLI/OpenCode/Direct/Local API) | `[현행]`(`DESIGN.md`·`DesignTokens` GPUI) · `[확정설계]`(네이티브 토큰/멀티 Provider) · `[미검증]` |
 
 ### 1.3 의도적 범위 제외 (Out-of-Scope)
 
@@ -71,9 +71,9 @@ Personal Agent OS(PAO)가 해결하려는 핵심 문제는 두 가지가 분리�
 
 | 구분 | **Owner (Mac Host 소유자 / 운영자)** | **지인 Author (iOS / Android 사용자)** |
 | --- | --- | --- |
-| **인증 토큰 / 키** | Mac 로컬 Owner 토큰(`~/.pao/token`, 파일 0600) `[현행]` | QR 페어링 후 OS `KeyStore` 포트(`crates/vault::KeyStore` trait·`AppleKeychainStore` `[현행]`, 테스트용 `MemoryKeyStore` `[현행]`)에 저장된 기기 Noise 키쌍 + Host Bridge `Role::Device` 메모리 토큰 `[현행]`(iOS Keychain; 단 `ThisDeviceOnly` 접근성 속성·초대 `pair_code` 저장 분리·`zeroize`는 P0 보완 과제) · `[확정설계]`(Android Keystore·UniFFI 연동) |
-| **식별 범위** | Host 전체 운영자 + 필요 시 본인 `author_id` 보유 | 고유 `author_id` 바인딩(타 저자와 원고·`AuthorRubric`·`AuthorProfile`·검색·평가 이력 완전 격리) `[확정설계]` |
-| **배타적 관리 권한** | `CreateInvite`(기기 초대), `RevokeDevice`(기기 폐기), `SaveAccount`/`DeleteAccount`(금고 계정), `InstallSkill`/`SetSkillEnabled`(스킬), 모델·프로바이더·예산·외부 전송 정책, `ImprovementCandidate` 승격 승인, Host 직접 로그인/2FA | 없음 — 현행 `apps/host/src/server.rs:183-193`은 Query 6종(`CreateInvite`, `RevokeDevice`, `SaveAccount`, `DeleteAccount`, `InstallSkill`, `SetSkillEnabled`)만 `Role::Owner`를 강제(`[부분 구현]`)하며, `Command`(`EmergencyStop`·`CreateSession`·`RespondApproval`)·`subscribe`·`Devices`/`Accounts`/`Stats`/`ReadArtifact`의 `(role, device_id, author_id)` 격리는 **P0 필수 구현 과제**다 |
+| **인증 토큰 / 키** | Mac 로컬 Owner 토큰(`~/.pao/token`, 파일 0600) `[현행]` | QR 페어링 후 OS `KeyStore` 포트(`crates/vault::KeyStore` trait·`AppleKeychainStore` `AccessibleAfterFirstUnlockThisDeviceOnly`·iCloud 미동기화·`zeroize`·`pair_code` 미저장·`MemoryKeyStore` `[현행]`)에 저장된 기기 Noise 키쌍 + Host Bridge `Role::Device` 메모리 토큰 `[현행]` · `[확정설계]`(Android Keystore·UniFFI 연동) |
+| **식별 범위** | Host 전체 운영자 + 필요 시 본인 `author_id` 보유 | 고유 `(device_id, author_id)` 바인딩(`OwnershipScope::Device` + `crates/memory` 파티션 격리 `[현행]`) |
+| **배타적 관리 권한** | `CreateInvite`(기기 초대), `RevokeDevice`(기기 폐기), `SaveAccount`/`DeleteAccount`(금고 계정), `InstallSkill`/`SetSkillEnabled`(스킬), 모델·프로바이더·예산·외부 전송 정책, `ImprovementCandidate` 승격 승인, Host 직접 로그인/2FA | 없음 — `apps/host/src/{server,engine}.rs`가 Query 6종 차단뿐 아니라 `Command`(`EmergencyStop` 차단·`<data_dir>/device-workspaces/<device_id>` 작업공간 강제·민감 도구 `RespondApproval` 차단)·`subscribe`·`Devices`/`Accounts`/`Stats`/`ReadArtifact` 소유권 격리를 강제한다 `[현행]` |
 | **핵심 사용 행위** | 지인 기기 초대·폐기, 채널 레시피(PbD) 시연·승인, 채널 계정 별칭 등록, 전체 비용·감사 로그(`S7`) 모니터링, Emergency Stop | 1분 QR 온보딩(`S1`), `AuthorRubric` 생성·수정·철회(`S4`), 글 지시·원고/평가 검토(`S2`/`S3`), 실시간 탭 관전(`S6`), 본인 작업 승인/거절·`Uncertain` 확인(`S5`) |
 | **접속 앱** | Mac 데스크톱 GPUI 콘솔(호스트 관리 유지) + 선택적 모바일 앱 | iOS(`Swift/SwiftUI`) 또는 Android(`Kotlin/Jetpack Compose`) 네이티브 앱 |
 
@@ -127,7 +127,7 @@ Personal Agent OS(PAO)가 해결하려는 핵심 문제는 두 가지가 분리�
 apps/host (Tokio + Axum WS Gateway + Single Actor Engine) ───────────┴── crates/media (Ego 단일 탭 캡처·인코더)
   ├─ crates/core      (TaskState, Policy, ActionHash, orchestration.rs, coordinator.rs)
   ├─ crates/store     (SQLite WAL: events, commands, outbox/publish_intent, budget_ledger)
-  ├─ crates/memory    ([v2.1 P1] FTS5 5계층 메모리, author_id 격리)
+  ├─ crates/memory    ([현행] FTS5 5계층 메모리, author_id 격리, AuthorRubric, PromptFavorite)
   ├─ crates/browser   (Ego 고정 템플릿 + [v2.1 P2] PbD 녹화·레시피 실행기)
   ├─ crates/skills    (skill.toml/SKILL.md 해시 잠금 + [v2.1 P2] workflow.json/tests.json)
   ├─ crates/vault     (vault.enc AEAD + KeyStore + [v2.1 P0] Credential Broker 분리)
@@ -137,13 +137,13 @@ apps/host (Tokio + Axum WS Gateway + Single Actor Engine) ───────�
 - **모바일 네이티브 전환 (`ADR-026`) `[확정설계]`:**
   - 현행 `apps/mobile` + `ios/`는 GPUI 기반이며 Return 키 미지원·Android 미지원 한계(`FEASIBILITY.md` §1)가 있다 `[현행]`.
   - 목표 구조는 **iOS(`Swift/SwiftUI`)** 와 **Android(`Kotlin/Jetpack Compose`)** 각 네이티브 UI 셸을 구축하되, 프로토콜 상태 동기화·오프라인 명령 큐·Noise IK·`AppFacade` 비즈니스 로직은 Rust `crates/client` 1벌을 UniFFI로 공유한다(Strict DRY).
-  - **Mac 데스크톱(`apps/desktop`, `crates/ui` GPUI) 및 `AppFacade` 이관 상태:** `crates/ui/src/lib.rs`(`ChatApp`)는 이미 `facade: AppFacade<Connection>`을 보유하고 `AppFacade::dispatch(AppIntent)`, `on_event`, `snapshot().connected`·`last_error`를 연결해 사용 중이다 `[현행]`/`[부분 구현]`. 남은 이관 범위는 ① `crates/ui/src/lib.rs`에 잔존한 `facade.state()`/`facade.admin()` 직접 조회 및 UI 로컬 `View`(`Chat | Artifacts | Admin`)·`AdminTab`(`Devices | Workflows | Accounts | Skills | Stats | Audit`)을 `AppSnapshot`·`AppSection`(`Chat | Artifacts | Workflows | Admin`) 및 `S1~S7` 확장 스냅샷으로 전면 전환하고, ② `apps/desktop/src/main.rs`·`apps/mobile/src/main.rs`의 직접 `Connection` 생성 결합을 분리해 UniFFI 기반 모바일 네이티브와 Mac GPUI가 동일한 `AppFacade` 경계만 소비하도록 완성하는 것이다 `[확정설계]`.
-- **`KeyStore` 포트 추상화 (`[현행]` trait·`AppleKeychainStore`·`MemoryKeyStore` / `[확정설계]` Android Keystore·UniFFI):**
-  - `crates/vault/src/lib.rs`에 `KeyStore` trait, `AppleKeychainStore`, `MemoryKeyStore`가 이미 구현되어 있으며 `[현행]`, `crates/client/src/lib.rs`(`device_keypair_with`, `target_from_invite_with`)와 `apps/mobile/src/main.rs`(`AppleKeychainStore` + `KeyStore::get/set`)는 이미 `KeyStore` 포트 경유로 동작한다 `[현행]` (단, Mac Host `Vault::open` 및 기본 헬퍼 `device_keypair`/`target_from_invite`는 Apple Keychain을 기본 사용한다).
+  - **Mac 데스크톱(`apps/desktop`, `crates/ui` GPUI) 및 `AppFacade` 이관 상태:** `crates/ui/src/lib.rs`(`ChatApp`)는 `facade.state()`/`facade.admin()` 직접 조회를 제거하고 `AppSnapshot::active_session`·`admin_panel()`·`user_preferences()`·`favorite_prompts()` 읽기모델과 `AppFacade::dispatch(AppIntent)` 경계만 소비하도록 이관 완료되었다 `[현행]`. 남은 확장 범위는 S4(`AuthorRubric` 전용 뷰)·S6(WebRTC 뷰) 추가 및 UniFFI 모바일 네이티브 셸 연결이다 `[확정설계]`.
+- **`KeyStore` 포트 추상화 (`[현행]` trait·`AppleKeychainStore`(`ThisDeviceOnly`/iCloud 비동기화/`zeroize`)·`MemoryKeyStore` / `[확정설계]` Android Keystore·UniFFI):**
+  - `crates/vault/src/lib.rs`에 `KeyStore` trait, `zeroize_bytes`/`zeroize_string` 휘발성 메모리 소거, iCloud Keychain 동기화 차단·iOS `AccessibleAfterFirstUnlockThisDeviceOnly`가 적용된 `AppleKeychainStore`, `MemoryKeyStore`가 구현되어 있으며 `[현행]`, `crates/client/src/lib.rs`(`connect_with`, `pair_code` KeyStore 미저장 보장)와 `apps/{desktop,mobile}/src/main.rs`가 이를 사용한다 `[현행]`.
   - 남은 목표 범위는 Android용 `KeyStore` 구현체(Android Keystore, Hardware-backed 우선) 추가 및 UniFFI 바인딩을 통한 플랫폼 저장소 어댑터 주입이다 `[확정설계]`.
-- **`DESIGN.md` 연결(`[현행]`) 및 `DesignTokens` · `S1~S7` UI 저결합 계약(`[확정설계]`):**
-  - 루트 `project.config.json#design`(`getdesign.md` MCP)을 통해 루트 `DESIGN.md`(`style = "coinbase"`, `Coinbase-design-analysis`, 570줄)가 이미 취득·연결되어 있다 `[현행]`.
-  - 향후 구현 범위는 `crates/ui/src/lib.rs` 내부의 임시 `Theme` 구조체를 교체해 `DESIGN.md`의 구체 색상·타이포그래피·간격·반경 값을 오직 프레젠테이션 `DesignTokens` 추상 계층(`Surface`, `Text`, `Accent`, `Status[Info/Ok/Warn/Danger/Uncertain]`, `Border`, `Typography Scale`, `Spacing`, `Radius`, `Elevation`)에만 매핑하고, 이를 GPUI·SwiftUI·Compose의 `S1~S7` 테마로 일관 적용하는 것이다 `[확정설계]`.
+- **`DESIGN.md` 연결 및 `DesignTokens` GPUI 적용(`[현행]`) · 네이티브 `S1~S7` 확장(`[확정설계]`):**
+  - 루트 `project.config.json#design`(`getdesign.md` MCP)을 통해 루트 `DESIGN.md`(`style = "coinbase"`, `Coinbase-design-analysis`, 570줄)가 연결되어 있으며, `crates/ui/src/tokens.rs`에 `DesignTokens::coinbase_light()` / `coinbase_dark()`(23개 시맨틱 토큰, 상태색 버튼 배경 채움 금지, 다크 모드 정적 흰색 QR 보존, UI 이모지 0건 테스트 강제)와 `View::Settings`(`내 설정` 5섹션)가 구현되어 있다 `[현행]`.
+  - 향후 확장 범위는 동일한 `DesignTokens` 계약을 iOS SwiftUI·Android Compose 네이티브 셸과 `S4`/`S6` 확장 화면에 적용하는 것이다 `[확정설계]`.
   - 표준 화면 7종(`S1` QR 온보딩, `S2` 홈·작업 진행, `S3` 대화·`DraftRevision`·`EvalReport`, `S4` `AuthorRubric` 관리·철회, `S5` 승인 대기함·`Uncertain` 복구, `S6` 실시간 WebRTC 관전·민감화면 차단, `S7` Owner 관리)과 6대 화면 상태(`초기(Initial)` | `로딩(Loading)` | `정상(Ready)` | `빈 상태(Empty)` | `오류(Error)` | `오프라인·재연결(Offline/Reconnecting)`)에는 구체 비주얼 값을 절대 하드코딩하지 않는다.
 - **표준 상태기계 및 MCP 도구 계약 정렬:**
   - 작업·단계 상태(`TaskState` 12종·`Interrupted` 시 `Recovering` 또는 `Cancelled`만 허용, `StepState` 5종, `Resolution` 5종, `Decision` 3종)는 `[현행]` `crates/core`/`crates/protocol` 단일 원천을 유지하며, 빌드/조율 워커는 `CoordinatorRun`(`Blocked(DecisionGate)`, `ParallelFanOut`)으로 모호 시 차단 질의한다 `[부분 구현/미연동]`.
@@ -292,7 +292,7 @@ apps/host (Tokio + Axum WS Gateway + Single Actor Engine) ───────�
 
 ### 5.1 현행 기반선 요약
 
-- **완료 기반 `[현행]`:** Core Runtime(Phase 1), Browser/Vault(Phase 3, APNs 제외; `KeyStore` trait·`AppleKeychainStore`·`MemoryKeyStore` 포함), Skill/DAG(Phase 4), Relay/Noise IK/iPhone GPUI 연결(Phase 5 일부), 루트 `DESIGN.md`(`style = "coinbase"`, 570줄) 연결; **`[부분 구현/미연동]`:** `orchestration.rs`·`coordinator.rs` Host 미연동, `crates/ui/src/lib.rs`의 `AppFacade::dispatch`/`on_event` 부분 연결(`state()`/`admin()` 및 `View`/`AdminTab` 잔존), `skills/` 7종 및 `crates/skills/src/builtin.rs` 컴파일 내장.
+- **완료 기반 `[현행]`:** Core Runtime(Phase 1), Browser/Vault(Phase 3, APNs 제외; `KeyStore` `ThisDeviceOnly`·`zeroize`·`pair_code` 미저장 포함), Skill/DAG(Phase 4), Relay/Noise IK/iPhone GPUI 연결(Phase 5 일부), **P0 코어 신뢰·예산·호스트 소유권 격리**(PR #7~#9: `OwnershipScope`, `reads_inside` 심볼릭링크 차단, 단일 트랜잭션 `PublishIntent` Outbox & `Uncertain` 복구, `RootBudgetLedger` & `LoopGuard`, `Brief`/`DraftRevision`/`EvalReport` 정규 봉인, `AppFacade` 읽기모델 분리), **P1 개인화 메모리 & Coinbase `DesignTokens` GPUI**(PR #10~#11: `crates/memory` SQLite FTS5 5계층·`AuthorRubric`·`PromptFavorite`·동의 철회 tombstone, `crates/ui/src/tokens.rs` 23토큰·이모지 0건·`View::Settings`·S2/S3 UX); **`[부분 구현/미연동]`:** `crates/memory`·`orchestration.rs`·`coordinator.rs`의 Host 실행 루프 E2E 연결 및 iOS SwiftUI / Android Compose 네이티브 셸 착수.
 
 ### 5.2 통합 마일스톤 (`P0` ~ `P5`)
 
