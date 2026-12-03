@@ -179,7 +179,10 @@ personal-agent-os/
 │   ├── client/                       # UI 비의존 클라이언트 + 명시적 AppFacade/ViewModel
 │   ├── ui/                           # 공유 GPUI 프레젠테이션 (디자인 교체 가능 계층)
 │   ├── memory/                       # 개인화 메모리 (SQLite FTS5 5계층 + AuthorRubric + PromptFavorite)
-│   └── media/                        # [v2.1 P4 예정] WebRTC 탭 스트리밍 + Preview Fallback
+│   ├── media/                        # WebRTC 1단계 수신 관전·시그널링·DTLS 바인딩·TURN 정책·PreviewFallback·BrowserLease
+│   └── mobile-ffi/                   # 모바일 네이티브 공용 FFI 브리지 (C ABI/JSON + Android/iOS KeyStore 콜백)
+│
+├── mobile/                           # 네이티브 모바일 토큰·셸 자산 (ios/DesignTokens.swift, android/DesignTokens.kt)
 │
 ├── apps/                             # [실행 바이너리 — 조합 계층]
 │   ├── host/                         # Mac Host 데몬 (Single Actor, WS, MCP, Relay Bridge)
@@ -215,7 +218,7 @@ personal-agent-os/
    - 반복 오류·개선안을 `ImprovementCandidate` JSON으로만 추출(Holdout + Owner 승인 전 자동 적용 금지).
 7. **Phase 7 — PM 문서 갱신 및 최종 요약 (`pm`)**
    - `docs/ROADMAP.md`, `docs/DECISIONS.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY.md` 변경 사항을 갱신하고 실측 결과를 요약한다.
-   - **토큰 절감 원칙 (Targeted Context Loading):** `docs/{PRD,POLICY,UI_SPEC}.md` 전체를 매 턴 통째로 적재하지 않고, 담당 역할과 마일스톤에 해당하는 **특정 섹션(예: `PRD.md §5.2`, `POLICY.md §10`, `UI_SPEC.md §4.1`)만 범위 지정 조회**한다. 런타임에서도 기억 `<= 2,000` 토큰·스킬 `<= 3,000` 토큰·Idle LLM `0`회·WebRTC 프레임 유발 호출 `0`회를 준수한다.
+   - **토큰 절감 원칙 (Targeted Context Loading & `/compact`):** `docs/{PRD,POLICY,UI_SPEC}.md` 전체를 매 턴 통째로 적재하지 않고, 담당 역할과 마일스톤에 해당하는 **특정 섹션(예: `PRD.md §5.2`, `POLICY.md §10`, `UI_SPEC.md §4.1`)만 범위 지정 조회**한다. 마일스톤/PR 묶음 완료 후나 대화가 길어질 때는 사용자에게 단독 **`/compact`** 실행을 선제 권장해 누적 입력 토큰을 줄이며, 런타임에서도 기억 `<= 2,000` 토큰·스킬 `<= 3,000` 토큰·Idle LLM `0`회·WebRTC 프레임 유발 호출 `0`회를 준수한다.
 8. **Phase 8 — 최종 Git PR 생성 (`pm`, 필수 4개 섹션)**
    - 모든 게이트 통과 후 아래 표준 형식으로 Git PR을 올린다:
      1. **변경 내용:** 핵심 요약, 변경 파일, 적용 디자인 패턴, 실측 검증 결과

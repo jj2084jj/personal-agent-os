@@ -3921,6 +3921,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pao-mobile-ffi"
+version = "0.1.0"
+dependencies = [
+ "pao-client",
+ "pao-protocol",
+ "pao-vault",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pao-protocol"
 version = "0.1.0"
 dependencies = [

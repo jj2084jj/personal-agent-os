@@ -414,7 +414,7 @@ impl From<FfiIntent> for AppIntent {
 pub enum FfiEvent {
     Connected,
     Disconnected { reason: String },
-    Host { msg: HostMsg },
+    Host { msg: Box<HostMsg> },
 }
 
 impl From<FfiEvent> for ClientEvent {
@@ -422,7 +422,7 @@ impl From<FfiEvent> for ClientEvent {
         match v {
             FfiEvent::Connected => Self::Connected,
             FfiEvent::Disconnected { reason } => Self::Disconnected(reason),
-            FfiEvent::Host { msg } => Self::Host(msg),
+            FfiEvent::Host { msg } => Self::Host(*msg),
         }
     }
 }
