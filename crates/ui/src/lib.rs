@@ -14,8 +14,8 @@ use gpui::{
 };
 use input::{Submitted, TextInput};
 use pao_client::facade::{
-    ActiveSessionVm, AdminResource, AppFacade, AppIntent, AppSection, AppearanceMode, DispatchAck, FacadeError,
-    SessionMode, SessionSummaryVm,
+    ActiveSessionVm, AdminResource, AppFacade, AppIntent, AppSection, AppSnapshot, AppearanceMode, DispatchAck,
+    FacadeError, MediaViewState, SessionMode, SessionSummaryVm, is_always_ask_tool,
 };
 use pao_client::{ClientEvent, Connection, Item};
 use pao_protocol::*;
@@ -46,9 +46,13 @@ const SESSION_MODES: &[SessionMode] = &[SessionMode::BrowserTask, SessionMode::G
 /// Creates a connection from a pairing invite (the phone's onboarding).
 pub type Connector = Box<dyn Fn(&str) -> Result<(Connection, UnboundedReceiver<ClientEvent>), String>>;
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
+    Home,
     Chat,
+    Approvals,
+    BrowserView,
     Artifacts,
     Admin,
     Settings,
@@ -194,7 +198,7 @@ fn model_display_label(model: Option<&str>) -> String {
 /// Security UX invariant: credential login, handoff resume, and final blog publish
 /// must always be approved one action at a time (never via ApproveForSession).
 fn allows_session_approval(tool: &str) -> bool {
-    !matches!(tool, "mcp__pao__browser_login" | "mcp__pao__browser_resume" | "mcp__pao__blog_publish")
+    !is_always_ask_tool(tool)
 }
 
 /// Translates technical tool names and inputs into clear Korean action labels and
@@ -480,14 +484,24 @@ impl ChatApp {
         self.set_appearance(mode, window, cx);
     }
 
-    /// Opens a view by name ("chat", "artifacts", "settings", "workflows", "accounts",
-    /// "skills", "stats", "audit", "devices", or "admin:<tab>") — deep links and snapshots.
+    /// Opens a view by name ("home", "chat", "approvals", "browser", "artifacts", "settings",
+    /// "workflows", "accounts", "skills", "stats", "audit", "devices", or "admin:<tab>") — deep links and snapshots.
     pub fn show(&mut self, name: &str, cx: &mut Context<Self>) {
         let find_admin_tab = |t: &str| {
             let norm = t.trim().to_ascii_lowercase();
             ADMIN_TABS.iter().find(|(_, en, ko)| *en == norm || *ko == t.trim()).map(|(tab, _, _)| *tab)
         };
         let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("home") || trimmed == "홈" {
+            return self.open_home(cx);
+        }
+        if trimmed.eq_ignore_ascii_case("approvals") || trimmed == "승인함" {
+            return self.open_approvals(cx);
+        }
+        if trimmed.eq_ignore_ascii_case("browser") || trimmed.eq_ignore_ascii_case("browser_view") || trimmed == "관전"
+        {
+            return self.open_browser_view(cx);
+        }
         if trimmed.eq_ignore_ascii_case("settings") || trimmed == "내 설정" {
             return self.open_settings(cx);
         }
@@ -500,22 +514,7 @@ impl ChatApp {
                 self.open_admin(t, cx)
             }
             _ if trimmed.eq_ignore_ascii_case("admin") => self.open_admin(self.admin_tab, cx),
-            _ if trimmed.eq_ignore_ascii_case("artifacts") => {
-                self.view = View::Artifacts;
-                let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Artifacts));
-                if let Some(s) = self.facade.snapshot().active_session
-                    && let Some(p) = s.artifacts.last().cloned()
-                {
-                    let sid = s.summary.id;
-                    self.artifact = Some(p.clone());
-                    if image_format(&p).is_some() {
-                        self.request_image(sid, &p);
-                    } else {
-                        let _ = self.facade.dispatch(AppIntent::ReadArtifact { session_id: sid, path: p });
-                    }
-                }
-                cx.notify();
-            }
+            _ if trimmed.eq_ignore_ascii_case("artifacts") || trimmed == "결과물" => self.open_artifacts(cx),
             _ => {
                 self.view = View::Chat;
                 let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
@@ -541,6 +540,45 @@ impl ChatApp {
         .detach();
     }
 
+    fn open_home(&mut self, cx: &mut Context<Self>) {
+        self.view = View::Home;
+        self.show_sessions = false;
+        let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Home));
+        cx.notify();
+    }
+
+    fn open_approvals(&mut self, cx: &mut Context<Self>) {
+        self.view = View::Approvals;
+        self.show_sessions = false;
+        let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Approvals));
+        cx.notify();
+    }
+
+    fn open_browser_view(&mut self, cx: &mut Context<Self>) {
+        self.view = View::BrowserView;
+        self.show_sessions = false;
+        let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::BrowserView));
+        cx.notify();
+    }
+
+    fn open_artifacts(&mut self, cx: &mut Context<Self>) {
+        self.view = View::Artifacts;
+        self.show_sessions = false;
+        let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Artifacts));
+        if let Some(s) = self.facade.snapshot().active_session
+            && let Some(p) = s.artifacts.last().cloned()
+        {
+            let sid = s.summary.id;
+            self.artifact = Some(p.clone());
+            if image_format(&p).is_some() {
+                self.request_image(sid, &p);
+            } else {
+                let _ = self.facade.dispatch(AppIntent::ReadArtifact { session_id: sid, path: p });
+            }
+        }
+        cx.notify();
+    }
+
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         if self.view != View::Settings {
             self.previous_view = self.view;
@@ -557,7 +595,10 @@ impl ChatApp {
         let next = if self.previous_view == View::Settings { View::Chat } else { self.previous_view };
         self.view = next;
         let section = match next {
+            View::Home => AppSection::Home,
             View::Chat => AppSection::Chat,
+            View::Approvals => AppSection::Approvals,
+            View::BrowserView => AppSection::BrowserView,
             View::Artifacts => AppSection::Artifacts,
             View::Admin => AppSection::Admin,
             View::Settings => AppSection::Chat,
@@ -576,10 +617,15 @@ impl ChatApp {
     }
 
     fn create_session(&mut self, cx: &mut Context<Self>) {
+        self.create_session_with_mode(self.draft_session_mode, cx);
+    }
+
+    fn create_session_with_mode(&mut self, mode: SessionMode, cx: &mut Context<Self>) {
         let workspace = PathBuf::from(self.workspace.read(cx).text().trim());
+        self.draft_session_mode = mode;
         self.facade.set_last_error(None);
         let model = self.model.map(String::from).or_else(|| self.facade.user_preferences().default_model.clone());
-        let _ = self.facade.create_session_with_mode(AgentKind::Claude, model, workspace, self.draft_session_mode);
+        let _ = self.facade.create_session_with_mode(AgentKind::Claude, model, workspace, mode);
         self.show_sessions = false;
         cx.notify();
     }
@@ -1023,15 +1069,86 @@ impl ChatApp {
             .child(input.clone())
     }
 
-    // ------------------------------------------------------------ sidebar
+    // ------------------------------------------------------------ navigation & sidebar
+
+    fn nav_pills(&self, compact: bool, prefix: &str, badge_count: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let approvals_label =
+            if badge_count > 0 { format!("승인함 {badge_count}") } else { "승인함".to_string() };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .child(self.chip(compact, format!("{prefix}-home"), "홈", self.view == View::Home, cx, |this, _, cx| {
+                this.open_home(cx)
+            }))
+            .child(self.chip(
+                compact,
+                format!("{prefix}-chat"),
+                "대화",
+                self.view == View::Chat,
+                cx,
+                |this, _, cx| {
+                    this.view = View::Chat;
+                    this.show_sessions = false;
+                    let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                    cx.notify();
+                },
+            ))
+            .child(self.chip(
+                compact,
+                format!("{prefix}-approvals"),
+                &approvals_label,
+                self.view == View::Approvals,
+                cx,
+                |this, _, cx| this.open_approvals(cx),
+            ))
+            .child(self.chip(
+                compact,
+                format!("{prefix}-browser"),
+                "관전",
+                self.view == View::BrowserView,
+                cx,
+                |this, _, cx| this.open_browser_view(cx),
+            ))
+            .child(self.chip(
+                compact,
+                format!("{prefix}-artifacts"),
+                "결과물",
+                self.view == View::Artifacts,
+                cx,
+                |this, _, cx| this.open_artifacts(cx),
+            ))
+            .child(self.chip(
+                compact,
+                format!("{prefix}-admin"),
+                "관리",
+                self.view == View::Admin,
+                cx,
+                |this, _, cx| {
+                    let tab = this.admin_tab;
+                    this.open_admin(tab, cx)
+                },
+            ))
+            .child(self.chip(
+                compact,
+                format!("{prefix}-settings"),
+                "내 설정",
+                self.view == View::Settings,
+                cx,
+                |this, _, cx| this.open_settings(cx),
+            ))
+    }
 
     fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let overview = self.facade.overview();
         let status_color = if overview.connected { t.status_ok } else { t.status_warn };
         let status = if overview.status.is_empty() { "연결 중…".to_string() } else { overview.status.clone() };
-        let first_pending = overview.pending_approvals.first().map(|c| c.session_id);
         let pending_count = overview.pending_approvals.len();
+        let uncertain_count = self.facade.uncertain_publishes().len();
+        let inbox_badge = pending_count + uncertain_count;
 
         let busy_only = self.facade.session_busy_only();
         let mode_filter = self.facade.session_mode_filter();
@@ -1057,14 +1174,6 @@ impl ChatApp {
                     .text_color(t.text_secondary)
                     .child(div().size_2().flex_none().rounded_full().bg(status_color))
                     .child(div().flex_1().min_w_0().truncate().child(status))
-                    .child(self.chip(
-                        compact,
-                        "sidebar-settings-top",
-                        "내 설정",
-                        self.view == View::Settings,
-                        cx,
-                        |this, _, cx| this.open_settings(cx),
-                    ))
                     .when(compact, |d| {
                         d.child(self.btn_secondary(compact, "close-list", "닫기", cx, |this, _, cx| {
                             this.show_sessions = false;
@@ -1072,20 +1181,22 @@ impl ChatApp {
                         }))
                     }),
             )
-            .when_some(first_pending, |d, s| {
+            .child(self.nav_pills(compact, "side-nav", inbox_badge, cx))
+            .when(inbox_badge > 0, |d| {
+                let alert_text = if uncertain_count > 0 && pending_count > 0 {
+                    format!("결과 불명 {uncertain_count}건 · 승인 대기 {pending_count}건 →")
+                } else if uncertain_count > 0 {
+                    format!("결과 불명 발행 {uncertain_count}건 확인 →")
+                } else {
+                    format!("승인 대기 {pending_count}건 →")
+                };
                 d.child(self.btn_status_pill(
                     compact,
                     "inbox",
-                    t.status_warn,
-                    &format!("승인 대기 {pending_count}건 →"),
+                    if uncertain_count > 0 { t.status_danger } else { t.status_warn },
+                    &alert_text,
                     cx,
-                    move |this, _, cx| {
-                        let _ = this.facade.dispatch(AppIntent::SelectSession(s));
-                        this.view = View::Chat;
-                        this.show_sessions = false;
-                        this.scroll.scroll_to_bottom();
-                        cx.notify();
-                    },
+                    |this, _, cx| this.open_approvals(cx),
                 ))
             })
             .child(div().text_xs().text_color(t.text_muted).child("새 세션 만들기 (Claude Code)"))
@@ -1218,7 +1329,7 @@ impl ChatApp {
                     .children(filtered.iter().rev().map(|s| {
                         let id = s.id;
                         let active = self.facade.selected_session() == Some(id)
-                            && !matches!(self.view, View::Admin | View::Settings);
+                            && matches!(self.view, View::Chat | View::Artifacts);
                         let badge = if s.pending_approvals > 0 {
                             " · 승인 대기"
                         } else if s.busy {
@@ -1611,6 +1722,9 @@ impl ChatApp {
     fn header(&self, compact: bool, session: Option<&ActiveSessionVm>, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let title = match (self.view, session) {
+            (View::Home, _) => "홈 · 진행 대시보드".to_string(),
+            (View::Approvals, _) => "승인함 · Uncertain 복구".to_string(),
+            (View::BrowserView, _) => "브라우저 관전 (수신 전용)".to_string(),
             (View::Settings, _) => "내 설정 (Personal Settings)".to_string(),
             (View::Admin, _) => "관리 (Owner Console)".to_string(),
             (_, Some(s)) if compact => session_display_name(&s.summary),
@@ -1626,10 +1740,12 @@ impl ChatApp {
         let running = session.and_then(|s| s.summary.busy.then(|| s.task.as_ref().map(|(id, _)| *id)).flatten());
         let overview = self.facade.overview();
         let pending = overview.pending_approvals.len();
+        let inbox_badge = pending + self.facade.uncertain_publishes().len();
         let session_id = session.map(|s| s.summary.id);
         let artifacts = session.map(|s| s.summary.artifact_count).unwrap_or(0);
         let admin = self.view == View::Admin;
         let settings = self.view == View::Settings;
+        let in_session_view = matches!(self.view, View::Chat | View::Artifacts);
 
         div()
             .w_full()
@@ -1678,22 +1794,14 @@ impl ChatApp {
                             .font_weight(FontWeight::MEDIUM)
                             .child(title),
                     )
-                    .when(compact && pending > 0, |d| {
+                    .when(compact && inbox_badge > 0, |d| {
                         d.child(self.btn_status_pill(
                             compact,
                             "inbox-c",
                             t.status_warn,
-                            &format!("승인 {pending}"),
+                            &format!("승인 {inbox_badge}"),
                             cx,
-                            |this, _, cx| {
-                                if let Some(s) = this.facade.overview().pending_approvals.first().map(|c| c.session_id)
-                                {
-                                    let _ = this.facade.dispatch(AppIntent::SelectSession(s));
-                                    this.view = View::Chat;
-                                    this.scroll.scroll_to_bottom();
-                                }
-                                cx.notify();
-                            },
+                            |this, _, cx| this.open_approvals(cx),
                         ))
                     })
                     .when(!settings, |d| {
@@ -1706,13 +1814,14 @@ impl ChatApp {
                             this.close_settings(cx)
                         }))
                     })
-                    .when_some(running.filter(|_| !admin && !settings), |d, _| {
+                    .when_some(running.filter(|_| in_session_view), |d, _| {
                         d.child(self.btn_danger_outline(compact, "cancel", "작업 취소", cx, move |this, _, _| {
                             let _ = this.facade.dispatch(AppIntent::CancelActiveTask);
                         }))
                     }),
             )
-            .when_some(session_id.filter(|_| !admin && !settings), |d, sid| {
+            .when(compact, |d| d.child(self.nav_pills(compact, "top-nav", inbox_badge, cx)))
+            .when_some(session_id.filter(|_| in_session_view), |d, sid| {
                 let session_model = session.and_then(|s| s.summary.model.as_deref());
                 let active_mode = session.map(|s| s.summary.mode).unwrap_or(self.draft_session_mode);
                 let model_pill = format!(
@@ -2088,6 +2197,867 @@ impl ChatApp {
                         }),
                     ),
             )
+    }
+
+    // ------------------------------------------------------------ S2 Home Dashboard
+
+    fn home_view(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let filtered_sessions = self.facade.filtered_sessions();
+        let pending_count = snap.pending_approvals.len();
+        let uncertain_count = snap.uncertain_publishes.len();
+        let has_urgent = pending_count > 0 || uncertain_count > 0;
+
+        let card_xl = || {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded(px(RADIUS_CARD_XL))
+                .border_1()
+                .border_color(t.border_strong)
+                .bg(t.surface_elevated)
+        };
+
+        let urgent_banner = has_urgent.then(|| {
+            let headline = match (uncertain_count, pending_count) {
+                (u, p) if u > 0 && p > 0 => format!("긴급 확인 필요: 결과 불명 발행 {u}건 · 승인 대기 {p}건"),
+                (u, _) if u > 0 => format!("긴급 확인 필요: 결과 불명 발행 {u}건 — 자동 재발행 금지"),
+                (_, p) => format!("승인 대기 {p}건이 확인을 기다리고 있습니다"),
+            };
+            let dot = if uncertain_count > 0 { t.status_danger } else { t.status_warn };
+            div()
+                .id("home-urgent-banner")
+                .w_full()
+                .min_w_0()
+                .p_4()
+                .rounded(px(RADIUS_CARD_XL))
+                .border_1()
+                .border_color(if uncertain_count > 0 { t.status_danger } else { t.status_warn })
+                .bg(t.surface_elevated)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.open_approvals(cx)))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(div().size_2().flex_none().rounded_full().bg(dot))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_primary).child(headline))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.text_secondary)
+                                .child("눌러서 승인함(S5)으로 이동해 항목을 확인하세요."),
+                        ),
+                )
+                .child(self.btn_primary(compact, "home-open-approvals", "승인함 열기", cx, |this, _, cx| {
+                    this.open_approvals(cx)
+                }))
+        });
+
+        let quick_actions = card_xl()
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_primary).child("빠른 시작"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(self.btn_primary(compact, "home-new-chat", "+ 새 일반 대화", cx, |this, _, cx| {
+                        this.create_session_with_mode(SessionMode::GeneralChat, cx);
+                    }))
+                    .child(self.btn_secondary(compact, "home-new-web", "+ 새 웹 작업", cx, |this, _, cx| {
+                        this.create_session_with_mode(SessionMode::BrowserTask, cx);
+                    }))
+                    .child(self.btn_secondary(
+                        compact,
+                        "home-open-browser",
+                        "브라우저 관전",
+                        cx,
+                        |this, _, cx| {
+                            this.open_browser_view(cx);
+                        },
+                    ))
+                    .child(self.btn_secondary(compact, "home-open-settings", "내 설정", cx, |this, _, cx| {
+                        this.open_settings(cx);
+                    })),
+            );
+
+        let sessions_card = card_xl()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child(format!("활성 세션 ({})", filtered_sessions.len())),
+                    )
+                    .child(div().text_xs().text_color(t.text_muted).child(format!("전체 {}개", snap.sessions.len()))),
+            )
+            .when(filtered_sessions.is_empty(), |d| {
+                d.child(
+                    div()
+                        .py_2()
+                        .text_sm()
+                        .text_color(t.text_muted)
+                        .child("표시할 세션이 없습니다. 위 버튼으로 새 일반 대화 또는 웹 작업을 시작하세요."),
+                )
+            })
+            .children(filtered_sessions.iter().rev().map(|s| {
+                let id = s.id;
+                let name = session_display_name(s);
+                let (state_text, state_color) = if s.pending_approvals > 0 {
+                    (format!("승인 대기 {}건", s.pending_approvals), t.status_warn)
+                } else if s.busy {
+                    ("실행 중".to_string(), t.status_info)
+                } else {
+                    ("대기".to_string(), t.status_ok)
+                };
+                div()
+                    .id(SharedString::from(format!("home-session-{id}")))
+                    .w_full()
+                    .min_w_0()
+                    .p_3()
+                    .rounded(px(RADIUS_CARD_LG))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_panel)
+                    .cursor_pointer()
+                    .hover(move |st| st.border_color(t.border_focus))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let _ = this.facade.dispatch(AppIntent::SelectSession(id));
+                        this.view = View::Chat;
+                        let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                        this.show_sessions = false;
+                        this.scroll.scroll_to_bottom();
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(t.surface_strong)
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(s.mode.label()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .truncate()
+                                    .child(name),
+                            )
+                            .child(div().size_2().flex_none().rounded_full().bg(state_color))
+                            .child(div().text_xs().text_color(state_color).child(state_text)),
+                    )
+                    .child(div().text_xs().text_color(t.text_muted).truncate().child(format!(
+                        "모델: {} · 결과물 {}개 · 비용 ${:.3}",
+                        model_display_label(s.model.as_deref()),
+                        s.artifact_count,
+                        s.cost_usd
+                    )))
+            }));
+
+        let workflows_card = card_xl()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child(format!("워크플로 현황 ({})", snap.workflows.len())),
+                    )
+                    .child(self.btn_secondary(compact, "home-open-workflows", "전체 보기", cx, |this, _, cx| {
+                        this.open_admin(AdminTab::Workflows, cx);
+                    })),
+            )
+            .when(snap.workflows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .py_2()
+                        .text_sm()
+                        .text_color(t.text_muted)
+                        .child("진행 중이거나 최근 완료된 멀티 에이전트 워크플로가 없습니다."),
+                )
+            })
+            .children(snap.workflows.iter().rev().take(5).map(|w| {
+                let (status_label, status_color) = match &w.finished {
+                    None => ("진행 중".to_string(), t.status_info),
+                    Some((true, _)) => ("완료".to_string(), t.status_ok),
+                    Some((false, reason)) => {
+                        (format!("중단: {}", reason.as_deref().unwrap_or("오류")), t.status_danger)
+                    }
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p_3()
+                    .rounded(px(RADIUS_CARD_LG))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_panel)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size_2().flex_none().rounded_full().bg(status_color))
+                    .child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).truncate().child(w.name.clone()))
+                    .child(div().text_xs().text_color(t.text_muted).child(format!("단계 {}개", w.steps.len())))
+                    .child(div().text_xs().text_color(status_color).child(status_label))
+            }));
+
+        div()
+            .id("home-view")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .when_some(urgent_banner, |d, b| d.child(b))
+            .child(quick_actions)
+            .child(sessions_card)
+            .child(workflows_card)
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------ S5 Approvals & Uncertain Publish Recovery
+
+    fn approvals_view(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let connected = snap.connected;
+
+        let uncertain_section = (!snap.uncertain_publishes.is_empty()).then(|| {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded(px(RADIUS_CARD_XL))
+                .border_1()
+                .border_color(t.status_warn)
+                .bg(t.status_uncertain)
+                .text_color(t.text_inverse)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("결과 불명 — 자동 재발행 금지, 원격 확인 필요"),
+                        ),
+                )
+                .child(div().text_xs().text_color(t.text_inverse).child(
+                    "발행 요청 후 응답이 끊겼습니다. 중복 게시를 막기 위해 자동 재시도하지 않습니다. 원격 채널에서 게시 여부를 직접 확인한 뒤 해제하세요.",
+                ))
+                .children(snap.uncertain_publishes.iter().enumerate().map(|(idx, u)| {
+                    let uid = u.id.clone();
+                    let rev_short: String = u.revision_hash.chars().take(12).collect();
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p_3()
+                        .rounded(px(RADIUS_CARD_LG))
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .bg(t.surface_elevated)
+                        .text_color(t.text_primary)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("{} · {}", u.channel, u.account_alias)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(MONO)
+                                        .text_color(t.text_muted)
+                                        .child(format!("rev:{rev_short}")),
+                                ),
+                        )
+                        .child(div().text_sm().text_color(t.text_secondary).child(u.summary.clone()))
+                        .child(div().flex().flex_wrap().gap_2().min_w_0().child(self.btn_secondary(
+                            compact,
+                            format!("uncertain-resolve-{idx}"),
+                            "원격 확인 완료 (목록에서 해제)",
+                            cx,
+                            move |this, _, cx| {
+                                this.facade.resolve_uncertain_publish(&uid);
+                                this.show_toast("결과 불명 항목을 확인 완료 처리했습니다", cx);
+                            },
+                        )))
+                }))
+        });
+
+        let pending_cards: Vec<AnyElement> = snap
+            .pending_approvals
+            .iter()
+            .enumerate()
+            .map(|(idx, card)| {
+                let req = &card.request;
+                let risk_color = match req.risk {
+                    Risk::Low => t.status_ok,
+                    Risk::Medium => t.status_warn,
+                    Risk::High => t.status_danger,
+                };
+                let risk_label = match req.risk {
+                    Risk::Low => "위험도 낮음",
+                    Risk::Medium => "위험도 보통",
+                    Risk::High => "위험도 높음",
+                };
+                let (title, target) = friendly_approval_title(req);
+                let aid = req.approval_id;
+                let expanded = self.expanded_approvals.contains(&aid);
+                let ttl_hint = approval_ttl_hint(req.expires_at);
+                let always_ask = is_always_ask_tool(&req.tool);
+                let sid = card.session_id;
+                let (r1, r2, r3) = (req.clone(), req.clone(), req.clone());
+
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded(px(RADIUS_CARD_XL))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .bg(t.surface_elevated)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().size_2().flex_none().rounded_full().bg(risk_color))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_primary).child(title))
+                            .child(div().text_xs().text_color(risk_color).child(risk_label))
+                            .when_some(ttl_hint, |d, hint| {
+                                d.child(div().text_xs().text_color(t.text_muted).child(hint))
+                            })
+                            .child(div().flex_1().min_w_0())
+                            .child(self.chip(
+                                compact,
+                                format!("s5-open-session-{idx}"),
+                                "세션 보기",
+                                false,
+                                cx,
+                                move |this, _, cx| {
+                                    let _ = this.facade.dispatch(AppIntent::SelectSession(sid));
+                                    this.view = View::Chat;
+                                    let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                                    this.scroll.scroll_to_bottom();
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .bg(t.surface_panel)
+                            .text_sm()
+                            .font_family(MONO)
+                            .text_color(t.text_primary)
+                            .child(target),
+                    )
+                    .child(div().flex().flex_wrap().items_center().gap_2().min_w_0().child(self.chip(
+                        compact,
+                        format!("s5-detail-toggle-{idx}"),
+                        if expanded { "기술 상세 접기 ▴" } else { "기술 상세 보기 ▾" },
+                        expanded,
+                        cx,
+                        move |this, _, cx| {
+                            if !this.expanded_approvals.remove(&aid) {
+                                this.expanded_approvals.insert(aid);
+                            }
+                            cx.notify();
+                        },
+                    )))
+                    .when(expanded, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .p_3()
+                                .rounded(px(RADIUS_INPUT_MD))
+                                .bg(t.surface_code)
+                                .text_xs()
+                                .font_family(MONO)
+                                .text_color(t.text_secondary)
+                                .child(format!("approval_id: {}", req.approval_id))
+                                .child(format!("tool: {}", req.tool))
+                                .child(format!("action_hash: {}", req.action_hash))
+                                .child(format!("{:#}", req.input)),
+                        )
+                    })
+                    .when(always_ask, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(t.text_muted)
+                                .child("보안 정책상 이 작업은 1회 승인만 허용됩니다 (세션 동안 승인 불가)."),
+                        )
+                    })
+                    .when(!connected, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(RADIUS_INPUT_MD))
+                                .border_1()
+                                .border_color(t.border_strong)
+                                .bg(t.surface_panel)
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_sm()
+                                .text_color(t.text_primary)
+                                .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
+                                .child("오프라인 상태에서는 승인할 수 없습니다 (재연결 대기 중)"),
+                        )
+                    })
+                    .when(connected, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .min_w_0()
+                                .child(self.btn_primary(
+                                    compact,
+                                    format!("s5-ok-{idx}"),
+                                    "1회 승인",
+                                    cx,
+                                    move |this, _, _| this.respond(&r1, ApprovalResponse::ApproveOnce),
+                                ))
+                                .when(!always_ask, |row| {
+                                    row.child(self.btn_secondary(
+                                        compact,
+                                        format!("s5-ses-{idx}"),
+                                        "세션 동안 승인",
+                                        cx,
+                                        move |this, _, _| this.respond(&r2, ApprovalResponse::ApproveForSession),
+                                    ))
+                                })
+                                .child(self.btn_danger_outline(
+                                    compact,
+                                    format!("s5-no-{idx}"),
+                                    "거절",
+                                    cx,
+                                    move |this, _, _| this.respond(&r3, ApprovalResponse::Reject { reason: None }),
+                                )),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("approvals-view")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .when_some(uncertain_section, |d, u| d.child(u))
+            .when(pending_cards.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p_4()
+                        .rounded(px(RADIUS_CARD_XL))
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .bg(t.surface_panel)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_primary)
+                                .child("대기 중인 승인 요청이 없습니다"),
+                        )
+                        .child(div().text_sm().text_color(t.text_secondary).child(
+                            "로그인 자동 입력, 블로그 최종 발행, 민감 도구 실행 등 사람 확인이 필요한 작업이 발생하면 이곳에 모입니다.",
+                        )),
+                )
+            })
+            .children(pending_cards)
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------ S6 Live Browser Spectator
+
+    fn browser_view(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let mv = &snap.media_view;
+        let state_dot = match mv.state {
+            MediaViewState::Streaming => t.status_ok,
+            MediaViewState::PreviewFallback | MediaViewState::Negotiating | MediaViewState::HandedOff => t.status_info,
+            MediaViewState::PausedSensitive => t.status_warn,
+            MediaViewState::Revoked | MediaViewState::Failed => t.status_danger,
+            MediaViewState::Idle => t.text_muted,
+        };
+        let tab_label = if mv.tab_label.is_empty() { "활성 브라우저 탭 없음" } else { mv.tab_label.as_str() };
+        let sensitive_reason = mv
+            .sensitive_reason
+            .clone()
+            .unwrap_or_else(|| "로그인·2단계 인증·결제 또는 CAPTCHA 화면이 감지되어 영상 전송을 중단했습니다.".into());
+
+        let header_card = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded(px(RADIUS_CARD_XL))
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(t.surface_elevated)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().size_2().flex_none().rounded_full().bg(state_dot))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_primary).child(mv.state.label()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(RADIUS_PILL))
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .bg(t.surface_strong)
+                            .text_xs()
+                            .text_color(t.text_secondary)
+                            .child(if mv.is_receive_only {
+                                "수신 전용 (단일 작업 탭 격리)"
+                            } else {
+                                "단일 작업 탭 격리"
+                            }),
+                    )
+                    .child(div().flex_1().min_w_0())
+                    .child(self.btn_secondary(
+                        compact,
+                        "s6-preview-fallback",
+                        "저대역폭 프리뷰 전환",
+                        cx,
+                        |this, _, cx| {
+                            let _ = this.facade.dispatch(AppIntent::SwitchToPreviewFallback);
+                            this.show_toast("저대역폭 프리뷰 모드로 전환했습니다", cx);
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(t.text_secondary)
+                    .child(format!("작업 탭: {tab_label}"))
+                    .child(format!("화질/대역폭: {}", mv.bitrate_hint)),
+            );
+
+        let stage: AnyElement = match mv.state {
+            MediaViewState::PausedSensitive => div()
+                .w_full()
+                .min_w_0()
+                .min_h(px(280.))
+                .p_6()
+                .rounded(px(RADIUS_CARD_XL))
+                .border_1()
+                .border_color(t.status_warn)
+                .bg(t.surface_sensitive)
+                .text_color(t.text_inverse)
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("민감 화면 차단됨 — 프리뷰 숨김"),
+                        ),
+                )
+                .child(div().text_sm().text_color(t.text_inverse).child(sensitive_reason))
+                .child(div().text_xs().text_color(t.text_inverse).child(
+                    "비밀번호·OTP·결제 정보 보호를 위해 이 화면은 원격으로 전송되지 않으며, Mac 호스트에서 Owner가 직접 인증을 완료해야 합니다.",
+                ))
+                .when(mv.auth_help_requested, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(RADIUS_PILL))
+                                    .border_1()
+                                    .border_color(t.status_warn)
+                                    .text_xs()
+                                    .text_color(t.text_inverse)
+                                    .child("Owner 인증 지원 요청됨"),
+                            )
+                            .when(!IS_REMOTE_IOS, |row| {
+                                row.child(self.btn_secondary(
+                                    compact,
+                                    "s6-complete-auth-help",
+                                    "Mac 인증 완료 처리",
+                                    cx,
+                                    |this, _, cx| {
+                                        let _ = this.facade.dispatch(AppIntent::CompleteOwnerHostAuthHelp);
+                                        this.show_toast("Mac 인증 완료 처리되었습니다", cx);
+                                    },
+                                ))
+                            }),
+                    )
+                })
+                .when(!mv.auth_help_requested, |d| {
+                    let reason_for_req = mv
+                        .sensitive_reason
+                        .clone()
+                        .unwrap_or_else(|| "민감 화면(로그인·2FA·CAPTCHA) Mac 인증 필요".into());
+                    d.child(div().flex().flex_wrap().gap_2().min_w_0().child(self.btn_primary(
+                        compact,
+                        "s6-request-auth-help",
+                        "Owner에게 Mac 인증 도움 요청하기",
+                        cx,
+                        move |this, _, cx| {
+                            let _ = this.facade.dispatch(AppIntent::RequestOwnerHostAuthHelp {
+                                reason: reason_for_req.clone(),
+                            });
+                            this.show_toast("Owner에게 Mac 인증 도움을 요청했습니다", cx);
+                        },
+                    )))
+                })
+                .into_any_element(),
+            MediaViewState::Idle => div()
+                .w_full()
+                .min_w_0()
+                .min_h(px(240.))
+                .p_6()
+                .rounded(px(RADIUS_CARD_XL))
+                .border_1()
+                .border_color(t.border_subtle)
+                .bg(t.surface_panel)
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap_3()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .child("현재 관전 중인 브라우저 작업 탭이 없습니다"),
+                )
+                .child(div().text_sm().text_color(t.text_secondary).child(
+                    "웹(ego-browser) 작업을 시작하면 에이전트가 사용하는 단일 작업 탭만 수신 전용으로 안전하게 중계됩니다.",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .min_w_0()
+                        .child(self.btn_primary(compact, "s6-start-web", "+ 새 웹 작업 시작", cx, |this, _, cx| {
+                            this.create_session_with_mode(SessionMode::BrowserTask, cx);
+                        }))
+                        .child(self.btn_secondary(compact, "s6-go-chat", "대화로 돌아가기", cx, |this, _, cx| {
+                            this.view = View::Chat;
+                            let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+            other => {
+                let desc = match other {
+                    MediaViewState::Negotiating => {
+                        "Mac 호스트와 종단간 암호화(SRTP/Noise) 미디어 세션을 협상하고 있습니다."
+                    }
+                    MediaViewState::Streaming => {
+                        "에이전트가 작업 중인 단일 브라우저 탭을 실시간 수신 전용으로 관전 중입니다."
+                    }
+                    MediaViewState::PreviewFallback => {
+                        "셀룰러·저대역폭 환경에 맞춰 저주기 암호화 프리뷰로 관전 중입니다."
+                    }
+                    MediaViewState::HandedOff => {
+                        "Owner가 Mac 호스트에서 직접 인증·조작을 진행 중입니다. 완료되면 자동으로 재개됩니다."
+                    }
+                    MediaViewState::Revoked => "관전 세션 권한이 회수되었습니다. 필요 시 새 관전을 요청하세요.",
+                    MediaViewState::Failed => {
+                        "미디어 연결에 실패했습니다. 저대역폭 프리뷰 전환을 눌러 복구할 수 있습니다."
+                    }
+                    MediaViewState::Idle | MediaViewState::PausedSensitive => "",
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .min_h(px(260.))
+                    .p_6()
+                    .rounded(px(RADIUS_CARD_XL))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .bg(t.surface_panel)
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().size_2().flex_none().rounded_full().bg(state_dot))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(format!("{} · {tab_label}", other.label())),
+                            ),
+                    )
+                    .child(div().text_sm().text_color(t.text_secondary).child(desc))
+                    .child(div().text_xs().text_color(t.text_muted).child(
+                        "수신 전용 모드: 원격 클릭·키보드 입력은 보안 정책(POL-MEDIA-01)에 의해 비활성화되어 있습니다.",
+                    ))
+                    .when(matches!(other, MediaViewState::Streaming | MediaViewState::PreviewFallback), |d| {
+                        d.child(div().flex().flex_wrap().gap_2().min_w_0().child(self.btn_secondary(
+                            compact,
+                            "s6-manual-sensitive",
+                            "민감 화면 차단 · Mac 인증 도움 요청",
+                            cx,
+                            |this, _, cx| {
+                                let _ = this.facade.dispatch(AppIntent::RequestOwnerHostAuthHelp {
+                                    reason: "사용자가 민감 화면 차단 및 Mac 인증 지원을 요청했습니다.".into(),
+                                });
+                                this.show_toast("민감 화면을 차단하고 Owner에게 인증 도움을 요청했습니다", cx);
+                            },
+                        )))
+                    })
+                    .when(other == MediaViewState::HandedOff && !IS_REMOTE_IOS, |d| {
+                        d.child(div().flex().flex_wrap().gap_2().min_w_0().child(self.btn_primary(
+                            compact,
+                            "s6-handoff-done",
+                            "Mac 인증 완료 처리",
+                            cx,
+                            |this, _, cx| {
+                                let _ = this.facade.dispatch(AppIntent::CompleteOwnerHostAuthHelp);
+                                this.show_toast("Mac 인증 완료 처리되었습니다", cx);
+                            },
+                        )))
+                    })
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .id("browser-view")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(header_card)
+            .child(stage)
+            .into_any_element()
     }
 
     // ------------------------------------------------------------ Personal Settings Sheet
@@ -3288,13 +4258,25 @@ impl Render for ChatApp {
             }
         }
         let connected = snap.connected;
-        let session = snap.active_session;
-        let body: AnyElement = match (self.view, &session) {
+        let body: AnyElement = match (self.view, snap.active_session.as_ref()) {
+            (View::Home, _) => self.home_view(compact, &snap, cx),
+            (View::Approvals, _) => self.approvals_view(compact, &snap, cx),
+            (View::BrowserView, _) => self.browser_view(compact, &snap, cx),
             (View::Settings, _) => self.settings_view(compact, connected, cx),
             (View::Admin, _) => self.admin(compact, cx),
             (View::Artifacts, Some(s)) => self.artifacts(compact, s, cx).into_any_element(),
-            _ => self.chat(compact, connected, session.as_ref(), cx).into_any_element(),
+            (View::Artifacts, None) => div()
+                .flex_1()
+                .min_w_0()
+                .p_4()
+                .text_sm()
+                .text_color(t.text_muted)
+                .child("활성 세션이 없습니다. 먼저 대화를 시작하거나 세션을 선택하세요.")
+                .into_any_element(),
+            _ => self.chat(compact, connected, snap.active_session.as_ref(), cx).into_any_element(),
         };
+        let header_el = self.header(compact, snap.active_session.as_ref(), cx);
+        let last_error = snap.last_error;
         let toast_msg = self.toast.clone();
         let main = div()
             .flex_1()
@@ -3303,12 +4285,10 @@ impl Render for ChatApp {
             .flex()
             .flex_col()
             .when(!connected, |d| d.child(self.offline_banner()))
-            .child(self.header(compact, session.as_ref(), cx))
+            .child(header_el)
             .child(body)
             .when_some(toast_msg, |d, msg| d.child(self.toast_banner(&msg, cx)))
-            .when_some(snap.last_error, |d, e| {
-                d.child(div().px_4().py_1().text_sm().text_color(t.status_danger).child(e))
-            })
+            .when_some(last_error, |d, e| d.child(div().px_4().py_1().text_sm().text_color(t.status_danger).child(e)))
             .when(self.view == View::Chat, |d| d.child(self.composer(compact, window, cx)));
         if !compact {
             root.child(self.sidebar(false, cx)).child(main)
