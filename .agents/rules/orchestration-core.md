@@ -10,6 +10,7 @@ trigger: always_on
 - 에이전트 역할·권한·모델 할당은 `.agents/orchestration/registry.json`과 `crates/core/src/orchestration.rs`를 단일 원천으로 유지한다.
 - 정책 판정(`pao_core::evaluate`), 승인 해시(`pao_core::action_hash`), 상태 전이(`pao_core::can_transition`) 로직을 절대 복제하지 말고 조합(데코레이터/위임)으로 확장한다.
 - 공통 유틸이나 도메인 모델이 2곳 이상 반복될 조짐이 보이면 즉시 하위 크레이트(`protocol` → `core` → `client`)로 승격한다.
+- **토큰 과소비 방지 (Targeted Context Loading):** `docs/{PRD,POLICY,UI_SPEC}.md` 전체를 매 턴 통째로 읽지 않고 담당 범위의 특정 섹션만 조회하며, 문서 간 중복 복붙 대신 단일 원천 링크로 참조한다.
 
 ## 2. 디자인 저결합과 명시적 퍼사드
 - 구체적인 비주얼 디자인 가이드(`DESIGN.md`)는 `project.config.json`의 `design` 설정(`getdesign.md` MCP 등)과 프로젝트 중립 `design-guide` 스킬을 통해 주입·교체한다.
