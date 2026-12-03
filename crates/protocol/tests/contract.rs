@@ -41,3 +41,77 @@ fn query_v1_round_trip() {
     let parsed: QueryResult = serde_json::from_value(v.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), v);
 }
+
+#[test]
+fn v21_additive_query_and_result_round_trip() {
+    use pao_protocol::{PromptFavoriteWire, ProviderStatusWire, Query, QueryResult, UncertainPublishWire};
+
+    let queries = [
+        Query::PromptFavorites,
+        Query::SavePromptFavorite {
+            id: "fav-1".into(),
+            label: "Summary".into(),
+            body: "Summarize key facts".into(),
+            mode: "blog_post".into(),
+            pinned: true,
+        },
+        Query::DeletePromptFavorite { id: "fav-1".into() },
+        Query::Providers,
+        Query::UncertainPublishes,
+    ];
+    for q in queries {
+        let json = serde_json::to_value(&q).unwrap();
+        let parsed: Query = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(parsed, q);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), json);
+    }
+
+    let results = [
+        QueryResult::PromptFavorites {
+            favorites: vec![PromptFavoriteWire {
+                id: "fav-1".into(),
+                label: "Summary".into(),
+                body: "Summarize key facts".into(),
+                mode: "blog_post".into(),
+                pinned: true,
+                shared: false,
+            }],
+        },
+        QueryResult::Providers {
+            providers: vec![
+                ProviderStatusWire {
+                    id: "claude-cli".into(),
+                    provider: "anthropic".into(),
+                    runtime: "claude_cli".into(),
+                    billing: "unknown (CLI)".into(),
+                    egress: "approved_cloud".into(),
+                    gate_ready: true,
+                    gate_reason: None,
+                },
+                ProviderStatusWire {
+                    id: "agy-cli".into(),
+                    provider: "google".into(),
+                    runtime: "agy_cli".into(),
+                    billing: "unknown (CLI)".into(),
+                    egress: "approved_cloud".into(),
+                    gate_ready: false,
+                    gate_reason: Some("UnverifiedHostApproval".into()),
+                },
+            ],
+        },
+        QueryResult::UncertainPublishes {
+            publishes: vec![UncertainPublishWire {
+                id: "pub-1".into(),
+                channel: "naver-blog".into(),
+                account_alias: "main".into(),
+                revision_hash: "abc123".into(),
+            }],
+        },
+    ];
+    for r in results {
+        let json = serde_json::to_value(&r).unwrap();
+        let parsed: QueryResult = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(parsed, r);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), json);
+    }
+}

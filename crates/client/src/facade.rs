@@ -89,6 +89,22 @@ impl SessionMode {
             Self::BlogPost => "블로그",
         }
     }
+
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::GeneralChat => "general_chat",
+            Self::BrowserTask => "browser_task",
+            Self::BlogPost => "blog_post",
+        }
+    }
+
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw {
+            "browser_task" => Self::BrowserTask,
+            "blog_post" => Self::BlogPost,
+            _ => Self::GeneralChat,
+        }
+    }
 }
 
 /// Quick-insert prompt or slash-skill favorite (`POL-UI-03`).
@@ -227,6 +243,9 @@ pub enum AdminResource {
     Skills,
     Accounts,
     Stats,
+    PromptFavorites,
+    Providers,
+    UncertainPublishes,
 }
 
 /// Structured outcome of dispatching an `AppIntent`.
@@ -434,6 +453,7 @@ pub struct AdminPanelVm<'a> {
     pub stats: &'a Option<StatsInfo>,
     pub invite: &'a Option<String>,
     pub artifact: &'a Option<ArtifactContent>,
+    pub providers: &'a Option<Vec<ProviderStatusWire>>,
     pub error: &'a Option<String>,
     /// Most recent events, newest last.
     pub audit: &'a std::collections::VecDeque<Event>,
@@ -507,6 +527,32 @@ impl<T: CommandTransport> AppFacade<T> {
             ClientEvent::Host(HostMsg::Event(Event { session_id, body: EventBody::SessionClosed, .. })) => {
                 self.session_modes.remove(session_id);
                 self.session_titles.remove(session_id);
+            }
+            ClientEvent::Host(HostMsg::QueryResult { result: QueryResult::PromptFavorites { favorites }, .. }) => {
+                self.prompt_favorites = favorites
+                    .iter()
+                    .map(|f| PromptFavoriteVm {
+                        id: f.id.clone(),
+                        label: f.label.clone(),
+                        body: f.body.clone(),
+                        mode: SessionMode::from_wire_str(&f.mode),
+                        pinned: f.pinned,
+                    })
+                    .collect();
+            }
+            ClientEvent::Host(HostMsg::QueryResult {
+                result: QueryResult::UncertainPublishes { publishes }, ..
+            }) => {
+                self.uncertain_publishes = publishes
+                    .iter()
+                    .map(|u| UncertainPublishVm {
+                        id: u.id.clone(),
+                        channel: u.channel.clone(),
+                        account_alias: u.account_alias.clone(),
+                        revision_hash: u.revision_hash.clone(),
+                        summary: format!("{} ({}) 원격 게시 여부 확인 필요", u.channel, u.account_alias),
+                    })
+                    .collect();
             }
             _ => {}
         }
@@ -616,6 +662,9 @@ impl<T: CommandTransport> AppFacade<T> {
                     AdminResource::Skills => Query::Skills,
                     AdminResource::Accounts => Query::Accounts,
                     AdminResource::Stats => Query::Stats,
+                    AdminResource::PromptFavorites => Query::PromptFavorites,
+                    AdminResource::Providers => Query::Providers,
+                    AdminResource::UncertainPublishes => Query::UncertainPublishes,
                 };
                 Ok(DispatchAck::QuerySent(self.send_query(q)?))
             }
@@ -696,23 +745,35 @@ impl<T: CommandTransport> AppFacade<T> {
                 } else {
                     body_trimmed.to_string()
                 };
-                if let Some(existing_id) = id.as_deref()
+                let fav_id = if let Some(existing_id) = id.as_deref()
                     && let Some(slot) = self.prompt_favorites.iter_mut().find(|f| f.id == existing_id)
                 {
-                    slot.label = clean_label;
-                    slot.body = preserved_body;
+                    slot.label = clean_label.clone();
+                    slot.body = preserved_body.clone();
                     slot.mode = mode;
                     slot.pinned = pinned;
-                    return Ok(DispatchAck::LocalStateChanged);
+                    existing_id.to_string()
+                } else {
+                    let fav_id = id.unwrap_or_else(|| format!("fav-{}", Uuid::now_v7()));
+                    self.prompt_favorites.push(PromptFavoriteVm {
+                        id: fav_id.clone(),
+                        label: clean_label.clone(),
+                        body: preserved_body.clone(),
+                        mode,
+                        pinned,
+                    });
+                    fav_id
+                };
+                if self.state.connected && self.transport.is_some() {
+                    let qid = self.send_query(Query::SavePromptFavorite {
+                        id: fav_id,
+                        label: clean_label,
+                        body: preserved_body,
+                        mode: mode.as_wire_str().to_string(),
+                        pinned,
+                    })?;
+                    return Ok(DispatchAck::QuerySent(qid));
                 }
-                let fav_id = id.unwrap_or_else(|| format!("fav-{}", Uuid::now_v7()));
-                self.prompt_favorites.push(PromptFavoriteVm {
-                    id: fav_id,
-                    label: clean_label,
-                    body: preserved_body,
-                    mode,
-                    pinned,
-                });
                 Ok(DispatchAck::LocalStateChanged)
             }
             AppIntent::TogglePromptFavoritePin { id } => {
@@ -726,6 +787,10 @@ impl<T: CommandTransport> AppFacade<T> {
                 self.prompt_favorites.retain(|f| f.id != id);
                 if self.prompt_favorites.len() == before {
                     return Err(FacadeError::FavoriteNotFound);
+                }
+                if self.state.connected && self.transport.is_some() {
+                    let qid = self.send_query(Query::DeletePromptFavorite { id })?;
+                    return Ok(DispatchAck::QuerySent(qid));
                 }
                 Ok(DispatchAck::LocalStateChanged)
             }
@@ -891,6 +956,7 @@ impl<T: CommandTransport> AppFacade<T> {
             stats: &a.stats,
             invite: &a.invite,
             artifact: &a.artifact,
+            providers: &a.providers,
             error: &a.error,
             audit: &self.state.audit,
             workflows: &self.state.workflows,
@@ -1610,5 +1676,113 @@ mod tests {
         assert!(!resumed.auth_help_requested);
         assert!(resumed.sensitive_reason.is_none());
         assert_eq!(resumed.state, MediaViewState::PreviewFallback);
+    }
+
+    #[test]
+    fn e2e_favorites_providers_and_uncertain_publishes_sync_over_transport() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+
+        // RefreshAdmin dispatches the new v21 additive queries.
+        for res in [AdminResource::PromptFavorites, AdminResource::Providers, AdminResource::UncertainPublishes] {
+            assert!(matches!(app.dispatch(AppIntent::RefreshAdmin(res)), Ok(DispatchAck::QuerySent(_))));
+        }
+
+        // Connected SavePromptFavorite / DeletePromptFavorite persist via CommandTransport
+        // while still rejecting secrets before sending.
+        assert_eq!(
+            app.dispatch(AppIntent::SavePromptFavorite {
+                id: Some("bad".into()),
+                label: "bad".into(),
+                body: "sk-ant-api03-1234567890".into(),
+                mode: SessionMode::GeneralChat,
+                pinned: false,
+            }),
+            Err(FacadeError::SecretInFavoriteForbidden)
+        );
+        assert!(matches!(
+            app.dispatch(AppIntent::SavePromptFavorite {
+                id: Some("sync-1".into()),
+                label: "Synced".into(),
+                body: "Summarize carefully".into(),
+                mode: SessionMode::BlogPost,
+                pinned: true,
+            }),
+            Ok(DispatchAck::QuerySent(_))
+        ));
+        assert!(matches!(
+            app.dispatch(AppIntent::DeletePromptFavorite { id: "sync-1".into() }),
+            Ok(DispatchAck::QuerySent(_))
+        ));
+
+        let sent = app.transport.as_ref().unwrap().queries.borrow();
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[0].1, Query::PromptFavorites);
+        assert_eq!(sent[1].1, Query::Providers);
+        assert_eq!(sent[2].1, Query::UncertainPublishes);
+        assert_eq!(
+            sent[3].1,
+            Query::SavePromptFavorite {
+                id: "sync-1".into(),
+                label: "Synced".into(),
+                body: "Summarize carefully".into(),
+                mode: "blog_post".into(),
+                pinned: true,
+            }
+        );
+        assert_eq!(sent[4].1, Query::DeletePromptFavorite { id: "sync-1".into() });
+        drop(sent);
+
+        // Incoming QueryResults project cleanly into snapshot and admin_panel.
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::PromptFavorites {
+                favorites: vec![PromptFavoriteWire {
+                    id: "host-fav".into(),
+                    label: "Host Fav".into(),
+                    body: "Check facts".into(),
+                    mode: "browser_task".into(),
+                    pinned: true,
+                    shared: false,
+                }],
+            },
+        }));
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::Providers {
+                providers: vec![ProviderStatusWire {
+                    id: "claude-cli".into(),
+                    provider: "anthropic".into(),
+                    runtime: "claude_cli".into(),
+                    billing: "unknown (CLI)".into(),
+                    egress: "approved_cloud".into(),
+                    gate_ready: true,
+                    gate_reason: None,
+                }],
+            },
+        }));
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::UncertainPublishes {
+                publishes: vec![UncertainPublishWire {
+                    id: "pub-99".into(),
+                    channel: "naver-blog".into(),
+                    account_alias: "main".into(),
+                    revision_hash: "deadbeef".into(),
+                }],
+            },
+        }));
+
+        let snap = app.snapshot();
+        assert_eq!(snap.prompt_favorites.len(), 1);
+        assert_eq!(snap.prompt_favorites[0].id, "host-fav");
+        assert_eq!(snap.prompt_favorites[0].mode, SessionMode::BrowserTask);
+        assert_eq!(snap.uncertain_publishes.len(), 1);
+        assert_eq!(snap.uncertain_publishes[0].id, "pub-99");
+
+        let panel = app.admin_panel();
+        let providers = panel.providers.as_ref().expect("providers projected");
+        assert_eq!(providers.len(), 1);
+        assert!(providers[0].gate_ready);
     }
 }

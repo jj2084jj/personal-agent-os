@@ -402,7 +402,150 @@ async fn query_result(ctx: &Gateway, role: &Role, scope: &OwnershipScope, query:
             }
             None => err("engine stopped".into()),
         },
+        Query::PromptFavorites => {
+            let author_id = scope_author_id(scope);
+            match ctx.engine.memory().list_prompt_favorites(author_id, None) {
+                Ok(list) => QueryResult::PromptFavorites {
+                    favorites: list
+                        .into_iter()
+                        .map(|rec| PromptFavoriteWire {
+                            id: rec.id,
+                            label: rec.label,
+                            body: rec.body,
+                            mode: rec.task_mode.as_str().to_string(),
+                            pinned: rec.pinned,
+                            shared: rec.scope == pao_memory::PromptScope::OwnerShared,
+                        })
+                        .collect(),
+                },
+                Err(e) => err(e.to_string()),
+            }
+        }
+        Query::SavePromptFavorite { id, label, body, mode, pinned } => {
+            let author_id = scope_author_id(scope);
+            let is_owner = *role == Role::Owner;
+            let record = pao_memory::PromptFavoriteRecord {
+                id,
+                author_id: Some(author_id.to_string()),
+                scope: pao_memory::PromptScope::Personal,
+                task_mode: pao_memory::SessionTaskMode::parse(&mode)
+                    .unwrap_or(pao_memory::SessionTaskMode::GeneralChat),
+                label,
+                body,
+                default_url: None,
+                pinned,
+                sort_order: 0,
+            };
+            match ctx.engine.memory().save_prompt_favorite(Some(author_id), is_owner, &record) {
+                Ok(_) => QueryResult::Done,
+                Err(e) => err(e.to_string()),
+            }
+        }
+        Query::DeletePromptFavorite { id } => {
+            let author_id = scope_author_id(scope);
+            let is_owner = *role == Role::Owner;
+            let db_path = ctx.data_dir.join("memory.db");
+            match pao_memory::MemoryStore::open(&db_path)
+                .and_then(|mut store| store.delete_prompt_favorite(Some(author_id), is_owner, &id))
+            {
+                Ok(()) => QueryResult::Done,
+                Err(e) => err(e.to_string()),
+            }
+        }
+        Query::Providers => {
+            let reg = pao_agents::providers::ProviderRegistry::with_defaults();
+            let req = pao_agents::providers::ProviderSelectionRequest {
+                role_id: "default".into(),
+                allows_side_effects: false,
+                requires_tools: false,
+                requires_vision: false,
+                requires_structured_output: false,
+                requires_strict_hard_cap: false,
+                data_egress_policy: pao_agents::providers::DataEgressPolicy::AnyCloud,
+                approved_providers: None,
+                preferred_profile_id: None,
+                requested_model: None,
+                estimated_tokens: 0,
+                estimated_usd: 0.0,
+                author_quota: None,
+            };
+            let providers = reg
+                .list()
+                .into_iter()
+                .map(|profile| {
+                    let (gate_ready, gate_reason) = match profile.check_eligibility(&req) {
+                        Ok(_) => (true, None),
+                        Err(reason) => (false, Some(format!("{reason:?}"))),
+                    };
+                    let egress = match profile.data_egress {
+                        pao_agents::providers::DataEgressPolicy::LocalOnly => "local_only",
+                        pao_agents::providers::DataEgressPolicy::ApprovedCloud => "approved_cloud",
+                        pao_agents::providers::DataEgressPolicy::AnyCloud => "any_cloud",
+                    };
+                    ProviderStatusWire {
+                        id: profile.id.clone(),
+                        provider: profile.provider.as_str().to_string(),
+                        runtime: profile.runtime.as_str().to_string(),
+                        billing: profile.billing_mode.ledger_cost_label().to_string(),
+                        egress: egress.to_string(),
+                        gate_ready,
+                        gate_reason,
+                    }
+                })
+                .collect();
+            QueryResult::Providers { providers }
+        }
+        Query::UncertainPublishes => match list_uncertain_publishes(ctx, scope) {
+            Ok(publishes) => QueryResult::UncertainPublishes { publishes },
+            Err(e) => err(e),
+        },
     }
+}
+
+fn scope_author_id(scope: &OwnershipScope) -> &str {
+    match scope {
+        OwnershipScope::Owner => "owner",
+        OwnershipScope::Device { device_id, author_id } => {
+            let trimmed = author_id.trim();
+            if trimmed.is_empty() { device_id.as_str() } else { trimmed }
+        }
+    }
+}
+
+fn list_uncertain_publishes(ctx: &Gateway, scope: &OwnershipScope) -> Result<Vec<UncertainPublishWire>, String> {
+    let events_db = ctx.data_dir.join("events.db");
+    if !events_db.is_file() {
+        return Ok(Vec::new());
+    }
+    let store = pao_store::Store::open(&events_db).map_err(|e| e.to_string())?;
+    let accounts = pao_vault::Registry::new(&ctx.data_dir).list().unwrap_or_default();
+    let caller_author = scope_author_id(scope);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for account in accounts {
+        let lower_service = account.service.to_ascii_lowercase();
+        let candidates = [account.service.as_str(), lower_service.as_str()];
+        for channel in candidates {
+            if let Some(rec) =
+                store.active_publish_intent_for_target(channel, &account.alias).map_err(|e| e.to_string())?
+                && rec.state == pao_store::PublishIntentState::Uncertain
+            {
+                let allowed = match scope {
+                    OwnershipScope::Owner => true,
+                    OwnershipScope::Device { .. } => rec.author_id == caller_author,
+                };
+                if allowed && seen.insert(rec.publish_intent_id.clone()) {
+                    out.push(UncertainPublishWire {
+                        id: rec.publish_intent_id,
+                        channel: rec.channel,
+                        account_alias: rec.account_alias,
+                        revision_hash: rec.content_sha256,
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 const TEXT_LIMIT: usize = 256 * 1024;
