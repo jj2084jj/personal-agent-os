@@ -1,15 +1,22 @@
 //! Chat UI shared by the desktop and iOS apps (GPUI). All state lives on the host;
 //! this renders `AppFacade` projections (`AppSnapshot` / `AdminPanelVm`) and dispatches `AppIntent`s.
+//! Visual styling binds exclusively to `DesignTokens` (`tokens.rs` ↔ root `DESIGN.md` Coinbase).
 
 pub mod input;
 pub mod markdown;
+pub mod tokens;
+
+pub use tokens::*;
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla, Image, ImageFormat, ScrollHandle,
-    SharedString, Window, WindowAppearance, WindowHandle, WindowOptions, div, img, prelude::*, px, relative, rgb,
+    SharedString, Window, WindowHandle, WindowOptions, div, img, prelude::*, px, relative, rgb,
 };
 use input::{Submitted, TextInput};
-use pao_client::facade::{ActiveSessionVm, AdminResource, AppFacade, AppIntent, DispatchAck};
+use pao_client::facade::{
+    ActiveSessionVm, AdminResource, AppFacade, AppIntent, AppSection, AppearanceMode, DispatchAck, FacadeError,
+    SessionMode, SessionSummaryVm,
+};
 use pao_client::{ClientEvent, Connection, Item};
 use pao_protocol::*;
 use std::collections::{HashMap, HashSet};
@@ -34,67 +41,20 @@ const IS_REMOTE_IOS: bool = false;
 const MODELS: &[(&str, Option<&str>)] =
     &[("기본", None), ("Opus", Some("opus")), ("Sonnet", Some("sonnet")), ("Haiku", Some("haiku"))];
 
+const SESSION_MODES: &[SessionMode] = &[SessionMode::BrowserTask, SessionMode::GeneralChat, SessionMode::BlogPost];
+
 /// Creates a connection from a pairing invite (the phone's onboarding).
 pub type Connector = Box<dyn Fn(&str) -> Result<(Connection, UnboundedReceiver<ClientEvent>), String>>;
 
-#[derive(Clone, Copy)]
-struct Theme {
-    bg: Hsla,
-    panel: Hsla,
-    border: Hsla,
-    text: Hsla,
-    muted: Hsla,
-    user_bubble: Hsla,
-    code_bg: Hsla,
-    accent: Hsla,
-    danger: Hsla,
-    warn: Hsla,
-    ok: Hsla,
-}
-
-impl Theme {
-    fn for_appearance(a: WindowAppearance) -> Self {
-        let dark = matches!(a, WindowAppearance::Dark | WindowAppearance::VibrantDark);
-        if dark {
-            Theme {
-                bg: rgb(0x1e1f22).into(),
-                panel: rgb(0x2b2d31).into(),
-                border: rgb(0x3a3c42).into(),
-                text: rgb(0xe8e8ea).into(),
-                muted: rgb(0x9a9ca3).into(),
-                user_bubble: rgb(0x3b4252).into(),
-                code_bg: rgb(0x34363c).into(),
-                accent: rgb(0x5b8def).into(),
-                danger: rgb(0xe5534b).into(),
-                warn: rgb(0xd29922).into(),
-                ok: rgb(0x3fb950).into(),
-            }
-        } else {
-            Theme {
-                bg: rgb(0xffffff).into(),
-                panel: rgb(0xf4f4f5).into(),
-                border: rgb(0xe2e2e5).into(),
-                text: rgb(0x1f2328).into(),
-                muted: rgb(0x6e7781).into(),
-                user_bubble: rgb(0xeaeef6).into(),
-                code_bg: rgb(0xeff1f3).into(),
-                accent: rgb(0x2f6feb).into(),
-                danger: rgb(0xcf222e).into(),
-                warn: rgb(0x9a6700).into(),
-                ok: rgb(0x1a7f37).into(),
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Chat,
     Artifacts,
     Admin,
+    Settings,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AdminTab {
     Devices,
     Workflows,
@@ -104,13 +64,13 @@ enum AdminTab {
     Audit,
 }
 
-const ADMIN_TABS: &[(AdminTab, &str)] = &[
-    (AdminTab::Devices, "기기"),
-    (AdminTab::Workflows, "워크플로"),
-    (AdminTab::Accounts, "계정"),
-    (AdminTab::Skills, "스킬"),
-    (AdminTab::Stats, "통계"),
-    (AdminTab::Audit, "감사 로그"),
+const ADMIN_TABS: &[(AdminTab, &str, &str)] = &[
+    (AdminTab::Devices, "devices", "기기"),
+    (AdminTab::Workflows, "workflows", "워크플로"),
+    (AdminTab::Accounts, "accounts", "계정"),
+    (AdminTab::Skills, "skills", "스킬"),
+    (AdminTab::Stats, "stats", "통계"),
+    (AdminTab::Audit, "audit", "감사 로그"),
 ];
 
 const F_ID: &str = "ID (영문, 예: naver-main)";
@@ -154,9 +114,17 @@ pub struct ChatApp {
     connector: Option<Connector>,
     composer: Entity<TextInput>,
     workspace: Entity<TextInput>,
+    session_search_input: Entity<TextInput>,
+    rename_input: Entity<TextInput>,
+    renaming_session: Option<SessionId>,
+    fav_label_input: Entity<TextInput>,
+    fav_body_input: Entity<TextInput>,
+    new_fav_mode: SessionMode,
+    favorite_error: Option<String>,
+    draft_session_mode: SessionMode,
     scroll: ScrollHandle,
     composer_scroll: ScrollHandle,
-    theme: Theme,
+    theme: DesignTokens,
     /// Phone layout: the session list replaces the main area until a session is picked.
     show_sessions: bool,
     /// Phone layout: model picker collapses into a compact header pill until tapped.
@@ -164,6 +132,7 @@ pub struct ChatApp {
     /// Approval cards whose technical details drawer is currently expanded.
     expanded_approvals: HashSet<ApprovalId>,
     view: View,
+    previous_view: View,
     admin_tab: AdminTab,
     model: Option<&'static str>,
     /// Images shown inline or in the viewer, by the path they were requested with.
@@ -175,12 +144,15 @@ pub struct ChatApp {
     confirm_delete: Option<PathBuf>,
     account_form: Option<AccountForm>,
     onboarding_error: Option<String>,
-    /// Favorite skill IDs, shown as quick-access buttons above the composer.
+    /// Favorite skill IDs, shown as quick-access chips above the composer.
     favorite_skills: HashSet<String>,
     /// Model input for the current session.
     model_input: Entity<TextInput>,
     /// Skill path input for installing new skills.
     skill_path_input: Entity<TextInput>,
+    /// Non-blocking feedback toast banner (e.g. "복사됨", "즐겨찾기에 저장됨").
+    toast: Option<String>,
+    toast_seq: u64,
 }
 
 fn image_format(p: &Path) -> Option<ImageFormat> {
@@ -195,6 +167,10 @@ fn image_format(p: &Path) -> Option<ImageFormat> {
 
 fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+}
+
+fn session_display_name(s: &SessionSummaryVm) -> String {
+    s.title.clone().unwrap_or_else(|| file_name(&s.workspace))
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -351,33 +327,60 @@ impl ChatApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let composer = cx.new(|cx| TextInput::new(cx, "메시지를 입력하세요", ""));
+        let composer = cx.new(|cx| TextInput::new(cx, "메시지나 웹·블로그 작업 지시를 입력하세요", ""));
         let workspace = cx.new(|cx| TextInput::new(cx, "작업 폴더 경로", &default_ws).single_line());
+        let session_search_input = cx.new(|cx| TextInput::new(cx, "세션·주제 검색", "").single_line());
+        let rename_input = cx.new(|cx| TextInput::new(cx, "세션 별칭 입력 (비우면 기본값)", "").single_line());
+        let fav_label_input = cx.new(|cx| TextInput::new(cx, "즐겨찾기 이름 (예: 쿠팡 최저가 확인)", "").single_line());
+        let fav_body_input =
+            cx.new(|cx| TextInput::new(cx, "프롬프트 본문 또는 /스킬 명령어 (비밀 저장 금지)", "").single_line());
         let model_input = cx.new(|cx| TextInput::new(cx, "모델명 (예: sonnet, opus, haiku)", "").single_line());
         let skill_path_input =
             cx.new(|cx| TextInput::new(cx, "스킬 폴더 경로 (예: /path/to/my-skill)", "").single_line());
+
         cx.subscribe_in(&composer, window, |this, _, _: &Submitted, window, cx| this.send_message(window, cx)).detach();
         cx.subscribe_in(&workspace, window, |this, _, _: &Submitted, _, cx| this.create_session(cx)).detach();
+        cx.subscribe_in(&rename_input, window, |this, _, _: &Submitted, _, cx| this.commit_rename_session(cx)).detach();
+        cx.observe(&session_search_input, |this, input, cx| {
+            let query = input.read(cx).text().to_string();
+            let mode_filter = this.facade.session_mode_filter();
+            let busy_only = this.facade.session_busy_only();
+            let _ = this.facade.dispatch(AppIntent::SetSessionFilter { query, mode_filter, busy_only });
+            cx.notify();
+        })
+        .detach();
         // Keep the caret in view while the input grows past its max height.
         cx.observe(&composer, |this, _, _| this.composer_scroll.scroll_to_bottom()).detach();
         cx.observe_window_appearance(window, |this, window, cx| {
-            this.theme = Theme::for_appearance(window.appearance());
+            let mode = this.facade.user_preferences().appearance;
+            this.theme = DesignTokens::resolve(mode, window.appearance());
             cx.notify();
         })
         .detach();
         window.focus(&composer.read(cx).focus_handle(cx), cx);
+        let facade = AppFacade::new(None);
+        let initial_mode = facade.user_preferences().default_session_mode;
         let mut this = Self {
-            facade: AppFacade::new(None),
+            facade,
             connector,
             composer,
             workspace,
+            session_search_input,
+            rename_input,
+            renaming_session: None,
+            fav_label_input,
+            fav_body_input,
+            new_fav_mode: SessionMode::BrowserTask,
+            favorite_error: None,
+            draft_session_mode: initial_mode,
             scroll: ScrollHandle::new(),
             composer_scroll: ScrollHandle::new(),
-            theme: Theme::for_appearance(window.appearance()),
+            theme: DesignTokens::for_window_appearance(window.appearance()),
             show_sessions: false,
             show_model_picker: false,
             expanded_approvals: HashSet::new(),
             view: View::Chat,
+            previous_view: View::Chat,
             admin_tab: AdminTab::Devices,
             model: None,
             images: HashMap::new(),
@@ -390,6 +393,8 @@ impl ChatApp {
             favorite_skills: HashSet::new(),
             model_input,
             skill_path_input,
+            toast: None,
+            toast_seq: 0,
         };
         if let Some((conn, events)) = conn {
             this.attach(conn, events, cx);
@@ -453,21 +458,51 @@ impl ChatApp {
         cx.notify();
     }
 
-    /// Puts text in the message box (deep links, snapshots).
+    /// Puts text in the message box (deep links, snapshots, favorite chip insertion).
     pub fn set_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |c, cx| c.set_text(text, window, cx));
     }
 
-    /// Opens a view by name ("chat", "artifacts", "admin:<tab>") — deep links and snapshots.
+    /// Switches appearance (`System` / `Light` / `Dark`) and updates `DesignTokens` immediately.
+    pub fn set_appearance(&mut self, mode: AppearanceMode, window: &Window, cx: &mut Context<Self>) {
+        let _ = self.facade.dispatch(AppIntent::SetAppearance(mode));
+        self.theme = DesignTokens::resolve(mode, window.appearance());
+        cx.notify();
+    }
+
+    /// Switches appearance by string name ("light", "dark", "system") for CLI/snapshot hooks.
+    pub fn set_appearance_by_name(&mut self, name: &str, window: &Window, cx: &mut Context<Self>) {
+        let mode = match name.trim().to_ascii_lowercase().as_str() {
+            "light" | "라이트" => AppearanceMode::Light,
+            "dark" | "다크" => AppearanceMode::Dark,
+            _ => AppearanceMode::System,
+        };
+        self.set_appearance(mode, window, cx);
+    }
+
+    /// Opens a view by name ("chat", "artifacts", "settings", "workflows", "accounts",
+    /// "skills", "stats", "audit", "devices", or "admin:<tab>") — deep links and snapshots.
     pub fn show(&mut self, name: &str, cx: &mut Context<Self>) {
-        let tab = |t: &str| ADMIN_TABS.iter().find(|(_, l)| *l == t).map(|(tab, _)| *tab);
-        match name.split_once(':') {
-            Some(("admin", t)) => {
-                let t = tab(t).unwrap_or(AdminTab::Devices);
+        let find_admin_tab = |t: &str| {
+            let norm = t.trim().to_ascii_lowercase();
+            ADMIN_TABS.iter().find(|(_, en, ko)| *en == norm || *ko == t.trim()).map(|(tab, _, _)| *tab)
+        };
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("settings") || trimmed == "내 설정" {
+            return self.open_settings(cx);
+        }
+        if let Some(tab) = find_admin_tab(trimmed) {
+            return self.open_admin(tab, cx);
+        }
+        match trimmed.split_once(':') {
+            Some((prefix, t)) if prefix.eq_ignore_ascii_case("admin") => {
+                let t = find_admin_tab(t).unwrap_or(AdminTab::Devices);
                 self.open_admin(t, cx)
             }
-            _ if name == "artifacts" => {
+            _ if trimmed.eq_ignore_ascii_case("admin") => self.open_admin(self.admin_tab, cx),
+            _ if trimmed.eq_ignore_ascii_case("artifacts") => {
                 self.view = View::Artifacts;
+                let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Artifacts));
                 if let Some(s) = self.facade.snapshot().active_session
                     && let Some(p) = s.artifacts.last().cloned()
                 {
@@ -483,9 +518,52 @@ impl ChatApp {
             }
             _ => {
                 self.view = View::Chat;
+                let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                 cx.notify();
             }
         }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast = Some(msg.into());
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(2400)).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.toast_seq == seq {
+                    app.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if self.view != View::Settings {
+            self.previous_view = self.view;
+        }
+        self.view = View::Settings;
+        self.show_sessions = false;
+        self.favorite_error = None;
+        let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Settings));
+        let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Accounts));
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        let next = if self.previous_view == View::Settings { View::Chat } else { self.previous_view };
+        self.view = next;
+        let section = match next {
+            View::Chat => AppSection::Chat,
+            View::Artifacts => AppSection::Artifacts,
+            View::Admin => AppSection::Admin,
+            View::Settings => AppSection::Chat,
+        };
+        let _ = self.facade.dispatch(AppIntent::SelectSection(section));
+        cx.notify();
     }
 
     fn request_image(&mut self, session_id: SessionId, path: &Path) {
@@ -500,10 +578,92 @@ impl ChatApp {
     fn create_session(&mut self, cx: &mut Context<Self>) {
         let workspace = PathBuf::from(self.workspace.read(cx).text().trim());
         self.facade.set_last_error(None);
-        let model = self.model.map(String::from);
-        let _ = self.facade.dispatch(AppIntent::CreateSession { agent: AgentKind::Claude, model, workspace });
+        let model = self.model.map(String::from).or_else(|| self.facade.user_preferences().default_model.clone());
+        let _ = self.facade.create_session_with_mode(AgentKind::Claude, model, workspace, self.draft_session_mode);
         self.show_sessions = false;
         cx.notify();
+    }
+
+    fn commit_rename_session(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.renaming_session.take() else { return };
+        let title = self.rename_input.read(cx).text().trim().to_string();
+        let opt = (!title.is_empty()).then_some(title);
+        let _ = self.facade.dispatch(AppIntent::RenameSession { session_id: sid, title: opt });
+        self.show_toast("세션 이름이 변경되었습니다", cx);
+    }
+
+    fn save_composer_as_favorite(&mut self, cx: &mut Context<Self>) {
+        let body = self.composer.read(cx).text().to_string();
+        let mode = self.facade.selected_session().map_or(self.draft_session_mode, |id| self.facade.session_mode(id));
+        match self.facade.dispatch(AppIntent::SavePromptFavorite {
+            id: None,
+            label: String::new(),
+            body,
+            mode,
+            pinned: true,
+        }) {
+            Ok(_) => {
+                self.facade.set_last_error(None);
+                self.show_toast("즐겨찾기에 저장됨", cx);
+            }
+            Err(FacadeError::EmptyMessage) => {
+                self.facade.set_last_error(Some("저장할 프롬프트를 먼저 입력창에 작성하세요".into()));
+                cx.notify();
+            }
+            Err(FacadeError::SecretInFavoriteForbidden) => {
+                self.facade.set_last_error(Some(
+                    "보안 정책(POL-UI-03): API 키·토큰·비밀번호가 포함된 문구는 즐겨찾기에 저장할 수 없습니다".into(),
+                ));
+                cx.notify();
+            }
+            Err(e) => {
+                self.facade.set_last_error(Some(e.to_string()));
+                cx.notify();
+            }
+        }
+    }
+
+    fn add_favorite_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let label = self.fav_label_input.read(cx).text().to_string();
+        let body = self.fav_body_input.read(cx).text().to_string();
+        match self.facade.dispatch(AppIntent::SavePromptFavorite {
+            id: None,
+            label,
+            body,
+            mode: self.new_fav_mode,
+            pinned: true,
+        }) {
+            Ok(_) => {
+                self.favorite_error = None;
+                self.fav_label_input.update(cx, |i, cx| i.set_text("", window, cx));
+                self.fav_body_input.update(cx, |i, cx| i.set_text("", window, cx));
+                self.show_toast("즐겨찾기에 저장됨", cx);
+            }
+            Err(FacadeError::EmptyMessage) => {
+                self.favorite_error = Some("저장할 프롬프트 본문을 입력하세요.".into());
+                cx.notify();
+            }
+            Err(FacadeError::SecretInFavoriteForbidden) => {
+                self.favorite_error = Some(
+                    "보안 정책(POL-UI-03): sk-ant-, Bearer 토큰, password= 등 비밀 문자열은 저장할 수 없습니다.".into(),
+                );
+                cx.notify();
+            }
+            Err(e) => {
+                self.favorite_error = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn insert_into_composer(&mut self, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |c, cx| c.set_text(body, window, cx));
+        if self.view == View::Settings {
+            self.view = View::Chat;
+            let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+        }
+        window.focus(&self.composer.read(cx).focus_handle(cx), cx);
+        self.show_toast("입력창에 삽입됨 (확인 후 전송하세요)", cx);
     }
 
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -536,6 +696,7 @@ impl ChatApp {
         self.admin_tab = tab;
         self.show_sessions = false;
         self.facade.set_admin_error(None);
+        let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Admin));
         let resource = match tab {
             AdminTab::Devices => Some(AdminResource::Devices),
             AdminTab::Accounts => Some(AdminResource::Accounts),
@@ -609,43 +770,145 @@ impl ChatApp {
         cx.notify();
     }
 
-    // ------------------------------------------------------------ small widgets
+    // ------------------------------------------------------------ Coinbase semantic widgets
 
     fn copy_button(&self, id: impl Into<SharedString>, text: String, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         div()
             .id(id.into())
+            .flex_none()
+            .px_2()
+            .py_1()
+            .rounded(px(RADIUS_PILL))
+            .border_1()
+            .border_color(t.border_subtle)
+            .bg(t.surface_strong)
             .text_xs()
-            .text_color(t.muted)
+            .text_color(t.text_secondary)
             .cursor_pointer()
-            .hover(move |s| s.text_color(t.accent))
-            .on_click(cx.listener(move |_, _, _, cx| {
+            .hover(move |s| s.border_color(t.border_focus).text_color(t.accent_primary))
+            .on_click(cx.listener(move |this, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                this.show_toast("복사됨", cx);
             }))
             .child("복사")
     }
 
-    fn button(
+    /// Signature Coinbase Blue pill CTA (`accent_primary` + `RADIUS_PILL`).
+    fn btn_primary(
         &self,
         compact: bool,
         id: impl Into<SharedString>,
         label: &str,
-        color: Hsla,
         cx: &mut Context<Self>,
         on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
+        let t = self.theme;
+        div()
+            .id(id.into())
+            .flex_none()
+            .px_4()
+            .when(compact, |d| d.py_2())
+            .when(!compact, |d| d.py_1())
+            .rounded(px(RADIUS_PILL))
+            .bg(t.accent_primary)
+            .text_color(t.text_inverse)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_sm()
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.accent_active))
+            .child(label.to_string())
+            .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
+    }
+
+    /// Neutral secondary pill (`button-secondary-light` / `button-secondary-dark`).
+    fn btn_secondary(
+        &self,
+        compact: bool,
+        id: impl Into<SharedString>,
+        label: &str,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let t = self.theme;
         div()
             .id(id.into())
             .flex_none()
             .px_3()
             .when(compact, |d| d.py_2())
             .when(!compact, |d| d.py_1())
-            .rounded_md()
-            .bg(color)
-            .text_color(gpui::white())
+            .rounded(px(RADIUS_PILL))
+            .border_1()
+            .border_color(t.border_subtle)
+            .bg(t.surface_strong)
+            .text_color(t.text_primary)
+            .font_weight(FontWeight::MEDIUM)
             .text_sm()
             .cursor_pointer()
-            .hover(|s| s.opacity(0.85))
+            .hover(move |s| s.border_color(t.border_strong))
+            .child(label.to_string())
+            .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
+    }
+
+    /// Destructive/reject outline pill (`border_strong` + `status_danger` text; never red fill).
+    fn btn_danger_outline(
+        &self,
+        compact: bool,
+        id: impl Into<SharedString>,
+        label: &str,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let t = self.theme;
+        div()
+            .id(id.into())
+            .flex_none()
+            .px_3()
+            .when(compact, |d| d.py_2())
+            .when(!compact, |d| d.py_1())
+            .rounded(px(RADIUS_PILL))
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(t.surface_elevated)
+            .text_color(t.status_danger)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_sm()
+            .cursor_pointer()
+            .hover(move |s| s.border_color(t.status_danger))
+            .child(label.to_string())
+            .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
+    }
+
+    /// Status alert pill with a semantic dot indicator and neutral surface (never status-filled).
+    fn btn_status_pill(
+        &self,
+        compact: bool,
+        id: impl Into<SharedString>,
+        dot_color: Hsla,
+        label: &str,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let t = self.theme;
+        div()
+            .id(id.into())
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .when(compact, |d| d.py_2())
+            .when(!compact, |d| d.py_1())
+            .rounded(px(RADIUS_PILL))
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(t.surface_elevated)
+            .text_color(t.text_primary)
+            .font_weight(FontWeight::MEDIUM)
+            .text_sm()
+            .cursor_pointer()
+            .hover(move |s| s.border_color(t.border_focus))
+            .child(div().size_2().flex_none().rounded_full().bg(dot_color))
             .child(label.to_string())
             .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
     }
@@ -664,13 +927,16 @@ impl ChatApp {
             .id(id.into())
             .flex_none()
             .when(compact, |d| d.px_3().py_2())
-            .when(!compact, |d| d.px_2().py_1())
-            .rounded_md()
+            .when(!compact, |d| d.px_3().py_1())
+            .rounded(px(RADIUS_PILL))
             .text_sm()
             .cursor_pointer()
             .border_1()
-            .border_color(if active { t.accent } else { t.border })
-            .when(active, |d| d.bg(t.user_bubble))
+            .border_color(if active { t.border_focus } else { t.border_strong })
+            .bg(if active { t.surface_strong } else { t.surface_elevated })
+            .text_color(if active { t.accent_primary } else { t.text_primary })
+            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+            .hover(move |s| s.border_color(t.border_focus))
             .child(label.to_string())
             .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
     }
@@ -683,20 +949,47 @@ impl ChatApp {
             .px_4()
             .py_2()
             .border_b_1()
-            .border_color(t.warn)
-            .bg(t.panel)
+            .border_color(t.border_strong)
+            .bg(t.surface_panel)
             .flex()
             .items_center()
             .gap_2()
-            .child(div().size_2().flex_none().rounded_full().bg(t.warn))
+            .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_sm()
-                    .text_color(t.warn)
+                    .text_color(t.text_primary)
                     .child("호스트와 재연결 중… (보낸 메시지는 중복 없이 자동 전달됩니다)"),
             )
+    }
+
+    fn toast_banner(&self, msg: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        div().px_4().py_1().flex().justify_end().min_w_0().child(
+            div()
+                .id("toast-banner")
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded(px(RADIUS_PILL))
+                .border_1()
+                .border_color(t.border_strong)
+                .bg(t.surface_elevated)
+                .text_xs()
+                .text_color(t.text_primary)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toast = None;
+                    cx.notify();
+                }))
+                .child(div().size_2().flex_none().rounded_full().bg(t.status_ok))
+                .child(msg.to_string())
+                .child(div().text_color(t.text_muted).child("닫기")),
+        )
     }
 
     fn read_only_owner_hint(&self) -> impl IntoElement {
@@ -706,25 +999,26 @@ impl ChatApp {
             .min_w_0()
             .px_3()
             .py_2()
-            .rounded_md()
+            .rounded(px(RADIUS_INPUT_MD))
             .border_1()
-            .border_color(t.border)
-            .bg(t.panel)
+            .border_color(t.border_strong)
+            .bg(t.surface_panel)
             .text_sm()
-            .text_color(t.muted)
+            .text_color(t.text_secondary)
             .child("기기·계정·스킬 추가 및 변경은 Mac 호스트에서만 가능합니다")
     }
 
     fn field(&self, input: &Entity<TextInput>) -> impl IntoElement {
         let t = self.theme;
         div()
-            .px_2()
+            .px_3()
             .py_1()
-            .rounded_md()
+            .rounded(px(RADIUS_INPUT_MD))
             .border_1()
-            .border_color(t.border)
-            .bg(t.bg)
+            .border_color(t.border_strong)
+            .bg(t.surface_canvas)
             .text_sm()
+            .text_color(t.text_primary)
             .overflow_hidden()
             .child(input.clone())
     }
@@ -734,43 +1028,56 @@ impl ChatApp {
     fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let overview = self.facade.overview();
-        let status_color = if overview.connected { t.ok } else { t.warn };
+        let status_color = if overview.connected { t.status_ok } else { t.status_warn };
         let status = if overview.status.is_empty() { "연결 중…".to_string() } else { overview.status.clone() };
         let first_pending = overview.pending_approvals.first().map(|c| c.session_id);
         let pending_count = overview.pending_approvals.len();
+
+        let busy_only = self.facade.session_busy_only();
+        let mode_filter = self.facade.session_mode_filter();
+        let filtered = self.facade.filtered_sessions();
+
         div()
             .when(compact, |d| d.w_full())
-            .when(!compact, |d| d.w(px(270.)).flex_none())
+            .when(!compact, |d| d.w(px(286.)).flex_none())
             .h_full()
             .flex()
             .flex_col()
             .gap_3()
             .p_3()
-            .bg(t.panel)
+            .bg(t.surface_panel)
             .border_r_1()
-            .border_color(t.border)
+            .border_color(t.border_subtle)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .text_sm()
-                    .text_color(t.muted)
+                    .text_color(t.text_secondary)
                     .child(div().size_2().flex_none().rounded_full().bg(status_color))
                     .child(div().flex_1().min_w_0().truncate().child(status))
+                    .child(self.chip(
+                        compact,
+                        "sidebar-settings-top",
+                        "내 설정",
+                        self.view == View::Settings,
+                        cx,
+                        |this, _, cx| this.open_settings(cx),
+                    ))
                     .when(compact, |d| {
-                        d.child(self.button(compact, "close-list", "닫기", t.muted, cx, |this, _, cx| {
+                        d.child(self.btn_secondary(compact, "close-list", "닫기", cx, |this, _, cx| {
                             this.show_sessions = false;
                             cx.notify();
                         }))
                     }),
             )
             .when_some(first_pending, |d, s| {
-                d.child(self.button(
+                d.child(self.btn_status_pill(
                     compact,
                     "inbox",
+                    t.status_warn,
                     &format!("승인 대기 {pending_count}건 →"),
-                    t.warn,
                     cx,
                     move |this, _, cx| {
                         let _ = this.facade.dispatch(AppIntent::SelectSession(s));
@@ -781,8 +1088,24 @@ impl ChatApp {
                     },
                 ))
             })
-            .child(div().text_xs().text_color(t.muted).child("새 세션 (Claude Code)"))
+            .child(div().text_xs().text_color(t.text_muted).child("새 세션 만들기 (Claude Code)"))
             .child(self.field(&self.workspace))
+            .child(div().flex().flex_wrap().gap_1().min_w_0().children(SESSION_MODES.iter().enumerate().map(
+                |(i, mode)| {
+                    let mode = *mode;
+                    self.chip(
+                        compact,
+                        format!("new-mode-{i}"),
+                        mode.label(),
+                        self.draft_session_mode == mode,
+                        cx,
+                        move |this, _, cx| {
+                            this.draft_session_mode = mode;
+                            cx.notify();
+                        },
+                    )
+                },
+            )))
             .child(div().flex().flex_wrap().gap_1().min_w_0().children({
                 let mut chips = vec![];
                 for (i, (label, m)) in MODELS.iter().enumerate() {
@@ -801,64 +1124,228 @@ impl ChatApp {
                 }
                 chips
             }))
+            .child(self.btn_primary(compact, "new", "+ 새 세션 만들기", cx, |this, _, cx| this.create_session(cx)))
+            .child(div().text_xs().text_color(t.text_muted).mt_2().child("세션 목록"))
             .child(
-                self.button(compact, "new", "+ 새 세션 만들기", t.accent, cx, |this, _, cx| {
-                    this.create_session(cx)
-                }),
+                div()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(RADIUS_PILL))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_strong)
+                    .text_sm()
+                    .text_color(t.text_primary)
+                    .overflow_hidden()
+                    .child(self.session_search_input.clone()),
             )
-            .child(div().text_xs().text_color(t.muted).mt_2().child("세션"))
-            .child(div().id("sessions").flex_1().min_w_0().overflow_y_scroll().flex().flex_col().gap_1().children(
-                overview.sessions.iter().rev().map(|s| {
-                    let id = s.id;
-                    let active = self.facade.selected_session() == Some(id) && self.view != View::Admin;
-                    let badge = if s.pending_approvals > 0 {
-                        " · 승인 대기"
-                    } else if s.busy {
-                        " · 실행 중"
-                    } else {
-                        ""
-                    };
-                    div()
-                        .id(SharedString::from(id.to_string()))
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .text_sm()
-                        .truncate()
-                        .cursor_pointer()
-                        .when(active, |d| d.bg(t.user_bubble))
-                        .hover(|d| d.bg(t.user_bubble))
-                        .child(format!("{}{badge}", file_name(&s.workspace)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let _ = this.facade.dispatch(AppIntent::SelectSession(id));
-                            this.view = View::Chat;
-                            this.show_sessions = false;
-                            this.scroll.scroll_to_bottom();
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .min_w_0()
+                    .child(self.chip(
+                        compact,
+                        "filter-all",
+                        "전체",
+                        !busy_only && mode_filter.is_none(),
+                        cx,
+                        |this, _, cx| {
+                            let query = this.facade.session_query().to_string();
+                            let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
+                                query,
+                                mode_filter: None,
+                                busy_only: false,
+                            });
                             cx.notify();
-                        }))
-                }),
+                        },
+                    ))
+                    .child(self.chip(compact, "filter-busy", "진행중", busy_only, cx, |this, _, cx| {
+                        let query = this.facade.session_query().to_string();
+                        let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
+                            query,
+                            mode_filter: None,
+                            busy_only: true,
+                        });
+                        cx.notify();
+                    }))
+                    .child(self.chip(
+                        compact,
+                        "filter-web",
+                        "웹작업",
+                        !busy_only && mode_filter == Some(SessionMode::BrowserTask),
+                        cx,
+                        |this, _, cx| {
+                            let query = this.facade.session_query().to_string();
+                            let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
+                                query,
+                                mode_filter: Some(SessionMode::BrowserTask),
+                                busy_only: false,
+                            });
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.chip(
+                        compact,
+                        "filter-blog",
+                        "블로그",
+                        !busy_only && mode_filter == Some(SessionMode::BlogPost),
+                        cx,
+                        |this, _, cx| {
+                            let query = this.facade.session_query().to_string();
+                            let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
+                                query,
+                                mode_filter: Some(SessionMode::BlogPost),
+                                busy_only: false,
+                            });
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .id("sessions")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(filtered.is_empty(), |d| {
+                        d.child(div().py_2().text_xs().text_color(t.text_muted).child("표시할 세션이 없습니다."))
+                    })
+                    .children(filtered.iter().rev().map(|s| {
+                        let id = s.id;
+                        let active = self.facade.selected_session() == Some(id)
+                            && !matches!(self.view, View::Admin | View::Settings);
+                        let badge = if s.pending_approvals > 0 {
+                            " · 승인 대기"
+                        } else if s.busy {
+                            " · 실행 중"
+                        } else {
+                            ""
+                        };
+                        let name = session_display_name(s);
+                        let name_for_edit = s.title.clone().unwrap_or_default();
+                        let is_renaming = self.renaming_session == Some(id);
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .when(active, |d| d.bg(t.surface_strong))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(id.to_string()))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .truncate()
+                                            .cursor_pointer()
+                                            .child(format!("[{}] {name}{badge}", s.mode.short_label()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = this.facade.dispatch(AppIntent::SelectSession(id));
+                                                this.view = View::Chat;
+                                                let _ =
+                                                    this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                                                this.show_sessions = false;
+                                                this.scroll.scroll_to_bottom();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(active && !is_renaming, |d| {
+                                        d.child(
+                                            div()
+                                                .id(SharedString::from(format!("rename-btn-{id}")))
+                                                .flex_none()
+                                                .text_xs()
+                                                .text_color(t.text_muted)
+                                                .cursor_pointer()
+                                                .hover(move |st| st.text_color(t.accent_primary))
+                                                .child("이름")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.renaming_session = Some(id);
+                                                    this.rename_input
+                                                        .update(cx, |i, cx| i.set_text(&name_for_edit, window, cx));
+                                                    window.focus(&this.rename_input.read(cx).focus_handle(cx), cx);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .when(is_renaming, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .child(div().flex_1().min_w_0().child(self.field(&self.rename_input)))
+                                        .child(self.chip(
+                                            compact,
+                                            format!("rename-ok-{id}"),
+                                            "확인",
+                                            true,
+                                            cx,
+                                            |this, _, cx| this.commit_rename_session(cx),
+                                        ))
+                                        .child(self.chip(
+                                            compact,
+                                            format!("rename-cancel-{id}"),
+                                            "취소",
+                                            false,
+                                            cx,
+                                            |this, _, cx| {
+                                                this.renaming_session = None;
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                            })
+                    })),
+            )
+            .child(self.btn_secondary(
+                compact,
+                "sidebar-settings-bottom",
+                "내 설정 (화면·프롬프트·알림)",
+                cx,
+                |this, _, cx| this.open_settings(cx),
             ))
-            .child(self.button(
+            .child(self.btn_secondary(
                 compact,
                 "admin",
                 "관리 (기기·계정·스킬·통계)",
-                t.muted,
                 cx,
                 |this, _, cx| {
                     let tab = this.admin_tab;
                     this.open_admin(tab, cx)
                 },
             ))
-            .child(self.button(compact, "stop", "긴급 중지 (모든 작업 취소)", t.danger, cx, |this, _, _| {
-                let _ = this.facade.dispatch(AppIntent::EmergencyStop);
-            }))
+            .child(self.btn_danger_outline(
+                compact,
+                "stop",
+                "긴급 중지 (모든 작업 취소)",
+                cx,
+                |this, _, _| {
+                    let _ = this.facade.dispatch(AppIntent::EmergencyStop);
+                },
+            ))
     }
 
     // ------------------------------------------------------------ chat
 
     fn item(&self, compact: bool, connected: bool, i: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let md = markdown::Colors { code_bg: t.code_bg, muted: t.muted, mono: MONO };
+        let md = markdown::Colors { code_bg: t.surface_code, muted: t.text_muted, mono: MONO };
         match item {
             Item::User(text) => {
                 let text_copy = text.clone();
@@ -877,8 +1364,9 @@ impl ChatApp {
                                     .max_w(relative(0.85))
                                     .px_3()
                                     .py_2()
-                                    .rounded_lg()
-                                    .bg(t.user_bubble)
+                                    .rounded(px(RADIUS_CARD_LG))
+                                    .bg(t.surface_user_bubble)
+                                    .text_color(t.text_primary)
                                     .child(text.clone()),
                             )
                             .child(self.copy_button(format!("copy-user-{i}"), text_copy, cx)),
@@ -895,15 +1383,19 @@ impl ChatApp {
                     .flex_col()
                     .gap_2()
                     .children(markdown::render(text, &md))
-                    .child(self.copy_button(format!("copy-assistant-{i}"), text_copy, cx))
+                    .child(div().flex().items_center().gap_2().child(self.copy_button(
+                        format!("copy-assistant-{i}"),
+                        text_copy,
+                        cx,
+                    )))
                     .into_any_element()
             }
-            Item::Notice(text) => div().text_sm().text_color(t.warn).child(text.clone()).into_any_element(),
+            Item::Notice(text) => div().text_sm().text_color(t.text_secondary).child(text.clone()).into_any_element(),
             Item::Tool { name, input, result, .. } => {
                 let (mark, color) = match result {
-                    None => ("…", t.muted),
-                    Some((true, _)) => ("✓", t.ok),
-                    Some((false, _)) => ("✗", t.danger),
+                    None => ("[진행중]", t.text_muted),
+                    Some((true, _)) => ("[완료]", t.status_ok),
+                    Some((false, _)) => ("[실패]", t.status_danger),
                 };
                 let output: String = result.as_ref().map(|(_, o)| o.chars().take(400).collect()).unwrap_or_default();
                 let image_path = item_image(item);
@@ -916,8 +1408,10 @@ impl ChatApp {
                     .gap_1()
                     .px_3()
                     .py_2()
-                    .rounded_md()
-                    .bg(t.panel)
+                    .rounded(px(RADIUS_INPUT_MD))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_panel)
                     .text_sm()
                     .child(
                         div()
@@ -941,15 +1435,15 @@ impl ChatApp {
                         )
                     })
                     .when(!output.is_empty() && image_path.is_none(), |d| {
-                        d.child(div().text_xs().text_color(t.muted).font_family(MONO).child(output))
+                        d.child(div().text_xs().text_color(t.text_muted).font_family(MONO).child(output))
                     })
                     .into_any_element()
             }
             Item::Approval { req, resolution } => {
                 let risk_color = match req.risk {
-                    Risk::Low => t.ok,
-                    Risk::Medium => t.warn,
-                    Risk::High => t.danger,
+                    Risk::Low => t.status_ok,
+                    Risk::Medium => t.status_warn,
+                    Risk::High => t.status_danger,
                 };
                 let risk_label = match req.risk {
                     Risk::Low => "위험도 낮음",
@@ -970,9 +1464,10 @@ impl ChatApp {
                     .flex_col()
                     .gap_2()
                     .p_3()
-                    .rounded_lg()
+                    .rounded(px(RADIUS_CARD_LG))
                     .border_1()
-                    .border_color(risk_color)
+                    .border_color(t.border_strong)
+                    .bg(t.surface_elevated)
                     .child(
                         div()
                             .flex()
@@ -980,9 +1475,12 @@ impl ChatApp {
                             .gap_2()
                             .items_center()
                             .min_w_0()
-                            .child(div().font_weight(FontWeight::BOLD).child(title))
+                            .child(div().size_2().flex_none().rounded_full().bg(risk_color))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                             .child(div().text_xs().text_color(risk_color).child(risk_label))
-                            .when_some(ttl_hint, |d, hint| d.child(div().text_xs().text_color(t.muted).child(hint))),
+                            .when_some(ttl_hint, |d, hint| {
+                                d.child(div().text_xs().text_color(t.text_muted).child(hint))
+                            }),
                     )
                     .child(
                         div()
@@ -990,8 +1488,8 @@ impl ChatApp {
                             .min_w_0()
                             .px_2()
                             .py_1()
-                            .rounded_md()
-                            .bg(t.panel)
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .bg(t.surface_panel)
                             .text_sm()
                             .font_family(MONO)
                             .child(target),
@@ -1018,11 +1516,11 @@ impl ChatApp {
                                 .flex_col()
                                 .gap_1()
                                 .p_2()
-                                .rounded_md()
-                                .bg(t.code_bg)
+                                .rounded(px(RADIUS_INPUT_MD))
+                                .bg(t.surface_code)
                                 .text_xs()
                                 .font_family(MONO)
-                                .text_color(t.muted)
+                                .text_color(t.text_secondary)
                                 .child(format!("tool: {}", req.tool))
                                 .child(format!("hash: {hash_prefix}"))
                                 .child(format!("{:#}", req.input)),
@@ -1033,7 +1531,11 @@ impl ChatApp {
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(if matches!(r, Resolution::Expired) { t.warn } else { t.muted })
+                                .text_color(if matches!(r, Resolution::Expired) {
+                                    t.status_warn
+                                } else {
+                                    t.text_secondary
+                                })
                                 .child(match r {
                                     Resolution::Approved => "승인됨".to_string(),
                                     Resolution::ApprovedForSession => "이 세션 동안 승인됨".into(),
@@ -1048,13 +1550,18 @@ impl ChatApp {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(RADIUS_INPUT_MD))
                                 .border_1()
-                                .border_color(t.warn)
+                                .border_color(t.border_strong)
+                                .bg(t.surface_panel)
+                                .flex()
+                                .items_center()
+                                .gap_2()
                                 .text_sm()
-                                .text_color(t.warn)
+                                .text_color(t.text_primary)
+                                .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
                                 .child("오프라인 상태에서는 승인할 수 없습니다 (재연결 대기 중)"),
                         )
                         .into_any_element(),
@@ -1062,7 +1569,10 @@ impl ChatApp {
                         let (r1, r2, r3) = (req.clone(), req.clone(), req.clone());
                         card.when(!session_allowed, |d| {
                             d.child(
-                                div().text_xs().text_color(t.muted).child("보안상 이 작업은 1회 승인만 허용됩니다."),
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .child("보안상 이 작업은 1회 승인만 허용됩니다."),
                             )
                         })
                         .child(
@@ -1071,24 +1581,22 @@ impl ChatApp {
                                 .flex_wrap()
                                 .gap_2()
                                 .min_w_0()
-                                .child(self.button(compact, format!("ok{i}"), "승인", t.ok, cx, move |this, _, _| {
+                                .child(self.btn_primary(compact, format!("ok{i}"), "승인", cx, move |this, _, _| {
                                     this.respond(&r1, ApprovalResponse::ApproveOnce)
                                 }))
                                 .when(session_allowed, |d| {
-                                    d.child(self.button(
+                                    d.child(self.btn_secondary(
                                         compact,
                                         format!("ses{i}"),
                                         "이 세션 동안 승인",
-                                        t.accent,
                                         cx,
                                         move |this, _, _| this.respond(&r2, ApprovalResponse::ApproveForSession),
                                     ))
                                 })
-                                .child(self.button(
+                                .child(self.btn_danger_outline(
                                     compact,
                                     format!("no{i}"),
                                     "거절",
-                                    t.danger,
                                     cx,
                                     move |this, _, _| this.respond(&r3, ApprovalResponse::Reject { reason: None }),
                                 )),
@@ -1103,16 +1611,17 @@ impl ChatApp {
     fn header(&self, compact: bool, session: Option<&ActiveSessionVm>, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let title = match (self.view, session) {
-            (View::Admin, _) => "관리".to_string(),
-            (_, Some(s)) if compact => file_name(&s.summary.workspace),
+            (View::Settings, _) => "내 설정 (Personal Settings)".to_string(),
+            (View::Admin, _) => "관리 (Owner Console)".to_string(),
+            (_, Some(s)) if compact => session_display_name(&s.summary),
             (_, Some(s)) => format!(
-                "{} · Claude{} · ${:.3}",
-                s.summary.workspace.display(),
+                "{} · Claude Code{} · ${:.3}",
+                session_display_name(&s.summary),
                 s.summary.model.as_ref().map(|m| format!(" ({m})")).unwrap_or_default(),
                 s.summary.cost_usd
             ),
             (_, None) if compact => "세션을 선택하거나 만드세요".into(),
-            (_, None) => "세션이 없습니다. 왼쪽에서 작업 폴더를 정하고 새 세션을 만드세요.".into(),
+            (_, None) => "세션이 없습니다. 왼쪽에서 작업 폴더와 모드를 고르고 새 세션을 만드세요.".into(),
         };
         let running = session.and_then(|s| s.summary.busy.then(|| s.task.as_ref().map(|(id, _)| *id)).flatten());
         let overview = self.facade.overview();
@@ -1120,6 +1629,8 @@ impl ChatApp {
         let session_id = session.map(|s| s.summary.id);
         let artifacts = session.map(|s| s.summary.artifact_count).unwrap_or(0);
         let admin = self.view == View::Admin;
+        let settings = self.view == View::Settings;
+
         div()
             .w_full()
             .min_w_0()
@@ -1129,9 +1640,10 @@ impl ChatApp {
             .px_4()
             .py_2()
             .border_b_1()
-            .border_color(t.border)
+            .border_color(t.border_subtle)
+            .bg(t.surface_canvas)
             .text_sm()
-            .text_color(t.muted)
+            .text_color(t.text_secondary)
             .child(
                 div()
                     .flex()
@@ -1140,15 +1652,14 @@ impl ChatApp {
                     .min_w_0()
                     .when(compact, |d| {
                         d.child(div().size_2().flex_none().rounded_full().bg(if overview.connected {
-                            t.ok
+                            t.status_ok
                         } else {
-                            t.warn
+                            t.status_warn
                         }))
-                        .child(self.button(
+                        .child(self.btn_secondary(
                             compact,
                             "menu",
-                            "☰",
-                            t.accent,
+                            "목록",
                             cx,
                             |this, _, cx| {
                                 this.show_sessions = true;
@@ -1163,14 +1674,16 @@ impl ChatApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis_start()
+                            .text_color(t.text_primary)
+                            .font_weight(FontWeight::MEDIUM)
                             .child(title),
                     )
                     .when(compact && pending > 0, |d| {
-                        d.child(self.button(
+                        d.child(self.btn_status_pill(
                             compact,
                             "inbox-c",
+                            t.status_warn,
                             &format!("승인 {pending}"),
-                            t.warn,
                             cx,
                             |this, _, cx| {
                                 if let Some(s) = this.facade.overview().pending_approvals.first().map(|c| c.session_id)
@@ -1183,16 +1696,27 @@ impl ChatApp {
                             },
                         ))
                     })
-                    .when_some(running.filter(|_| !admin), |d, _| {
-                        d.child(self.button(compact, "cancel", "작업 취소", t.danger, cx, move |this, _, _| {
+                    .when(!settings, |d| {
+                        d.child(self.chip(compact, "header-settings", "내 설정", false, cx, |this, _, cx| {
+                            this.open_settings(cx)
+                        }))
+                    })
+                    .when(settings, |d| {
+                        d.child(self.btn_secondary(compact, "close-settings", "닫기", cx, |this, _, cx| {
+                            this.close_settings(cx)
+                        }))
+                    })
+                    .when_some(running.filter(|_| !admin && !settings), |d, _| {
+                        d.child(self.btn_danger_outline(compact, "cancel", "작업 취소", cx, move |this, _, _| {
                             let _ = this.facade.dispatch(AppIntent::CancelActiveTask);
                         }))
                     }),
             )
-            .when_some(session_id.filter(|_| !admin), |d, sid| {
+            .when_some(session_id.filter(|_| !admin && !settings), |d, sid| {
                 let session_model = session.and_then(|s| s.summary.model.as_deref());
+                let active_mode = session.map(|s| s.summary.mode).unwrap_or(self.draft_session_mode);
                 let model_pill = format!(
-                    "모델: {} {}",
+                    "Claude Code · {} {}",
                     model_display_label(session_model),
                     if self.show_model_picker { "▴" } else { "▾" }
                 );
@@ -1206,6 +1730,7 @@ impl ChatApp {
                         .min_w_0()
                         .child(self.chip(compact, "tab-chat", "대화", self.view == View::Chat, cx, |this, _, cx| {
                             this.view = View::Chat;
+                            let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                             cx.notify();
                         }))
                         .child(self.chip(
@@ -1216,9 +1741,25 @@ impl ChatApp {
                             cx,
                             |this, _, cx| {
                                 this.view = View::Artifacts;
+                                let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Artifacts));
                                 cx.notify();
                             },
                         ))
+                        .children(SESSION_MODES.iter().enumerate().map(|(idx, m)| {
+                            let m = *m;
+                            self.chip(
+                                compact,
+                                format!("header-mode-{idx}"),
+                                m.label(),
+                                active_mode == m,
+                                cx,
+                                move |this, _, cx| {
+                                    let _ =
+                                        this.facade.dispatch(AppIntent::SetSessionMode { session_id: sid, mode: m });
+                                    this.show_toast(format!("작업 모드: {}", m.label()), cx);
+                                },
+                            )
+                        }))
                         .when(compact, |d| {
                             d.child(self.chip(
                                 compact,
@@ -1233,11 +1774,10 @@ impl ChatApp {
                             ))
                         })
                         .child(div().flex_1().min_w_0())
-                        .child(self.button(
+                        .child(self.btn_secondary(
                             compact,
                             "close-session",
                             "세션 종료",
-                            t.muted,
                             cx,
                             move |this, _, cx| {
                                 let _ = this.facade.dispatch(AppIntent::CloseSession(sid));
@@ -1263,7 +1803,7 @@ impl ChatApp {
                                     .items_center()
                                     .gap_1()
                                     .min_w_0()
-                                    .child(div().text_xs().text_color(t.muted).child("모델: "))
+                                    .child(div().text_xs().text_color(t.text_muted).child("CLI · 모델: Claude Code /"))
                                     .children(MODELS.iter().enumerate().map(|(i, (label, m))| {
                                         let m = *m;
                                         let active = session_model == m;
@@ -1274,11 +1814,13 @@ impl ChatApp {
                                             active,
                                             cx,
                                             move |this, window, cx| {
-                                                // Set the input field value when chip is clicked
                                                 let val = m.unwrap_or("");
                                                 this.model_input.update(cx, |input, cx| {
                                                     input.set_text(val, window, cx);
                                                 });
+                                                let model = m.map(String::from);
+                                                let _ = this.facade.dispatch(AppIntent::SetModel { model });
+                                                this.show_toast(format!("모델 변경: {label}"), cx);
                                             },
                                         )
                                     })),
@@ -1294,19 +1836,19 @@ impl ChatApp {
                                             .flex_1()
                                             .min_w_0()
                                             .overflow_hidden()
-                                            .px_2()
+                                            .px_3()
                                             .py_1()
-                                            .rounded_md()
+                                            .rounded(px(RADIUS_INPUT_MD))
                                             .border_1()
-                                            .border_color(t.border)
-                                            .bg(t.panel)
+                                            .border_color(t.border_strong)
+                                            .bg(t.surface_panel)
+                                            .text_color(t.text_primary)
                                             .child(self.model_input.clone()),
                                     )
-                                    .child(self.button(
+                                    .child(self.btn_primary(
                                         compact,
                                         "save-model",
                                         "저장",
-                                        t.accent,
                                         cx,
                                         move |this, _, cx| {
                                             let text = this.model_input.read(cx).text();
@@ -1318,8 +1860,8 @@ impl ChatApp {
                                             let _ = this.facade.dispatch(AppIntent::SetModel { model });
                                             if compact {
                                                 this.show_model_picker = false;
-                                                cx.notify();
                                             }
+                                            this.show_toast("모델 설정이 저장되었습니다", cx);
                                         },
                                     )),
                             ),
@@ -1328,11 +1870,11 @@ impl ChatApp {
             })
             .when(admin, |d| {
                 let mut chips = vec![];
-                for (tab, label) in ADMIN_TABS {
+                for (tab, en, label) in ADMIN_TABS {
                     let tab = *tab;
                     chips.push(self.chip(
                         compact,
-                        format!("admin-{label}"),
+                        format!("admin-{en}"),
                         label,
                         self.admin_tab == tab,
                         cx,
@@ -1355,6 +1897,7 @@ impl ChatApp {
             .map(|s| s.items.iter().enumerate().map(|(i, it)| self.item(compact, connected, i, it, cx)).collect())
             .unwrap_or_default();
         let running = session.is_some_and(|s| s.summary.busy);
+        let empty = session.is_none_or(|s| s.items.is_empty() && s.streaming.is_empty() && !s.summary.busy);
         div()
             .id("messages")
             .flex_1()
@@ -1367,12 +1910,37 @@ impl ChatApp {
             .flex()
             .flex_col()
             .gap_3()
+            .when(empty, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_w(px(640.))
+                        .p_4()
+                        .rounded(px(RADIUS_CARD_LG))
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .bg(t.surface_panel)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_primary)
+                                .child("작업 지시 또는 질문을 시작하세요"),
+                        )
+                        .child(div().text_sm().text_color(t.text_secondary).child(
+                            "아래 작업 모드 필(웹 ego-browser · 일반 대화 · 블로그)과 즐겨찾기 칩을 눌러 입력창에 프롬프트를 채운 뒤 확인하고 전송할 수 있습니다.",
+                        )),
+                )
+            })
             .children(items)
             .when_some(session.filter(|s| !s.streaming.is_empty()), |d, s| {
                 d.child(div().w_full().min_w_0().max_w(px(760.)).child(s.streaming.clone()))
             })
             .when(running && session.is_some_and(|s| s.streaming.is_empty()), |d| {
-                d.child(div().text_sm().text_color(t.muted).child("Claude가 작업 중…"))
+                d.child(div().text_sm().text_color(t.text_muted).child("Claude Code가 작업 중…"))
             })
     }
 
@@ -1380,6 +1948,15 @@ impl ChatApp {
         let t = self.theme;
         let line = window.line_height();
         let focused = self.composer.read(cx).is_focused(window);
+        let selected_sid = self.facade.selected_session();
+        let active_mode = selected_sid.map_or(self.draft_session_mode, |id| self.facade.session_mode(id));
+        let active_model = self
+            .facade
+            .active_session()
+            .and_then(|s| s.model.as_deref())
+            .or(self.model)
+            .or_else(|| self.facade.user_preferences().default_model.as_deref());
+        let active_model_label = model_display_label(active_model);
 
         // Edit buttons for input field (iOS doesn't have native edit menu in GPUI)
         let edit_bar = (compact && focused).then(|| {
@@ -1399,52 +1976,89 @@ impl ChatApp {
             div().flex().flex_wrap().gap_1().min_w_0().children(chips)
         });
 
-        // Show favorite skills as quick-access buttons.
-        let favorites_bar = compact
-            .then(|| {
-                let skills: Vec<_> = self
-                    .facade
-                    .admin_panel()
-                    .skills
-                    .iter()
-                    .flatten()
-                    .filter(|s| self.favorite_skills.contains(&s.id))
-                    .collect();
-                if skills.is_empty() {
-                    None
-                } else {
-                    let mut chips = vec![];
-                    for s in skills {
-                        let sid = s.id.clone();
-                        chips.push(self.chip(
-                            compact,
-                            format!("skill-{}", s.id),
-                            &s.id,
-                            false,
-                            cx,
-                            move |this, window, cx| {
-                                // Insert the skill command into the composer.
-                                let cmd = format!("/{sid} ");
-                                this.composer.update(cx, |c, cx| {
-                                    c.set_text(&cmd, window, cx);
-                                });
-                                window.focus(&this.composer.read(cx).focus_handle(cx), cx);
-                            },
-                        ));
-                    }
-                    Some(div().flex().flex_wrap().gap_1().min_w_0().children(chips))
-                }
+        // Mode & CLI/Model bar above composer (`S3` clarity).
+        let mut mode_bar_chips: Vec<AnyElement> = SESSION_MODES
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let m = *m;
+                self.chip(
+                    compact,
+                    format!("composer-mode-{idx}"),
+                    m.label(),
+                    active_mode == m,
+                    cx,
+                    move |this, _, cx| {
+                        if let Some(sid) = selected_sid {
+                            let _ = this.facade.dispatch(AppIntent::SetSessionMode { session_id: sid, mode: m });
+                        } else {
+                            this.draft_session_mode = m;
+                        }
+                        this.show_toast(format!("작업 모드: {}", m.label()), cx);
+                    },
+                )
+                .into_any_element()
             })
-            .flatten();
+            .collect();
+        mode_bar_chips.push(
+            div()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .rounded(px(RADIUS_PILL))
+                .bg(t.surface_strong)
+                .text_xs()
+                .text_color(t.text_secondary)
+                .child(format!("CLI: Claude Code · 모델: {active_model_label}"))
+                .into_any_element(),
+        );
+
+        // Favorite prompts & skills bar (`POL-UI-03`: click inserts into composer without auto-sending).
+        let mut fav_chips: Vec<AnyElement> = self
+            .facade
+            .prompt_favorites()
+            .into_iter()
+            .map(|fav| {
+                let body = fav.body.clone();
+                let id = format!("fav-chip-{}", fav.id);
+                self.chip(compact, id, &fav.label, false, cx, move |this, window, cx| {
+                    this.insert_into_composer(&body, window, cx);
+                })
+                .into_any_element()
+            })
+            .collect();
+
+        for s in self.facade.admin_panel().skills.iter().flatten().filter(|s| self.favorite_skills.contains(&s.id)) {
+            let cmd = format!("/{} ", s.id);
+            let label = format!("/{}", s.id);
+            if self.facade.prompt_favorites().iter().any(|f| f.label == label) {
+                continue;
+            }
+            fav_chips.push(
+                self.chip(compact, format!("skill-{}", s.id), &label, false, cx, move |this, window, cx| {
+                    this.insert_into_composer(&cmd, window, cx);
+                })
+                .into_any_element(),
+            );
+        }
+        fav_chips.push(
+            self.btn_secondary(compact, "save-current-draft", "현재 입력 저장", cx, |this, _, cx| {
+                this.save_composer_as_favorite(cx)
+            })
+            .into_any_element(),
+        );
+
         div()
             .flex()
             .flex_col()
             .gap_2()
             .p_3()
             .border_t_1()
-            .border_color(t.border)
+            .border_color(t.border_subtle)
+            .bg(t.surface_canvas)
+            .child(div().flex().flex_wrap().items_center().gap_1().min_w_0().children(mode_bar_chips))
+            .child(div().flex().flex_wrap().items_center().gap_1().min_w_0().children(fav_chips))
             .children(edit_bar)
-            .children(favorites_bar)
             .child(
                 div()
                     .flex()
@@ -1461,16 +2075,470 @@ impl ChatApp {
                             .track_scroll(&self.composer_scroll)
                             .px_3()
                             .py_2()
-                            .rounded_lg()
+                            .rounded(px(RADIUS_INPUT_MD))
                             .border_1()
-                            .border_color(t.border)
-                            .bg(t.panel)
+                            .border_color(if focused { t.border_focus } else { t.border_strong })
+                            .bg(t.surface_panel)
+                            .text_color(t.text_primary)
                             .child(self.composer.clone()),
                     )
-                    .child(self.button(compact, "send", "전송", t.accent, cx, |this, window, cx| {
-                        this.send_message(window, cx)
+                    .child(
+                        self.btn_primary(compact, "send", "전송", cx, |this, window, cx| {
+                            this.send_message(window, cx)
+                        }),
+                    ),
+            )
+    }
+
+    // ------------------------------------------------------------ Personal Settings Sheet
+
+    fn settings_view(&self, compact: bool, connected: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let prefs = self.facade.user_preferences().clone();
+        let overview = self.facade.overview();
+        let admin = self.facade.admin_panel();
+        let favorites = self.facade.prompt_favorites();
+
+        let card_box = || {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .rounded(px(RADIUS_CARD_LG))
+                .border_1()
+                .border_color(t.border_strong)
+                .bg(t.surface_elevated)
+        };
+
+        // 1. 화면 · 알림
+        let appearance_card = {
+            let p_notif = prefs.clone();
+            card_box()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("1. 화면 · 알림"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(div().text_sm().text_color(t.text_secondary).child("화면 테마:"))
+                        .children(
+                            [AppearanceMode::System, AppearanceMode::Light, AppearanceMode::Dark].into_iter().map(
+                                |mode| {
+                                    let id = match mode {
+                                        AppearanceMode::System => "pref-theme-system",
+                                        AppearanceMode::Light => "pref-theme-light",
+                                        AppearanceMode::Dark => "pref-theme-dark",
+                                    };
+                                    self.chip(
+                                        compact,
+                                        id,
+                                        mode.label(),
+                                        prefs.appearance == mode,
+                                        cx,
+                                        move |this, window, cx| {
+                                            this.set_appearance(mode, window, cx);
+                                            this.show_toast(format!("화면 테마: {}", mode.label()), cx);
+                                        },
+                                    )
+                                },
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(div().text_sm().text_color(t.text_secondary).child("승인·완료 알림:"))
+                        .child(self.chip(
+                            compact,
+                            "pref-notif-toggle",
+                            if prefs.notifications_enabled { "알림 켜짐" } else { "알림 꺼짐" },
+                            prefs.notifications_enabled,
+                            cx,
+                            move |this, _, cx| {
+                                let mut next = p_notif.clone();
+                                next.notifications_enabled = !next.notifications_enabled;
+                                let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next));
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(t.text_muted)
+                        .child("앱 활성/로컬 알림 한정 (백그라운드 APNs/FCM 미지원)"),
+                )
+        };
+
+        // 2. 기본 실행 설정
+        let execution_card = card_box()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("2. 기본 실행 설정"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().text_sm().text_color(t.text_secondary).child("새 세션 기본 모드:"))
+                    .children(SESSION_MODES.iter().enumerate().map(|(idx, mode)| {
+                        let mode = *mode;
+                        let p = prefs.clone();
+                        self.chip(
+                            compact,
+                            format!("pref-def-mode-{idx}"),
+                            mode.label(),
+                            prefs.default_session_mode == mode,
+                            cx,
+                            move |this, _, cx| {
+                                let mut next = p.clone();
+                                next.default_session_mode = mode;
+                                this.draft_session_mode = mode;
+                                let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next));
+                                this.show_toast(format!("기본 모드: {}", mode.label()), cx);
+                            },
+                        )
                     })),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().text_sm().text_color(t.text_secondary).child("기본 CLI · 모델 (Claude Code):"))
+                    .children(MODELS.iter().enumerate().map(|(idx, (label, m))| {
+                        let m = *m;
+                        let p = prefs.clone();
+                        let active = prefs.default_model.as_deref() == m;
+                        self.chip(compact, format!("pref-def-model-{idx}"), label, active, cx, move |this, _, cx| {
+                            let mut next = p.clone();
+                            next.default_model = m.map(String::from);
+                            this.model = m;
+                            let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next));
+                            this.show_toast(format!("기본 모델: {label}"), cx);
+                        })
+                    })),
+            );
+
+        // 3. 내 저장 프롬프트 (`PromptFavorite`) 관리
+        let favorites_card = card_box()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("3. 내 저장 프롬프트 (PromptFavorite) 관리"))
+            .child(div().text_xs().text_color(t.text_secondary).child(
+                "POL-UI-03: API 키(sk-ant-), Bearer 토큰, 비밀번호(password=) 등 비밀은 저장할 수 없으며, 즐겨찾기 클릭 시 자동 전송하지 않고 입력창에만 삽입합니다.",
+            ))
+            .when(!connected, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(RADIUS_INPUT_MD))
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .bg(t.surface_panel)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(t.text_primary)
+                        .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
+                        .child("오프라인 상태 주의: 현재 변경 사항은 이 기기에만 임시 유지되며 호스트 재연결 전까지 동기화되지 않습니다."),
+                )
+            })
+            .when_some(self.favorite_error.clone(), |d, err| {
+                d.child(div().text_xs().text_color(t.status_danger).child(err))
+            })
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(RADIUS_INPUT_MD))
+                    .bg(t.surface_panel)
+                    .child(div().text_xs().text_color(t.text_muted).child("새 프롬프트 추가"))
+                    .child(self.field(&self.fav_label_input))
+                    .child(self.field(&self.fav_body_input))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .children(SESSION_MODES.iter().enumerate().map(|(idx, mode)| {
+                                let mode = *mode;
+                                self.chip(
+                                    compact,
+                                    format!("fav-new-mode-{idx}"),
+                                    mode.label(),
+                                    self.new_fav_mode == mode,
+                                    cx,
+                                    move |this, _, cx| {
+                                        this.new_fav_mode = mode;
+                                        cx.notify();
+                                    },
+                                )
+                            }))
+                            .child(div().flex_1().min_w_0())
+                            .child(self.btn_secondary(
+                                compact,
+                                "fav-pull-composer",
+                                "현재 입력창 초안 가져오기",
+                                cx,
+                                |this, window, cx| {
+                                    let draft = this.composer.read(cx).text().to_string();
+                                    this.fav_body_input.update(cx, |i, cx| i.set_text(&draft, window, cx));
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.btn_primary(
+                                compact,
+                                "fav-add-submit",
+                                "+ 프롬프트 추가",
+                                cx,
+                                |this, window, cx| this.add_favorite_from_settings(window, cx),
+                            )),
+                    ),
+            )
+            .children(favorites.into_iter().map(|fav| {
+                let (id_pin, id_del, body_ins) = (fav.id.clone(), fav.id.clone(), fav.body.clone());
+                let pin_badge = if fav.pinned { "[핀 고정] " } else { "" };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(t.surface_strong)
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(fav.mode.short_label()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(format!("{pin_badge}{}", fav.label)),
+                            )
+                            .child(self.chip(
+                                compact,
+                                format!("fav-insert-{}", fav.id),
+                                "입력창에 넣기",
+                                false,
+                                cx,
+                                move |this, window, cx| {
+                                    this.insert_into_composer(&body_ins, window, cx);
+                                },
+                            ))
+                            .child(self.chip(
+                                compact,
+                                format!("fav-pin-{}", fav.id),
+                                if fav.pinned { "핀 해제" } else { "핀 고정" },
+                                fav.pinned,
+                                cx,
+                                move |this, _, cx| {
+                                    let intent = AppIntent::TogglePromptFavoritePin { id: id_pin.clone() };
+                                    let _ = this.facade.dispatch(intent);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.btn_danger_outline(
+                                compact,
+                                format!("fav-del-{}", fav.id),
+                                "삭제",
+                                cx,
+                                move |this, _, cx| {
+                                    let intent = AppIntent::DeletePromptFavorite { id: id_del.clone() };
+                                    let _ = this.facade.dispatch(intent);
+                                    this.show_toast("즐겨찾기에서 삭제됨", cx);
+                                },
+                            )),
+                    )
+                    .child(div().text_xs().text_color(t.text_secondary).truncate().child(fav.body))
+            }));
+
+        // 4. 브라우저 관전(S6) 데이터 절약
+        let cellular_card =
+            {
+                let p_cell = prefs.clone();
+                card_box()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("4. 브라우저 관전(S6) 데이터 절약"))
+                    .child(div().flex().flex_wrap().items_center().gap_2().min_w_0().child(self.chip(
+                        compact,
+                        "pref-cellular-fallback",
+                        if prefs.cellular_preview_fallback {
+                            "사용 중: 셀룰러 연결 시 저대역폭 PreviewFallback 기본 사용"
+                        } else {
+                            "미사용: 셀룰러 연결 시 저대역폭 PreviewFallback 기본 사용"
+                        },
+                        prefs.cellular_preview_fallback,
+                        cx,
+                        move |this, _, cx| {
+                            let mut next = p_cell.clone();
+                            next.cellular_preview_fallback = !next.cellular_preview_fallback;
+                            let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next));
+                            cx.notify();
+                        },
+                    )))
+                    .child(div().text_xs().text_color(t.text_muted).child(
+                        "모바일 데이터 환경에서 실시간 영상 대신 저주기 암호화 프리뷰로 트래픽 소모를 줄입니다.",
+                    ))
+            };
+
+        // 5. 연결 · 허용 계정 요약 (읽기 전용)
+        let role_summary = if IS_REMOTE_IOS {
+            "원격 기기 (Role::Device · Noise IK 종단간 암호화)"
+        } else {
+            "데스크톱 클라이언트 (Mac Host 연결)"
+        };
+        let conn_label = if overview.connected {
+            "연결됨".to_string()
+        } else if overview.status.is_empty() {
+            "연결 대기 중".to_string()
+        } else {
+            format!("오프라인/재연결 중 ({})", overview.status)
+        };
+        let accounts_list: Vec<AnyElement> = match admin.accounts {
+            Some(accs) if !accs.is_empty() => accs
+                .iter()
+                .map(|acc| {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(t.border_subtle)
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(format!("{} · {}", acc.service, acc.alias)))
+                        .child(div().text_xs().text_color(t.text_muted).truncate().child(format!(
+                            "용도: {} · 허용 Origin: {}",
+                            acc.purpose,
+                            acc.allowed_origins.join(", ")
+                        )))
+                        .into_any_element()
+                })
+                .collect(),
+            _ => vec![
+                div()
+                    .text_xs()
+                    .text_color(t.text_muted)
+                    .child("등록된 허용 계정 별칭이 없거나 아직 조회되지 않았습니다.")
+                    .into_any_element(),
+            ],
+        };
+
+        let connection_card =
+            card_box()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("5. 연결 · 허용 계정 요약 (읽기 전용)"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().size_2().flex_none().rounded_full().bg(if overview.connected {
+                            t.status_ok
+                        } else {
+                            t.status_warn
+                        }))
+                        .child(format!("연결 상태: {conn_label}")),
+                )
+                .child(div().text_xs().text_color(t.text_secondary).child(format!("현재 실행 권한: {role_summary}")))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .mt_1()
+                        .child(div().flex_1().min_w_0().text_xs().text_color(t.text_muted).child(
+                            "허용 계정 별칭 (비밀번호는 Mac Host vault.enc에만 보관되며 단말에 노출되지 않습니다)",
+                        ))
+                        .child(self.btn_secondary(
+                            compact,
+                            "refresh-settings-accounts",
+                            "계정 새로고침",
+                            cx,
+                            |this, _, _| {
+                                let _ = this.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Accounts));
+                            },
+                        )),
+                )
+                .children(accounts_list);
+
+        div()
+            .id("settings")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(t.text_primary)
+                            .child("내 설정"),
+                    )
+                    .child(self.btn_secondary(
+                        compact,
+                        "settings-top-close",
+                        "이전 화면으로 돌아가기",
+                        cx,
+                        |this, _, cx| this.close_settings(cx),
+                    )),
+            )
+            .child(appearance_card)
+            .child(execution_card)
+            .child(favorites_card)
+            .child(cellular_card)
+            .child(connection_card)
+            .into_any_element()
     }
 
     // ------------------------------------------------------------ artifacts
@@ -1481,34 +2549,53 @@ impl ChatApp {
         let shown = self.artifact.clone();
         let content = self.facade.admin_panel().artifact.as_ref();
         let viewer: AnyElement = match &shown {
-            None => div().text_color(t.muted).child("목록에서 결과물을 고르세요.").into_any_element(),
+            None => div().text_color(t.text_muted).child("목록에서 결과물을 고르세요.").into_any_element(),
             Some(p) => match self.images.get(p) {
                 Some(im) => sized_img(im.clone(), px(1600.)).into_any_element(),
                 None => match content {
-                    Some(c) if c.text.is_some() => div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .when(c.truncated, |d| {
-                            d.child(div().text_xs().text_color(t.warn).child("앞부분만 표시합니다 (256KB)"))
-                        })
-                        .child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(t.code_bg)
-                                .text_sm()
-                                .font_family(MONO)
-                                .child(c.text.clone().unwrap_or_default()),
-                        )
-                        .into_any_element(),
-                    Some(c) if c.truncated => {
-                        div().text_color(t.warn).child("이미지가 너무 커서 미리 볼 수 없습니다").into_any_element()
+                    Some(c) if c.text.is_some() => {
+                        let full_text = c.text.clone().unwrap_or_default();
+                        let copy_text = full_text.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .when(c.truncated, |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(t.status_warn)
+                                                .child("앞부분만 표시합니다 (256KB)"),
+                                        )
+                                    })
+                                    .child(div().flex_1().min_w_0())
+                                    .child(self.copy_button("copy-artifact-text", copy_text, cx)),
+                            )
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(RADIUS_INPUT_MD))
+                                    .bg(t.surface_code)
+                                    .text_sm()
+                                    .font_family(MONO)
+                                    .child(full_text),
+                            )
+                            .into_any_element()
                     }
+                    Some(c) if c.truncated => div()
+                        .text_color(t.status_warn)
+                        .child("이미지가 너무 커서 미리 볼 수 없습니다")
+                        .into_any_element(),
                     _ => match self.facade.admin_panel().error {
-                        Some(e) => div().text_color(t.danger).child(e.clone()).into_any_element(),
-                        None => div().text_color(t.muted).child("불러오는 중…").into_any_element(),
+                        Some(e) => div().text_color(t.status_danger).child(e.clone()).into_any_element(),
+                        None => div().text_color(t.text_muted).child("불러오는 중…").into_any_element(),
                     },
                 },
             },
@@ -1525,9 +2612,9 @@ impl ChatApp {
                 .gap_2()
                 .px_2()
                 .py_1()
-                .rounded_md()
+                .rounded(px(RADIUS_INPUT_MD))
                 .text_sm()
-                .when(active, |d| d.bg(t.user_bubble))
+                .when(active, |d| d.bg(t.surface_strong))
                 .child(
                     div()
                         .id(SharedString::from(format!("art{i}")))
@@ -1542,7 +2629,7 @@ impl ChatApp {
                                 .flex_1()
                                 .min_w_0()
                                 .text_xs()
-                                .text_color(t.muted)
+                                .text_color(t.text_muted)
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis_start()
@@ -1564,11 +2651,10 @@ impl ChatApp {
                 );
             // Deleting removes the real file: ask once more before sending.
             let row = if confirming {
-                row.child(self.button(
+                row.child(self.btn_danger_outline(
                     compact,
                     format!("art-del-ok{i}"),
                     "정말 삭제",
-                    t.danger,
                     cx,
                     move |this, _, cx| {
                         let _ = this.facade.dispatch(AppIntent::DeleteArtifact { session_id: sid, path: del.clone() });
@@ -1576,11 +2662,10 @@ impl ChatApp {
                         cx.notify();
                     },
                 ))
-                .child(self.button(
+                .child(self.btn_secondary(
                     compact,
                     format!("art-del-no{i}"),
                     "취소",
-                    t.muted,
                     cx,
                     |this, _, cx| {
                         this.confirm_delete = None;
@@ -1609,11 +2694,9 @@ impl ChatApp {
                     .flex_col()
                     .gap_1()
                     .when(session.artifacts.is_empty(), |d| {
-                        d.child(
-                            div().text_sm().text_color(t.muted).child(
-                                "아직 결과물이 없습니다. Claude가 만든 파일과 브라우저 스크린샷이 여기에 모입니다.",
-                            ),
-                        )
+                        d.child(div().text_sm().text_color(t.text_muted).child(
+                            "아직 결과물이 없습니다. Claude Code가 만든 파일과 브라우저 스크린샷이 여기에 모입니다.",
+                        ))
                     })
                     .children(list),
             )
@@ -1643,16 +2726,16 @@ impl ChatApp {
                             .flex_col()
                             .gap_2()
                             .p_3()
-                            .rounded_lg()
+                            .rounded(px(RADIUS_CARD_LG))
                             .border_1()
-                            .border_color(t.border)
-                            .bg(t.panel)
+                            .border_color(t.border_strong)
+                            .bg(t.surface_panel)
                             .min_w_0()
-                            .child(div().font_weight(FontWeight::BOLD).child("스킬 추가"))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("스킬 추가"))
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(t.muted)
+                                    .text_color(t.text_muted)
                                     .child("skill.toml과 SKILL.md가 있는 폴더 경로를 입력하세요"),
                             )
                             .child(
@@ -1666,34 +2749,27 @@ impl ChatApp {
                                             .flex_1()
                                             .min_w_0()
                                             .overflow_hidden()
-                                            .px_2()
+                                            .px_3()
                                             .py_1()
-                                            .rounded_md()
+                                            .rounded(px(RADIUS_INPUT_MD))
                                             .border_1()
-                                            .border_color(t.border)
-                                            .bg(t.bg)
+                                            .border_color(t.border_strong)
+                                            .bg(t.surface_canvas)
                                             .child(self.skill_path_input.clone()),
                                     )
-                                    .child(self.button(
-                                        compact,
-                                        "install-skill",
-                                        "설치",
-                                        t.accent,
-                                        cx,
-                                        |this, _, cx| {
-                                            let path = this.skill_path_input.read(cx).text();
-                                            if !path.trim().is_empty() {
-                                                let _ = this
-                                                    .facade
-                                                    .dispatch(AppIntent::InstallSkill(PathBuf::from(path.trim())));
-                                            }
-                                        },
-                                    )),
+                                    .child(self.btn_primary(compact, "install-skill", "설치", cx, |this, _, cx| {
+                                        let path = this.skill_path_input.read(cx).text();
+                                        if !path.trim().is_empty() {
+                                            let _ = this
+                                                .facade
+                                                .dispatch(AppIntent::InstallSkill(PathBuf::from(path.trim())));
+                                        }
+                                    })),
                             ),
                     )
                 })
                 // Skill list
-                .child(div().font_weight(FontWeight::BOLD).mt_2().child("설치된 스킬"))
+                .child(div().font_weight(FontWeight::SEMIBOLD).mt_2().child("설치된 스킬"))
                 .children(a.skills.iter().flatten().map(|s| {
                     let sid = s.id.clone();
                     let is_fav = self.favorite_skills.contains(&s.id);
@@ -1701,9 +2777,9 @@ impl ChatApp {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .py_1()
+                        .py_2()
                         .border_b_1()
-                        .border_color(t.border)
+                        .border_color(t.border_subtle)
                         .min_w_0()
                         .child(
                             div()
@@ -1712,8 +2788,8 @@ impl ChatApp {
                                 .items_center()
                                 .gap_2()
                                 .min_w_0()
-                                .child(div().font_weight(FontWeight::BOLD).child(s.id.clone()))
-                                .child(div().text_sm().text_color(t.muted).child(format!(
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(s.id.clone()))
+                                .child(div().text_sm().text_color(t.text_muted).child(format!(
                                     "v{} · {}",
                                     s.version,
                                     if s.builtin { "기본" } else { "설치됨" }
@@ -1732,8 +2808,8 @@ impl ChatApp {
                                     },
                                 )),
                         )
-                        .child(div().text_sm().child(s.description.clone()))
-                        .child(div().text_xs().text_color(t.muted).font_family(MONO).child(
+                        .child(div().text_sm().text_color(t.text_secondary).child(s.description.clone()))
+                        .child(div().text_xs().text_color(t.text_muted).font_family(MONO).child(
                             if s.allowed_tools.is_empty() {
                                 "도구 없음".into()
                             } else {
@@ -1755,7 +2831,7 @@ impl ChatApp {
                         .flex()
                         .gap_3()
                         .min_w_0()
-                        .child(div().flex_none().text_color(t.muted).child(format!(
+                        .child(div().flex_none().text_color(t.text_muted).child(format!(
                             "#{:<5} {:02}:{:02}:{:02}Z",
                             e.seq,
                             secs / 3600,
@@ -1776,7 +2852,7 @@ impl ChatApp {
             .flex()
             .flex_col()
             .gap_3()
-            .when_some(a.error.clone(), |d, e| d.child(div().text_sm().text_color(t.danger).child(e)))
+            .when_some(a.error.clone(), |d, e| d.child(div().text_sm().text_color(t.status_danger).child(e)))
             .child(body)
             .into_any_element()
     }
@@ -1791,11 +2867,10 @@ impl ChatApp {
             .min_w_0()
             .when(IS_REMOTE_IOS, |d| d.child(self.read_only_owner_hint()))
             .when(!IS_REMOTE_IOS, |d| {
-                d.child(self.button(
+                d.child(self.btn_primary(
                     compact,
                     "invite",
                     "+ 기기 추가 (페어링 초대 만들기)",
-                    t.accent,
                     cx,
                     |this, _, cx| {
                         this.facade.clear_admin_invite();
@@ -1810,29 +2885,30 @@ impl ChatApp {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .p_3()
-                            .rounded_lg()
+                            .p_4()
+                            .rounded(px(RADIUS_CARD_LG))
                             .border_1()
-                            .border_color(t.border)
+                            .border_color(t.border_strong)
+                            .bg(t.surface_elevated)
                             .min_w_0()
                             .child(qr(&json))
-                            .child(div().text_sm().child(
+                            .child(div().text_sm().text_color(t.text_secondary).child(
                                 "iPhone 앱 첫 화면에서 '붙여넣기로 연결'을 누르세요. 5분 안에, 한 번만 쓸 수 있습니다.",
                             ))
-                            .child(self.button(
+                            .child(self.btn_secondary(
                                 compact,
                                 "copy-invite",
                                 "초대 복사",
-                                t.accent,
                                 cx,
-                                move |_, _, cx| {
+                                move |this, _, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
+                                    this.show_toast("초대 JSON 복사됨", cx);
                                 },
                             )),
                     )
                 })
             })
-            .child(div().font_weight(FontWeight::BOLD).child("페어링된 기기"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("페어링된 기기"))
             .children(a.devices.iter().flatten().map(|d| {
                 let id = d.id.clone();
                 div()
@@ -1844,11 +2920,10 @@ impl ChatApp {
                     .min_w_0()
                     .child(div().flex_1().min_w_0().child(format!("{} ({})", d.name, d.id)))
                     .when(!IS_REMOTE_IOS, |row| {
-                        row.child(self.button(
+                        row.child(self.btn_danger_outline(
                             compact,
                             format!("revoke-{}", d.id),
                             "폐기",
-                            t.danger,
                             cx,
                             move |this, _, _| {
                                 let _ = this.facade.dispatch(AppIntent::RevokeDevice(id.clone()));
@@ -1867,27 +2942,26 @@ impl ChatApp {
             .gap_3()
             .min_w_0()
             .when(self.facade.admin_panel().workflows.is_empty(), |d| {
-                d.child(
-                    div().text_color(t.muted).child(
-                        "실행한 워크플로가 없습니다. Claude가 workflow_run으로 제안하고 승인하면 여기에 보입니다.",
-                    ),
-                )
+                d.child(div().text_color(t.text_muted).child(
+                    "실행한 워크플로가 없습니다. Claude Code가 workflow_run으로 제안하고 승인하면 여기에 보입니다.",
+                ))
             })
             .children(self.facade.admin_panel().workflows.iter().rev().map(|w| {
                 let wid = w.id;
                 let (status, color) = match &w.finished {
-                    None => ("진행 중".to_string(), t.accent),
-                    Some((true, _)) => ("완료".to_string(), t.ok),
-                    Some((false, r)) => (format!("중단: {}", r.clone().unwrap_or_default()), t.danger),
+                    None => ("진행 중".to_string(), t.status_info),
+                    Some((true, _)) => ("완료".to_string(), t.status_ok),
+                    Some((false, r)) => (format!("중단: {}", r.clone().unwrap_or_default()), t.status_danger),
                 };
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .p_3()
-                    .rounded_lg()
+                    .rounded(px(RADIUS_CARD_LG))
                     .border_1()
-                    .border_color(t.border)
+                    .border_color(t.border_strong)
+                    .bg(t.surface_elevated)
                     .min_w_0()
                     .child(
                         div()
@@ -1896,15 +2970,14 @@ impl ChatApp {
                             .gap_2()
                             .items_center()
                             .min_w_0()
-                            .child(div().font_weight(FontWeight::BOLD).child(w.name.clone()))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(w.name.clone()))
                             .child(div().text_sm().text_color(color).child(status))
                             .child(div().flex_1().min_w_0())
                             .when(w.finished.is_none(), |d| {
-                                d.child(self.button(
+                                d.child(self.btn_danger_outline(
                                     compact,
                                     format!("wfc{wid}"),
                                     "취소",
-                                    t.danger,
                                     cx,
                                     move |this, _, _| {
                                         let _ = this.facade.dispatch(AppIntent::CancelWorkflow(wid));
@@ -1914,11 +2987,11 @@ impl ChatApp {
                     )
                     .children(w.steps.iter().map(|(id, st)| {
                         let (label, color) = match st {
-                            StepState::Pending => ("대기".to_string(), t.muted),
-                            StepState::Running { .. } => ("실행 중".to_string(), t.accent),
-                            StepState::Done => ("완료".to_string(), t.ok),
-                            StepState::Failed { reason } => (format!("실패: {reason}"), t.danger),
-                            StepState::Skipped { reason } => (format!("건너뜀: {reason}"), t.warn),
+                            StepState::Pending => ("대기".to_string(), t.text_muted),
+                            StepState::Running { .. } => ("실행 중".to_string(), t.status_info),
+                            StepState::Done => ("완료".to_string(), t.status_ok),
+                            StepState::Failed { reason } => (format!("실패: {reason}"), t.status_danger),
+                            StepState::Skipped { reason } => (format!("건너뜀: {reason}"), t.status_warn),
                         };
                         div()
                             .flex()
@@ -1936,7 +3009,7 @@ impl ChatApp {
     fn stats_view(&self) -> AnyElement {
         let t = self.theme;
         let Some(s) = self.facade.admin_panel().stats else {
-            return div().text_color(t.muted).child("불러오는 중…").into_any_element();
+            return div().text_color(t.text_muted).child("불러오는 중…").into_any_element();
         };
         let row = |left: &str, right: String| {
             div()
@@ -1944,9 +3017,9 @@ impl ChatApp {
                 .gap_3()
                 .py_1()
                 .border_b_1()
-                .border_color(t.border)
-                .child(div().flex_none().w(px(120.)).text_color(t.muted).child(left.to_string()))
-                .child(div().flex_1().min_w_0().child(right))
+                .border_color(t.border_subtle)
+                .child(div().flex_none().w(px(120.)).text_color(t.text_muted).child(left.to_string()))
+                .child(div().flex_1().min_w_0().font_family(MONO).child(right))
         };
         let ended = s.completed + s.failed + s.cancelled;
         let rate = if ended == 0 { "-".into() } else { format!("{:.0}%", 100.0 * s.completed as f64 / ended as f64) };
@@ -1967,7 +3040,7 @@ impl ChatApp {
             .child(row("비용", format!("${:.4}", s.cost_usd)))
             .child(row(
                 "평균 소요",
-                s.mean_latency_ms.map(|m| format!("{:.1}초", m as f64 / 1000.0)).unwrap_or("-".into()),
+                s.mean_latency_ms.map(|m| format!("{:.1}초", m as f64 / 1000.0)).unwrap_or_else(|| "-".into()),
             ))
             .into_any_element()
     }
@@ -1980,13 +3053,13 @@ impl ChatApp {
             .flex_col()
             .gap_3()
             .min_w_0()
-            .child(div().text_sm().text_color(t.muted).child(
-                "비밀번호는 암호화된 금고(vault.enc, 열쇠는 Keychain)에 저장됩니다. Claude는 비밀번호를 볼 수 없고, \
+            .child(div().text_sm().text_color(t.text_secondary).child(
+                "비밀번호는 암호화된 금고(vault.enc, 열쇠는 Keychain)에 저장됩니다. Claude Code는 비밀번호를 볼 수 없고, \
                  허용된 사이트 주소에서만 Host가 직접 입력합니다. 추가·수정은 Mac에서만 됩니다.",
             ))
             .when(IS_REMOTE_IOS, |d| d.child(self.read_only_owner_hint()))
             .when(!IS_REMOTE_IOS && self.account_form.is_none(), |d| {
-                d.child(self.button(compact, "acc-new", "+ 계정 추가", t.accent, cx, |this, _, cx| {
+                d.child(self.btn_primary(compact, "acc-new", "+ 계정 추가", cx, |this, _, cx| {
                     this.account_form = Some(AccountForm::new(None, cx));
                     cx.notify();
                 }))
@@ -1998,10 +3071,11 @@ impl ChatApp {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .p_3()
-                            .rounded_lg()
+                            .p_4()
+                            .rounded(px(RADIUS_CARD_LG))
                             .border_1()
-                            .border_color(t.border)
+                            .border_color(t.border_strong)
+                            .bg(t.surface_elevated)
                             .min_w_0()
                             .children(form.fields.iter().map(|(label, input)| {
                                 div()
@@ -2009,7 +3083,7 @@ impl ChatApp {
                                     .flex_col()
                                     .gap_1()
                                     .min_w_0()
-                                    .child(div().text_xs().text_color(t.muted).child(*label))
+                                    .child(div().text_xs().text_color(t.text_muted).child(*label))
                                     .child(self.field(input))
                             }))
                             .child(
@@ -2018,10 +3092,10 @@ impl ChatApp {
                                     .flex_wrap()
                                     .gap_2()
                                     .min_w_0()
-                                    .child(self.button(compact, "acc-save", "저장", t.ok, cx, |this, window, cx| {
+                                    .child(self.btn_primary(compact, "acc-save", "저장", cx, |this, window, cx| {
                                         this.save_account(window, cx)
                                     }))
-                                    .child(self.button(compact, "acc-cancel", "취소", t.muted, cx, |this, _, cx| {
+                                    .child(self.btn_secondary(compact, "acc-cancel", "취소", cx, |this, _, cx| {
                                         this.account_form = None;
                                         cx.notify();
                                     })),
@@ -2036,9 +3110,9 @@ impl ChatApp {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .py_1()
+                    .py_2()
                     .border_b_1()
-                    .border_color(t.border)
+                    .border_color(t.border_subtle)
                     .min_w_0()
                     .child(
                         div()
@@ -2046,8 +3120,8 @@ impl ChatApp {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().child(format!("{} · {}", acc.service, acc.alias)))
-                            .child(div().text_xs().text_color(t.muted).truncate().child(format!(
+                            .child(div().font_weight(FontWeight::MEDIUM).child(format!("{} · {}", acc.service, acc.alias)))
+                            .child(div().text_xs().text_color(t.text_muted).truncate().child(format!(
                                 "{} · {} · {}",
                                 acc.id,
                                 acc.allowed_origins.join(", "),
@@ -2055,22 +3129,20 @@ impl ChatApp {
                             ))),
                     )
                     .when(!IS_REMOTE_IOS, |row| {
-                        row.child(self.button(
+                        row.child(self.btn_secondary(
                             compact,
                             format!("acc-edit-{}", acc.id),
                             "수정",
-                            t.accent,
                             cx,
                             move |this, _, cx| {
                                 this.account_form = Some(AccountForm::new(Some(&edit), cx));
                                 cx.notify();
                             },
                         ))
-                        .child(self.button(
+                        .child(self.btn_danger_outline(
                             compact,
                             format!("acc-del-{}", acc.id),
                             "삭제",
-                            t.danger,
                             cx,
                             move |this, _, _| {
                                 let _ = this.facade.dispatch(AppIntent::DeleteAccount(del.clone()));
@@ -2085,22 +3157,33 @@ impl ChatApp {
 
     fn onboarding(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap_4()
-            .p_6()
-            .child(div().text_size(px(24.)).font_weight(FontWeight::BOLD).child("Agent OS 연결"))
-            .child(div().child("1. Mac의 Agent OS에서 관리 → 기기 → '기기 추가'를 누릅니다."))
-            .child(div().child("2. '초대 복사'를 누르면 같은 Apple 계정의 iPhone 클립보드로 넘어옵니다."))
-            .child(div().child("3. 아래 버튼을 누르세요. 연결은 종단간 암호화됩니다."))
-            .child(self.button(compact, "paste-invite", "붙여넣기로 연결", t.accent, cx, |this, _, cx| {
-                this.connect_from_clipboard(cx)
-            }))
-            .when_some(self.onboarding_error.clone(), |d, e| d.child(div().text_color(t.danger).child(e)))
+        div().flex_1().min_w_0().flex().flex_col().justify_center().p_6().child(
+            div()
+                .w_full()
+                .min_w_0()
+                .max_w(px(560.))
+                .flex()
+                .flex_col()
+                .gap_4()
+                .p_6()
+                .rounded(px(RADIUS_CARD_XL))
+                .border_1()
+                .border_color(t.border_strong)
+                .bg(t.surface_elevated)
+                .child(div().text_size(px(28.)).font_weight(FontWeight::NORMAL).child("Personal Agent OS 연결"))
+                .child(
+                    div().text_sm().text_color(t.text_secondary).child(
+                        "이 앱은 명령과 승인만 전송하며, 계정 비밀번호는 Mac Host 금고에만 안전하게 보관됩니다.",
+                    ),
+                )
+                .child(div().child("1. Mac의 Agent OS에서 관리 → 기기 → '기기 추가'를 누릅니다."))
+                .child(div().child("2. '초대 복사'를 누르면 같은 Apple 계정의 iPhone 클립보드로 넘어옵니다."))
+                .child(div().child("3. 아래 버튼을 누르세요. 연결은 Noise IK 종단간 암호화됩니다."))
+                .child(self.btn_primary(compact, "paste-invite", "붙여넣기로 연결", cx, |this, _, cx| {
+                    this.connect_from_clipboard(cx)
+                }))
+                .when_some(self.onboarding_error.clone(), |d, e| d.child(div().text_color(t.status_danger).child(e))),
+        )
     }
 }
 
@@ -2108,7 +3191,7 @@ impl ChatApp {
 /// The ratio sits on a wrapper: GPUI's `img` falls back to the bitmap's pixel height
 /// whenever its width is relative, so the image just fills the wrapper.
 fn sized_img((im, ratio): (Arc<Image>, Option<f32>), max: gpui::Pixels) -> impl IntoElement {
-    let frame = div().w_full().max_w(max).rounded_md().overflow_hidden();
+    let frame = div().w_full().max_w(max).rounded(px(RADIUS_INPUT_MD)).overflow_hidden();
     let frame = match ratio {
         Some(r) => frame.aspect_ratio(r),
         None => frame.h(px(300.)),
@@ -2116,6 +3199,8 @@ fn sized_img((im, ratio): (Arc<Image>, Option<f32>), max: gpui::Pixels) -> impl 
     frame.child(img(im).size_full().object_fit(gpui::ObjectFit::Contain))
 }
 
+/// High-contrast static QR box: always white (`0xffffff`) surface + ink (`0x0a0b0d`) modules,
+/// even when Dark mode (`0x0a0b0d` canvas) is active (ADR-023).
 fn qr(text: &str) -> AnyElement {
     let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else {
         return div().child("QR을 만들 수 없습니다").into_any_element();
@@ -2124,16 +3209,19 @@ fn qr(text: &str) -> AnyElement {
     let colors = code.to_colors();
     let cell = px(4.);
     div()
-        .p_2()
-        .bg(gpui::white())
+        .p_3()
+        .rounded(px(RADIUS_INPUT_MD))
+        .border_1()
+        .border_color(rgb(0xdee1e6))
+        .bg(rgb(QR_SURFACE_LIGHT_HEX))
         .flex_none()
-        .w(cell * (w as f32) + px(16.))
+        .w(cell * (w as f32) + px(24.))
         .flex()
         .flex_col()
         .children(colors.chunks(w).map(|row| {
-            div()
-                .flex()
-                .children(row.iter().map(|c| div().size(cell).when(*c == qrcode::Color::Dark, |d| d.bg(gpui::black()))))
+            div().flex().children(
+                row.iter().map(|c| div().size(cell).when(*c == qrcode::Color::Dark, |d| d.bg(rgb(QR_MODULE_DARK_HEX)))),
+            )
         }))
         .into_any_element()
 }
@@ -2169,6 +3257,8 @@ fn event_label(b: &EventBody) -> String {
 
 impl Render for ChatApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pref_appearance = self.facade.user_preferences().appearance;
+        self.theme = DesignTokens::resolve(pref_appearance, window.appearance());
         let t = self.theme;
         let compact = window.viewport_size().width < px(720.);
         // Notch/status bar, home indicator, and the on-screen keyboard (iOS).
@@ -2178,8 +3268,8 @@ impl Render for ChatApp {
         let root = div()
             .size_full()
             .flex()
-            .bg(t.bg)
-            .text_color(t.text)
+            .bg(t.surface_canvas)
+            .text_color(t.text_primary)
             .text_size(px(if compact { 16. } else { 14. }))
             .pt(insets.safe_area.top)
             .pb(bottom)
@@ -2200,10 +3290,12 @@ impl Render for ChatApp {
         let connected = snap.connected;
         let session = snap.active_session;
         let body: AnyElement = match (self.view, &session) {
+            (View::Settings, _) => self.settings_view(compact, connected, cx),
             (View::Admin, _) => self.admin(compact, cx),
             (View::Artifacts, Some(s)) => self.artifacts(compact, s, cx).into_any_element(),
             _ => self.chat(compact, connected, session.as_ref(), cx).into_any_element(),
         };
+        let toast_msg = self.toast.clone();
         let main = div()
             .flex_1()
             .min_w_0()
@@ -2213,7 +3305,10 @@ impl Render for ChatApp {
             .when(!connected, |d| d.child(self.offline_banner()))
             .child(self.header(compact, session.as_ref(), cx))
             .child(body)
-            .when_some(snap.last_error, |d, e| d.child(div().px_4().py_1().text_sm().text_color(t.danger).child(e)))
+            .when_some(toast_msg, |d, msg| d.child(self.toast_banner(&msg, cx)))
+            .when_some(snap.last_error, |d, e| {
+                d.child(div().px_4().py_1().text_sm().text_color(t.status_danger).child(e))
+            })
             .when(self.view == View::Chat, |d| d.child(self.composer(compact, window, cx)));
         if !compact {
             root.child(self.sidebar(false, cx)).child(main)
@@ -2257,9 +3352,101 @@ mod tests {
         }
     }
 
+    fn is_forbidden_ui_emoji_codepoint(cp: u32) -> bool {
+        (0x1F300..=0x1FAFF).contains(&cp) || (0x2600..=0x27BF).contains(&cp) || cp == 0xFE0F
+    }
+
+    #[test]
+    fn coinbase_design_tokens_match_design_md_and_ui_has_zero_emojis() {
+        let light = DesignTokens::coinbase_light();
+        assert!(!light.is_dark);
+        assert_eq!(light.hex.surface_canvas, 0xffffff);
+        assert_eq!(light.hex.surface_panel, 0xf7f7f7);
+        assert_eq!(light.hex.surface_elevated, 0xffffff);
+        assert_eq!(light.hex.surface_strong, 0xeef0f3);
+        assert_eq!(light.hex.surface_user_bubble, 0xeef0f3);
+        assert_eq!(light.hex.surface_code, 0xeef0f3);
+        assert_eq!(light.hex.surface_sensitive, 0x0a0b0d);
+        assert_eq!(light.hex.text_primary, 0x0a0b0d);
+        assert_eq!(light.hex.text_secondary, 0x5b616e);
+        assert_eq!(light.hex.text_muted, 0x7c828a);
+        assert_eq!(light.hex.text_disabled, 0xa8acb3);
+        assert_eq!(light.hex.text_inverse, 0xffffff);
+        assert_eq!(light.hex.accent_primary, 0x0052ff);
+        assert_eq!(light.hex.accent_active, 0x003ecc);
+        assert_eq!(light.hex.accent_disabled, 0xa8b8cc);
+        assert_eq!(light.hex.status_info, 0x0052ff);
+        assert_eq!(light.hex.status_ok, 0x05b169);
+        assert_eq!(light.hex.status_warn, 0xf4b000);
+        assert_eq!(light.hex.status_danger, 0xcf202f);
+        assert_eq!(light.hex.status_uncertain, 0x0a0b0d);
+        assert_eq!(light.hex.border_subtle, 0xeef0f3);
+        assert_eq!(light.hex.border_strong, 0xdee1e6);
+        assert_eq!(light.hex.border_focus, 0x0052ff);
+
+        let dark = DesignTokens::coinbase_dark();
+        assert!(dark.is_dark);
+        assert_eq!(dark.hex.surface_canvas, 0x0a0b0d);
+        assert_eq!(dark.hex.surface_panel, 0x16181c);
+        assert_eq!(dark.hex.surface_elevated, 0x16181c);
+        assert_eq!(dark.hex.surface_strong, 0x22252b);
+        assert_eq!(dark.hex.surface_user_bubble, 0x22252b);
+        assert_eq!(dark.hex.surface_code, 0x22252b);
+        assert_eq!(dark.hex.surface_sensitive, 0x0a0b0d);
+        assert_eq!(dark.hex.text_primary, 0xffffff);
+        assert_eq!(dark.hex.text_secondary, 0xa8acb3);
+        assert_eq!(dark.hex.text_muted, 0x7c828a);
+        assert_eq!(dark.hex.text_disabled, 0xa8acb3);
+        assert_eq!(dark.hex.text_inverse, 0xffffff);
+        assert_eq!(dark.hex.accent_primary, 0x0052ff);
+        assert_eq!(dark.hex.accent_active, 0x003ecc);
+        assert_eq!(dark.hex.accent_disabled, 0xa8b8cc);
+        assert_eq!(dark.hex.status_info, 0x0052ff);
+        assert_eq!(dark.hex.status_ok, 0x05b169);
+        assert_eq!(dark.hex.status_warn, 0xf4b000);
+        assert_eq!(dark.hex.status_danger, 0xcf202f);
+        assert_eq!(dark.hex.status_uncertain, 0x0a0b0d);
+        assert_eq!(dark.hex.border_subtle, 0x22252b);
+        assert_eq!(dark.hex.border_strong, 0x32363f);
+        assert_eq!(dark.hex.border_focus, 0x0052ff);
+
+        assert_eq!(RADIUS_PILL, 100.0);
+        assert_eq!(RADIUS_CARD_XL, 24.0);
+        assert_eq!(RADIUS_CARD_LG, 16.0);
+        assert_eq!(RADIUS_INPUT_MD, 12.0);
+        assert_eq!(QR_SURFACE_LIGHT_HEX, 0xffffff);
+        assert_eq!(QR_MODULE_DARK_HEX, 0x0a0b0d);
+
+        assert_eq!(DesignTokens::resolve(AppearanceMode::Light, gpui::WindowAppearance::Dark), light);
+        assert_eq!(DesignTokens::resolve(AppearanceMode::Dark, gpui::WindowAppearance::Light), dark);
+        assert_eq!(DesignTokens::resolve(AppearanceMode::System, gpui::WindowAppearance::Dark), dark);
+        assert_eq!(DesignTokens::resolve(AppearanceMode::System, gpui::WindowAppearance::Light), light);
+
+        // Zero-emoji invariant across all `crates/ui/src/` source files.
+        let ui_sources = [
+            ("lib.rs", include_str!("lib.rs")),
+            ("tokens.rs", include_str!("tokens.rs")),
+            ("input.rs", include_str!("input.rs")),
+            ("markdown.rs", include_str!("markdown.rs")),
+        ];
+        for (file, src) in ui_sources {
+            for (line_no, line) in src.lines().enumerate() {
+                for ch in line.chars() {
+                    let cp = ch as u32;
+                    assert!(
+                        !is_forbidden_ui_emoji_codepoint(cp),
+                        "forbidden emoji/pictogram U+{cp:04X} found in crates/ui/src/{file}:{}",
+                        line_no + 1
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn security_ux_forbids_session_approval_for_login_and_blog_publish() {
         assert!(!allows_session_approval("mcp__pao__browser_login"));
+        assert!(!allows_session_approval("mcp__pao__browser_resume"));
         assert!(!allows_session_approval("mcp__pao__blog_publish"));
         assert!(allows_session_approval("Bash"));
         assert!(allows_session_approval("Write"));
