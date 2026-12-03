@@ -11,7 +11,7 @@
 ## 2. 구성도
 
 ```
- iPhone / Mac client ──WS over Tailscale (WireGuard) + 기기 키 인증──┐
+ iOS / Android / Mac client ──PAO Relay (Noise IK + QR 기본) / Tailscale Direct (옵션)──┐
                                                                      │
 ┌──────────────────────────── apps/host (Tokio) ─────────────────────┴──┐
 │  Axum WS gateway ── Session hub (per-client cursor, replay)           │

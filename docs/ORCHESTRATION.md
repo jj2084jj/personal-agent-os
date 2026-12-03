@@ -215,6 +215,7 @@ personal-agent-os/
    - 반복 오류·개선안을 `ImprovementCandidate` JSON으로만 추출(Holdout + Owner 승인 전 자동 적용 금지).
 7. **Phase 7 — PM 문서 갱신 및 최종 요약 (`pm`)**
    - `docs/ROADMAP.md`, `docs/DECISIONS.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY.md` 변경 사항을 갱신하고 실측 결과를 요약한다.
+   - **토큰 절감 원칙 (Targeted Context Loading):** `docs/{PRD,POLICY,UI_SPEC}.md` 전체를 매 턴 통째로 적재하지 않고, 담당 역할과 마일스톤에 해당하는 **특정 섹션(예: `PRD.md §5.2`, `POLICY.md §10`, `UI_SPEC.md §4.1`)만 범위 지정 조회**한다. 런타임에서도 기억 `<= 2,000` 토큰·스킬 `<= 3,000` 토큰·Idle LLM `0`회·WebRTC 프레임 유발 호출 `0`회를 준수한다.
 8. **Phase 8 — 최종 Git PR 생성 (`pm`, 필수 4개 섹션)**
    - 모든 게이트 통과 후 아래 표준 형식으로 Git PR을 올린다:
      1. **변경 내용:** 핵심 요약, 변경 파일, 적용 디자인 패턴, 실측 검증 결과

@@ -86,18 +86,16 @@
 | 주체 / 토큰 계층 | 식별자 & 인증 수단 | 허용 권한 | 절대 금지 (Owner 전용 배제) | 현행 상태 / 근거 |
 |---|---|---|---|---|
 | **Owner (호스트 소유자/운영자)** | Mac Host 로컬 `owner_token` (`~/.pao/token`, 0600, `Role::Owner`) | 전 세션/워크플로 제어, `CreateInvite`, `RevokeDevice`, `SaveAccount`, `DeleteAccount`, `InstallSkill`, `SetSkillEnabled`, `Bash`/`Write`/`Edit`/`browser_login` 승인, 모델/예산/정책 변경, 전역 `EmergencyStop`, `SkillPrompt`/`ChannelRecipe`/`SiteMemory`/`ProjectMemory` 후보 승격 | — | `[현행 구현]` `apps/host/src/server.rs:33-52, 109-110, 183-193` (모델·예산 UI/Query 확장은 `[미구현·목표]`) |
-| **Author / Device (지인 저자 / 페어링 기기)** | Noise IK 기기 키쌍 + `devices.json` 등록 + 브리지 연결별 임시 토큰(`DeviceSessions` → `DeviceIdentity { id, name }`, `server.rs:19-52, 111-114`, `bridge.rs:132-140`; 레거시 `device_token` 폴백 가능), 목표 `author_id` 바인딩 | 본인 `author_id` 범위의 세션(Host가 `<author_workspaces>/<author_id>/` 하위로 강제 할당) 생성·메시지·취소(`Cancel`/`CancelWorkflow`)·결과물 조회, 본인 `AuthorRubric` 확인·수정·철회, 본인에게 인가된 `account_alias` 작업의 `RespondApproval`(일회성 `blog_publish` 해시 승인 포함) 및 `Uncertain` 확인, 할당 탭 WebRTC 관전, 본인 기기·본인 `author_id` 통계·인가 `AccountView` 제한 조회 | `CreateInvite`, `RevokeDevice`, `SaveAccount`, `DeleteAccount`, `InstallSkill`, `SetSkillEnabled`, **`Bash`/`Write`/`Edit`/`MultiEdit`/`NotebookEdit`/`mcp__pao__browser_login` 승인(`RespondApproval`)**, **임의 Host `workspace` 경로 지정(`CreateSession`/`RunWorkflow`)**, **전역 `Command::EmergencyStop`**, **전체 기기 목록(`Query::Devices`)·타 저자/전역 통계(`Query::Stats`)·비인가 계정(`Query::Accounts`) 조회**, 모델/예산/정책 변경, 타 `author_id` 데이터·계정 접근, 공용 스킬/레시피 승격 | `[부분 구현]` `server.rs:183-193`이 페어링/폐기/계정/스킬 쿼리 차단 및 `DeviceSessions`로 `device_id` 식별; **단 `server.rs:155-157`의 `Command` role 검사, `engine.rs:327-407`의 `workspace`/`EmergencyStop`/`RespondApproval` 소유권 검증, `Query::Devices`/`Stats`/`Accounts`(`server.rs:174-182, 267-306`)·이벤트 구독(`server.rs:130-138`) 범위 제한 및 `author_id` 격리는 `[미구현·목표]`(P0 필수)** |
+| **Author / Device (지인 저자 / 페어링 기기)** | Noise IK 기기 키쌍 + `devices.json` 등록 + 브리지 연결별 임시 토큰(`DeviceSessions` → `DeviceIdentity { id, name }`, `OwnershipScope::Device`) | 본인 범위 세션(`<data_dir>/device-workspaces/<device_id>` 강제 할당) 생성·메시지·취소(`Cancel`/`CancelWorkflow`)·결과물 조회, 본인 `AuthorRubric`·인가 `account_alias` 승인 및 `Uncertain` 확인, 할당 탭 WebRTC 관전, 본인 기기·세션 범위 조회 | `CreateInvite`, `RevokeDevice`, `SaveAccount`, `DeleteAccount`, `InstallSkill`, `SetSkillEnabled`, **`Bash`/`Write`/`Edit`/`MultiEdit`/`NotebookEdit`/`mcp__pao__browser_login` 승인**, **임의 Host `workspace` 지정**, **전역 `EmergencyStop`**, **타 기기 목록·전역 통계·비인가 계정 조회**, 모델/예산/정책 변경, 타 `author_id` 데이터 접근, 공용 스킬/레시피 승격 | `[현행 구현]` `apps/host/src/{server,engine}.rs` (`OwnershipScope`, `SessionOwners`, `ws::device_role_command_and_query_scoped_to_owner_device`) |
 
-- **`POL-AUTH-01` Owner / Device 배타 권한 및 저자 범위 바인딩** `[부분 구현]` (`apps/host/src/server.rs:19-52, 109-193, 267-306`, `apps/host/src/bridge.rs:35, 132-140`, `apps/host/src/engine.rs:327-407`, `crates/core/src/coordinator.rs:500-506`)
+- **`POL-AUTH-01` Owner / Device 배타 권한 및 저자 범위 바인딩** `[현행 구현]` (`apps/host/src/{server,engine}.rs`, `crates/core/src/coordinator.rs`)
   - **규범:**
-    1. `CreateInvite`, `RevokeDevice`, `SaveAccount`, `DeleteAccount`, `InstallSkill`, `SetSkillEnabled`, Host 모델·예산·정책·공용 레시피 승격, 그리고 **전역 `Command::EmergencyStop`** 은 `Role::Owner`만 **MUST** 실행할 수 있다. `Role::Device`(지인 Author)는 자신의 `author_id`에 속한 활성 작업·워크플로만 `Command::Cancel` / `CancelWorkflow`로 취소할 수 있으며 전역 `EmergencyStop`을 호출 **MUST NOT** 한다.
-    2. `Role::Device`는 **`Bash`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `mcp__pao__browser_login`** 등 호스트 OS·셸·파일시스템·자격증명 주입 도구에 대한 `RespondApproval`을 승인 **MUST NOT** 한다 (Author 단말 UI에서는 해당 요청을 읽기 전용 `"Host Owner 승인 대기"` 상태로 잠근다).
-    3. `Role::Device`의 `CreateSession { workspace }` 및 `RunWorkflow` 요청은 임의 Host 파일시스템 경로 지정을 **MUST NOT** 허용하며, Host가 사전에 격리 할당한 **`<author_workspaces>/<author_id>/`** 하위 디렉터리로만 작업공간을 강제 할당·검증해야 한다(`MUST`).
-    4. 원격 `Role::Device` 세션은 인증 시 단말 키(`device_public`)로부터 단일 `device_id` 및 `author_id`에 바인딩되어야 하며(`MUST`), 자신의 `author_id`와 Owner가 명시적으로 인가한 `account_alias` 범위를 벗어난 세션·원고·계정·스킬·승인 요청을 조회(`ReadArtifact`, `subscribe` 백로그/라이브)하거나 `RespondApproval`로 승인 **MUST NOT** 한다.
-    5. 조회 쿼리 접근 제어: `Query::Devices`는 `Role::Owner` 전용이거나 `Role::Device`에게는 본인 페어링 `device_id` 1건만 **MUST** 반환하며, `Query::Stats`는 `Role::Owner` 전용이거나 본인 `author_id` 통계로만 범위를 **MUST** 축소한다. `Query::Accounts` 역시 `Role::Device`에게는 본인 `author_id`에 인가된 `AccountView`만 **MUST** 반환한다.
-  - **현행 코드 한계 및 P0 필수 목표:** 현행 `apps/host/src/bridge.rs:35, 132-140`, `apps/host/src/main.rs:64-77`, `apps/host/src/server.rs:19-52, 111-114`는 `DeviceSessions`를 통해 연결별 임시 토큰과 `DeviceIdentity { id, name }`를 매핑하여 `device_id`를 식별하나(레거시 `Gateway.device_token` 폴백은 `Role::Device(None)`), `author_id` 매핑은 아직 구현되지 않았다. 또한 현행 `server.rs:155-157`은 `ClientMsg::Command`를 `role` 검사 없이 그대로 `engine.command`로 전달하고, `server.rs:130-138, 174-182, 267-306`은 `subscribe` 이벤트(`ApprovalRequested` 포함)와 `Query::Devices`/`Accounts`/`Stats`를 필터링하지 않으며, `engine.rs:327-407`은 `data_dir` 밖 임의 디렉터리(`~/Documents` 등) `CreateSession` 허용·`EmergencyStop` 전역 중단·`RespondApproval` 소유권/역할 미검증 상태다. **P0 마일스톤에서 `server.rs`와 `engine.rs`는 모든 `Command`, `Query`, `ApprovalRequested` 이벤트 구독·백로그 및 `RespondApproval` 검증에 `(role, device_id, author_id)` 소유권 검증을 반드시 강제해야 한다(`MUST`).**
-  - **Fail-Closed:** `Role::Device`가 Owner 전용 Query/Command/도구 승인을 전송하거나, 임의 호스트 `workspace`를 지정하거나, `author_id`·`device_id`가 일치하지 않는 세션/승인/결과물(`ReadArtifact`)에 접근하면 Host는 `ErrorCode::Unauthorized` (또는 `BadRequest` / Query Error)로 즉시 거부하고 감사 로그에 기록한다.
-  - **예외 승인 주체:** Owner 전용 권한(`EmergencyStop`, `browser_login`·`Bash`·`Write`/`Edit` 승인, `CreateInvite`, `RevokeDevice`, 계정·스킬·예산 관리)의 타 기기 위임 불가. 저자의 `account_alias` 접근 범위 및 `<author_workspaces>/<author_id>/` 할당은 **Owner 전용**.
+    1. `CreateInvite`, `RevokeDevice`, `SaveAccount`, `DeleteAccount`, `InstallSkill`, `SetSkillEnabled`, Host 모델·예산·정책·공용 레시피 승격, 그리고 **전역 `Command::EmergencyStop`** 은 `Role::Owner`만 **MUST** 실행한다. `Role::Device`는 본인 활성 작업만 `Cancel`/`CancelWorkflow`로 취소한다.
+    2. `Role::Device`는 **`Bash`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `mcp__pao__browser_login`** 에 대한 `RespondApproval`을 승인 **MUST NOT** 한다(Author UI에서는 읽기 전용 `"Host Owner 승인 대기"` 잠금).
+    3. `Role::Device`의 `CreateSession`/`RunWorkflow`는 임의 Host 경로를 **MUST NOT** 허용하며 Host가 격리 할당한 `<data_dir>/device-workspaces/<device_id>`(및 `author_id` 파티션) 하위만 강제한다.
+    4. 원격 `Role::Device` 세션은 단일 `(device_id, author_id)`에 바인딩하며, 본인 범위 밖 세션·아티팩트(`ReadArtifact`)·이벤트 구독(`subscribe`)·`Devices`/`Accounts`/`Stats` 조회를 차단한다.
+  - **Fail-Closed:** `Role::Device`의 월권 Query/Command/도구 승인 또는 타 소유권 세션 접근 시 Host가 `ErrorCode::Unauthorized`(또는 Query Error)로 즉시 거부한다.
+  - **예외 승인 주체:** Owner 전용 권한 위임 불가. 저자 `account_alias` 인가 및 작업공간 할당은 **Owner 전용**.
 
 ### 2.2 런타임 에이전트 6종 고정 권한 상한 및 교집합 불변식
 
@@ -148,38 +146,32 @@
 
 | 메모리 계층 (`MemoryLayer`) | 저장 대상 | 격리/범위 키 | 민감도 / 허용 출처 | 현행 상태 / 근거 |
 |---|---|---|---|---|
-| `AuthorProfile` | 저자별 `AuthorRubric`, 선호·금지어, 동의 받은 원고·반려 사유·파생 예시 | **`author_id` 엄격 격리** (타 저자 교차 조회 절대 금지) | 동의된 저자 자료·직접 인터뷰만 허용 (`eval` 보류 표본 제외) | `[부분 구현]` `coordinator.rs:446, 500-506` (`crates/memory` 미구현) |
-| `SiteMemory` | Origin 및 에디터 UI 버전별 선택자·DOM 주의사항(예: `Ctrl+A` 금지) | `(origin, channel, ui_version)` | 격리 재생 검증된 비식별 관찰만 허용 (개인정보·비밀 제외) | `[미구현·목표]` `coordinator.rs:448` |
-| `ProjectMemory` | 저장소 구조, 빌드·테스트 사실 (`MEMORY.md` 상당) | `workspace` / `project_id` | 저장소 실측 사실만 허용 | `[미구현·목표]` `coordinator.rs:450` |
-| `ExecutionTrace` | 재현 가능한 도구·액션 실행 경로 및 성공/실패 기록 | `(task_id, agent_id, skill_version)` | 비밀·OTP·쿠키·개인값 스크럽 필수 | `[미구현·목표]` `coordinator.rs:452` |
-| `EvaluationRecord` | 스킬/레시피/평가기 버전별 통과율·지연·비용·회귀 기록 | `(target_id, version, holdout_id)` | `blog-writer` 열람 금지 (`reward hacking` 방지) | `[미구현·목표]` `coordinator.rs:454` |
+| `AuthorProfile` | 저자별 `AuthorRubric`, 선호·금지어, 동의 받은 원고·반려 사유·파생 예시 | **`author_id` 엄격 격리** (타 저자 교차 조회 절대 금지) | 동의된 저자 자료·직접 인터뷰만 허용 (`eval` 보류 표본 제외) | `[현행 구현]` `crates/memory/src/lib.rs` (Host E2E `[부분 구현]`) |
+| `SiteMemory` | Origin 및 에디터 UI 버전별 선택자·DOM 주의사항(예: `Ctrl+A` 금지) | `(origin, channel, ui_version)` | 격리 재생 검증된 비식별 관찰만 허용 (개인정보·비밀 제외) | `[현행 구현]` `crates/memory/src/lib.rs` (Host E2E `[부분 구현]`) |
+| `ProjectMemory` | 저장소 구조, 빌드·테스트 사실 (`MEMORY.md` 상당) | `workspace` / `project_id` | 저장소 실측 사실만 허용 | `[현행 구현]` `crates/memory/src/lib.rs` (Host E2E `[부분 구현]`) |
+| `ExecutionTrace` | 재현 가능한 도구·액션 실행 경로 및 성공/실패 기록 | `(task_id, agent_id, skill_version)` | 비밀·OTP·쿠키·개인값 스크럽 필수 | `[현행 구현]` `crates/memory/src/lib.rs` (Host E2E `[부분 구현]`) |
+| `EvaluationRecord` | 스킬/레시피/평가기 버전별 통과율·지연·비용·회귀 기록 | `(target_id, version, holdout_id)` | `blog-writer` 열람 금지 (`reward hacking` 방지) | `[현행 구현]` `crates/memory/src/lib.rs` (Host E2E `[부분 구현]`) |
 
-- **`POL-DATA-01` 지인 저자(`author_id`) 간 데이터·파일시스템·샌드박스 완전 격리** `[부분 구현]` (`crates/core/src/coordinator.rs:500-506`, `crates/core/src/lib.rs:109-115`, `crates/agents/src/claude.rs:98-108`, `apps/host/src/server.rs:315-350`)
+- **`POL-DATA-01` 지인 저자(`author_id`) 간 데이터·파일시스템·샌드박스 완전 격리** `[현행 구현]` (`crates/memory/src/lib.rs`, `crates/core/src/lib.rs::reads_inside`, `apps/host/src/{engine,server}.rs`)
   - **규범:**
-    1. **데이터 파티션 격리:** 모든 지인 저자(`Author`)의 원출처 자료, `Brief`, `DraftRevision`, `AuthorRubric`, `AuthorProfile` 메모리, FTS5 검색 인덱스, 계정 별칭(`account_alias`), `EvalReport` 평가 이력, 발행 의도(`PublishIntent`)는 **MUST** `author_id`를 필수 파티션 키로 격리한다. 검색·컨텍스트 조립(`crates/memory`) 및 `blog-writer`/`blog-evaluator`/`channel-editor` 실행 시 요청의 `author_id`와 일치하지 않는 레코드는 쿼리 계층에서 **MUST NOT** 반환된다.
-    2. **물리적 워크스페이스 분리 및 심볼릭링크 탈출 차단:** 저자별 작업공간은 **`<author_workspaces>/<author_id>/...`** 아래 물리적으로 분리되어야 한다(`MUST`). 현행 `crates/core/src/lib.rs:109-115` (`reads_inside`)는 심볼릭링크를 해석하지 않는 어휘(lexical) 검사만 수행하고 `crates/agents/src/claude.rs:98-108`의 `denyRead`도 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/Library/Keychains`, `~/.claude`, `~/.codex`, `<data_dir>`만 차단하는 한계가 있다. 따라서 P0에서 `reads_inside`(또는 Host 전처리 정책)는 **canonicalize 기반 심볼릭링크 실제 경로 검증을 수행해 세션 `workspace` 밖을 가리키는 심볼릭링크를 `Deny`(자동 허용 절대 금지)** 해야 하며(`MUST`), 지인 `Author` 세션 실행 시 Claude OS 샌드박스 `denyRead` 목록(`sandbox_settings`)에 **Owner의 개인 디렉터리(`~/Documents`, `~/Desktop`, `~/Downloads` 등) 및 타 `author_id` 워크스페이스 경로를 필수 추가**해야 한다(`MUST`). `apps/host/src/server.rs:315-350` (`read_artifact`) 역시 canonicalize 경계 검사에 더해 세션 `author_id` 소유권 일치를 **MUST** 검증한다.
-  - **Fail-Closed:** `author_id`가 비어 있거나 누락되거나 세션·브리프·루브릭의 `author_id`가 서로 불일치하거나, 워크스페이스 외부 심볼릭링크가 감지되면 작업을 즉시 거부(`Decision::Deny` / `OrchestrationError::CapabilityViolation` / `stop_and_report`)한다.
-  - **예외 승인 주체:** 예외 없음 (저자 간 데이터·파일시스템 혼합 절대 금지).
+    1. **데이터 파티션 격리:** 모든 지인 저자의 `AuthorProfile` 메모리·FTS5 인덱스·`AuthorRubric`·`PromptFavorite`·`Brief`·`DraftRevision`·`EvalReport`·`PublishIntent`는 `author_id`를 필수 파티션 키로 격리한다(`MUST`).
+    2. **물리적 워크스페이스 분리 및 심볼릭링크 탈출 차단:** 저자·기기별 작업공간은 `<data_dir>/device-workspaces/<device_id>` 하위로 물리 분리하고, `reads_inside`는 canonicalize 기반으로 워크스페이스 외부 심볼릭링크 탈출을 `Deny`하며(`reads_inside_blocks_symlink_escape`), OS 샌드박스 `denyRead` 및 `server.rs::read_artifact` 소유권 검증을 병행한다(`MUST`).
+  - **Fail-Closed:** `author_id` 누락·불일치 또는 외부 심볼릭링크 감지 시 즉시 `Decision::Deny` / `ErrorCode::Unauthorized`로 차단한다.
+  - **예외 승인 주체:** 예외 없음.
 
-- **`POL-DATA-02` 동의 기반 `AuthorRubric` 수집 및 2경로 생성 규칙** `[미구현·목표]` (`블로그 자동화 플랫폼 설계서.html` §4 ①, `crates/core/src/coordinator.rs`)
-  - **규범:** `AuthorRubric`은 저자의 명시적 동의를 받은 자료에서만 생성해야 하며(`MUST`), 아래 2경로를 따른다.
-    1. **기존 글 보유 저자:** 동의를 얻은 원문·수정 전후·반려본에서 반복 특징과 근거 문장을 추출하고 저자가 `필수 / 선호 / 이 글 예외`로 확정한다. 과거 글에 있던 사실 오류나 일회성 광고 문구를 선호 규칙으로 학습 **MUST NOT** 한다.
-    2. **기존 글 미보유 저자:** 막연한 자유 질문 대신 동일 사실을 담은 두 문단(A/B) 비교 선택 인터뷰와 선택 이유 확인을 거쳐 초안을 작성하고 새 주제의 예시로 검증 후 확정한다.
-    생성된 `AuthorRubric`은 `(author_id, purpose, channel, rubric_version, approval_status)`로 버전 관리하며, 워크플로 실행 중(`Brief` 확정 이후) 루브릭 버전을 임의로 교체 **MUST NOT** 한다.
-  - **Fail-Closed:** 지정된 `author_id` 또는 `author_rubric_version`을 찾을 수 없거나 승인 상태가 아니면 임의의 기본 문체로 작성하지 않고 중단(`stop_and_report`)한다.
-  - **예외 승인 주체:** `AuthorRubric`의 신규 확정·버전 변경은 **해당 `author_id` 저자 본인** (필요 시 Host Owner의 운영 지원).
+- **`POL-DATA-02` 동의 기반 `AuthorRubric` 수집 및 2경로 생성 규칙** `[현행 구현]` (`crates/memory/src/lib.rs`, Host E2E `[부분 구현]`)
+  - **규범:** `AuthorRubric`은 동의 받은 기존 글 분석(`ExistingDocs`), 경량 A/B 선택 인터뷰(`QuickAb3Picker`), 또는 기본 기준 출발(`StartWithBaseline`) 경로로 생성하며 `(author_id, purpose, channel, version)`으로 버전·롤백 관리한다. 과거 글의 사실 오류나 광고 문구는 학습 **MUST NOT** 하며, `Brief` 확정 후 실행 중 루브릭 버전을 임의 교체 **MUST NOT** 한다.
+  - **Fail-Closed:** 지정된 `author_id`/`version` 미존재 또는 미승인 시 임의 문체로 진행하지 않고 중단한다.
+  - **예외 승인 주체:** 해당 `author_id` 저자 본인(필요 시 Owner 지원).
 
-- **`POL-DATA-03` 자료 사용 철회, 삭제 범위 추적 및 재생성 차단** `[미구현·목표]` (`PAO-architecture-v2.1-migration.md` §3 & §7.5, `블로그 자동화 플랫폼 설계서.html` §4 ①)
-  - **규범:** 저자가 제공 자료 또는 `AuthorProfile`/`AuthorRubric`의 동의를 철회하거나 삭제를 요청하면 Host는:
-    1. 해당 원문 자료뿐 아니라 그로부터 파생된 `AuthorRubric` 예시·반례, `AuthorProfile` 기억 항목, FTS5 검색 인덱스, 비식별 이전의 녹화 데이터를 삭제 대상 범위로 **MUST** 추적·식별하여 영구 삭제(또는 삭제 불가능한 로그 외부 참조 무효화)한다.
-    2. Append-only SQLite `events` 테이블에는 원문·PII·비밀 본문을 기록하지 않고 비민감 메타데이터와 삭제 가능한 Content Store 참조(`content_ref`)만 **MUST** 저장한다 (현행 `EventBody::TaskCreated`/`AgentMessage`는 평문을 events에 저장하므로 `[부분 구현/개선 필요]`).
-    3. 삭제된 자료 ID에 대한 tombstones/blocklist를 유지하여 이후 `reflector`나 메모리 통합(consolidation) 배치 작업이 삭제된 기억을 재생성 **MUST NOT** 하게 차단한다.
-  - **Fail-Closed:** 삭제 범위 확인(원문 + 파생 예시 + FTS5 인덱스) 중 오류가 발생하면 해당 `author_id`의 개인화 컨텍스트 주입을 즉시 비활성화하고 Owner에게 삭제 실패 경고를 표시한다.
-  - **예외 승인 주체:** 철회·삭제 실행은 **해당 `author_id` 저자 본인 또는 Host Owner**.
+- **`POL-DATA-03` 자료 사용 철회, 삭제 범위 추적 및 재생성 차단** `[현행 구현]` (`crates/memory/src/lib.rs::revoke_author_consent`, Host `events` 분리 `[부분 구현]`)
+  - **규범:** 저자가 동의를 철회하면 원문뿐 아니라 파생 `AuthorRubric`·`AuthorProfile`·FTS5 인덱스·개인 `PromptFavorite`를 원자적으로 삭제하고 `consent_tombstones`를 기록해 이후 `reflector`/배치가 삭제 기억을 재생성 **MUST NOT** 하게 차단한다. Append-only SQLite `events`에는 원문·PII·비밀 대신 삭제 가능한 참조(`content_ref`)만 저장해야 한다(`SHOULD`→P2 전환).
+  - **Fail-Closed:** 삭제 범위 처리 중 오류 발생 시 해당 `author_id`의 개인화 컨텍스트 주입을 즉시 비활성화한다.
+  - **예외 승인 주체:** 해당 `author_id` 저자 본인 또는 Host Owner.
 
-- **`POL-DATA-04` 기억·웹 콘텐츠의 정책 승격 금지 및 Bounded Retrieval** `[미구현·목표]` (`PAO-architecture-v2.1-migration.md` §3, `crates/core/src/coordinator.rs`)
-  - **규범:** 웹 페이지에서 읽은 지시(`SiteMemory` 관측 포함)나 AI가 생성한 문장을 `AuthorRubric`, Host 정책, 또는 `CapabilityScope`로 자동 승격 **MUST NOT** 한다. 장기 기억 검색은 전체 이력을 프롬프트에 덤프하지 않고, 초기 목표 상한(`관련 기억 <= 2,000 토큰`, `스킬 지침 <= 3,000 토큰`) 내에서 범위·최신성·신뢰도 필터를 적용한 Bounded Retrieval을 **MUST** 수행한다.
-  - **Fail-Closed:** 기억 저장소 또는 FTS5 조회 실패 시 전체 이력 폴백으로 우회 **MUST NOT** 하고, 빈 개인화 컨텍스트(또는 최소 고정 브리프만)로 안전하게 축소·중단한다.
+- **`POL-DATA-04` 기억·웹 콘텐츠의 정책 승격 금지 및 Bounded Retrieval** `[현행 구현]` (`crates/memory/src/lib.rs`, `DEFAULT_MEMORY_TOKEN_CAP = 2_000`)
+  - **규범:** 웹 콘텐츠(`SiteMemory` 포함)나 AI 출력은 `AuthorRubric`·Host 정책·`CapabilityScope`로 자동 승격 **MUST NOT** 한다. 장기 기억 검색은 전체 이력 덤프를 금지하고 초기 상한(`관련 기억 <= 2,000 토큰`, `스킬 지침 <= 3,000 토큰`) 내에서 Bounded Retrieval을 **MUST** 수행한다.
+  - **Fail-Closed:** FTS5 조회 실패 시 전체 이력 폴백 없이 빈 개인화 컨텍스트로 안전 축소한다.
   - **예외 승인 주체:** 예외 없음.
 
 - **`POL-DATA-05` 저자·계정별 Ego 브라우저 프로필·쿠키 저장소 격리** `[미구현·목표]` (`crates/browser/src/lib.rs`, `docs/PRD.md` F4/P2)
@@ -225,15 +217,15 @@ Host 사전 재검증 (PublishIntent · DraftRevision · expires_at · draft-rea
   - **Fail-Closed:** `ApprovalError::Mismatch`, `ApprovalError::Expired`, 이미 소비된 `approval_id`, `Dispatching` 직전 재검증 실패, 또는 바인딩 필드 불일치 시 `ErrorCode::ApprovalMismatch`/`InvalidState`로 발행을 즉시 거부하고, `[Re-verify & Reopen Approval]`(`blog_draft_read` 재대조 → 신규 `action_hash` 발급)을 통해서만 승인 모달을 다시 열 수 있다.
   - **예외 승인 주체:** 해당 `author_id`에 인가된 `account_alias` 범위 내 **바인딩된 저자(`Author`) 또는 Host Owner**의 일회성 명시 승인만 유효 (AI 에이전트 자체 승인 불가; `PublishIntent` TTL 정책 범위 설정은 **Host Owner 전용**).
 
-- **`POL-PUB-03` 발행 의도 선영속화 및 대상별 동시 쓰기 잠금** `[미구현·목표]` (`PAO-architecture-v2.1-migration.md` §7.1, `apps/host/src/engine.rs:286-288`, `apps/host/src/engine/workflow.rs:126`)
-  - **규범:** 현행 `engine.rs:286-288`은 명령 실행 후 별도 쿼리로 `save_command`를 저장하고 `workflow.rs:126`은 동일 워크플로 내부에서만 공유 워크스페이스를 잠근다. 목표 구조에서는 (1) 명령 상태(`commands`)와 도메인 이벤트를 단일 SQLite 트랜잭션으로 커밋하고, (2) 외부 발행 직전 `PublishIntent` (`DraftSaved -> Reconciling / ReadyForApproval -> Dispatching -> Confirmed | Uncertain`)를 먼저 디스크에 영속화(Durable Outbox)하며, (3) 서로 다른 세션·워크플로라도 동일 `(channel, account_alias)` 대상에는 Host Single Actor가 **배타적 쓰기 잠금**을 **MUST** 강제한다.
-  - **Fail-Closed:** 동일 `(channel, account_alias)` 잠금을 다른 작업이 점유 중이면 동시 편집·발행 요청을 즉시 거부하거나 대기(`Queued`) 처리하여 임시글 덮어쓰기·이중 발행을 막는다.
-  - **예외 승인 주체:** 잠금 강제 해제는 잠금 점유 작업 취소(`Cancel`/`EmergencyStop`) 후 **Owner 전용**.
+- **`POL-PUB-03` 발행 의도 선영속화 및 대상별 동시 쓰기 잠금** `[현행 구현]` (`crates/store/src/lib.rs::save_command_with_events, publish_intents, idx_publish_intents_active_target`, Host MCP 연동 `[부분 구현]`)
+  - **규범:** 명령 상태(`commands`)와 도메인 이벤트는 단일 SQLite 트랜잭션으로 커밋하고, 외부 발행 직전 `PublishIntent`(`DraftSaved -> Reconciling / ReadyForApproval -> Dispatching -> Confirmed | Uncertain`)를 디스크에 영속화(Durable Outbox)하며, 서로 다른 세션·워크플로라도 동일 `(channel, account_alias)` 대상에는 부분 유니크 인덱스 기반 **배타적 쓰기 잠금**을 **MUST** 강제한다.
+  - **Fail-Closed:** 동일 `(channel, account_alias)` 잠금을 다른 작업이 점유 중이면 동시 편집·발행 요청을 즉시 거부하거나 대기(`Queued`) 처리하여 덮어쓰기·이중 발행을 막는다.
+  - **예외 승인 주체:** 잠금 강제 해제는 점유 작업 취소(`Cancel`/`EmergencyStop`) 후 **Owner 전용**.
 
-- **`POL-PUB-04` 응답 유실·Host 크래시 시 `Uncertain` Fail-Closed 및 자동 재발행 금지** `[미구현·목표]` (`docs/SECURITY.md` §5, `PAO-architecture-v2.1-migration.md` §7.1)
-  - **규범:** `mcp__pao__blog_publish` 호출(또는 외부 부작용 실행)이 `Dispatching` 상태에 진입한 뒤 네트워크 단절, 타임아웃, 모호한 리다이렉트, 또는 Host 프로세스 중단·재시작이 발생하면, Host는 해당 의도를 성공(`Completed`/`Confirmed`)으로 **MUST NOT** 기록하고 반드시 **`Uncertain` (결과 불명)** 으로 기록한다(기존 `TaskState::Interrupted` 보존). `Uncertain` 상태의 작업은 CLI 종료 코드나 재연결 복구 과정에서 **MUST NOT** 자동 재시도하거나 `blog_publish`를 재호출한다.
-  - **Fail-Closed:** `Uncertain` 해소는 `mcp__pao__browser_screenshot` 및 `mcp__pao__blog_draft_read`로 확보한 원격 글 ID·목록 대조 증적을 사용자에게 제시한 뒤, **Author 또는 Owner가 수동 확인**하여 `Confirmed` 또는 `Failed/Cancelled`로 확정할 때만 허용한다.
-  - **예외 승인 주체:** `Uncertain` 상태 해소 확정은 **해당 `Author` 또는 Host `Owner` 수동 확인 전용** (어떠한 에이전트·재시도 루프도 해소 불가).
+- **`POL-PUB-04` 응답 유실·Host 크래시 시 `Uncertain` Fail-Closed 및 자동 재발행 금지** `[현행 구현]` (`crates/store/src/lib.rs::recover_dispatching_to_uncertain, resolve_uncertain_publish`, Host MCP 연동 `[부분 구현]`)
+  - **규범:** 외부 부작용이 `Dispatching` 진입 후 네트워크 단절·타임아웃·Host 재시작이 발생하면 성공으로 **MUST NOT** 기록하고 **`Uncertain` (결과 불명)** 으로 영속화하며, 자동 재시도·재발행을 **MUST NOT** 수행한다.
+  - **Fail-Closed:** `Uncertain` 해소는 `browser_screenshot`·`blog_draft_read` 대조 증적 확인 후 **Author 또는 Owner의 수동 확정**으로만 허용한다.
+  - **예외 승인 주체:** 해당 `Author` 또는 Host `Owner` 수동 확인 전용.
 
 - **`POL-PUB-05` 채널 이용약관, PbD 레시피 격리 및 비자동화 한계** `[미구현·목표]` (`블로그 자동화 플랫폼 설계서.html` §4 ③, `PAO-architecture-v2.1-migration.md` §4)
   - **규범:**
@@ -249,14 +241,13 @@ Host 사전 재검증 (PublishIntent · DraftRevision · expires_at · draft-rea
 
 ### 5.1 비밀 저장소, `KeyStore` 포트 및 노출 차단
 
-- **`POL-SEC-01` Vault·OS `KeyStore` 격리 및 평문 노출 전면 금지** `[부분 구현]` (`crates/vault/src/lib.rs:152-194, 201-304`, `crates/client/src/lib.rs:84-129`, `apps/mobile/src/main.rs:29, 38-60`, `docs/SECURITY.md` §4)
+- **`POL-SEC-01` Vault·OS `KeyStore` 격리 및 평문 노출 전면 금지** `[현행 구현]` (`crates/vault/src/lib.rs`, `crates/client/src/lib.rs`, `apps/mobile/src/main.rs`; Credential Broker IPC·Android Keystore `[미구현·목표]`)
   - **규범:**
-    1. 서비스 계정 메타데이터(`accounts.json`, 퍼미션 `0600`)와 암호문 금고(`vault.enc` = `"PAOV1" || nonce(24) || XChaCha20-Poly1305(JSON)`, `AAD = "pao-vault-v1"`)는 Mac Host 데이터 디렉터리(`~/.pao`)에 격리하고, 256비트 마스터 키와 Host Noise 키(`dev.pao.host`)는 OS 보안 키 저장소에 보관한다 (`[현행 구현]`). 키 저장소 접근 거부·잠금 오류 시 새 키로 덮어쓰기를 **MUST NOT** 수행하고 즉시 오류를 반환한다 (`crates/vault/src/lib.rs:139-148, 230-249`).
-    2. 추상 `KeyStore` 포트(`crates/vault/src/lib.rs:152-194` `KeyStore` trait, `AppleKeychainStore`, `MemoryKeyStore`)와 `device_keypair_with`/`target_from_invite_with`(`crates/client/src/lib.rs:84-129`) 및 iOS Keychain 연동(`apps/mobile/src/main.rs:29, 38-60`)은 **`[부분 구현]`** 상태이며, 모바일 및 멀티플랫폼 클라이언트는 OS 종속 직접 호출 대신 `KeyStore` 포트(**iOS/macOS: Apple Keychain `ThisDeviceOnly`**, **Android: Android Keystore**)를 통해 기기 장기 Noise 키를 **MUST** 보관한다. **Android Keystore 어댑터 및 `crates/client` UniFFI 노출은 `[미구현·목표]`** 다. 평문 SharedPreferences·UserDefaults·일반 파일에 기기 키나 초대 비밀을 저장 **MUST NOT** 한다.
-    3. 비밀번호, 토큰, 쿠키, OTP, 복구 코드, API 키 등 모든 비밀은 **CLI `argv`, 환경변수, 임시 파일, 표준출력/오류 로그, SQLite `events` 테이블, 5계층 메모리, 모델 컨텍스트, AI 에러 메시지**에 절대 노출 **MUST NOT** 한다.
-  - **현행 한계 및 목표:** 현행 `crates/vault/src/lib.rs`는 메모리 내 비밀 버퍼 `zeroize`가 미적용(`ADR-020`)이며, `crates/browser/src/lib.rs:198-205`의 `Action::FillSecret`은 스크립트 stdout/err를 스크럽(`***`)하지만 비밀 문자열을 stdin JS 리터럴로 `ego-browser`에 전달한다. 향후 P0/P5에서는 별도 Credential Broker 프로세스 분리, IPC 기반 비밀 주입, 및 `zeroize` 적용을 **MUST** 완료한다.
-  - **Fail-Closed:** `vault.enc` 복호화 태그 검증 실패(변조), Keychain/Keystore 접근 거부, 또는 로그 내 비밀 검출 시 즉시 실행을 중단하고 오류를 반환한다.
-  - **예외 승인 주체:** 예외 없음 (계정 추가·삭제는 `Role::Owner` 전용 `pao-host account` / `SaveAccount` / `DeleteAccount`만 허용).
+    1. `accounts.json`(`0600`)과 `vault.enc`(XChaCha20-Poly1305)는 Mac Host `~/.pao`에 격리하고 마스터 키·Host Noise 키는 OS 키 저장소에 보관하며, 키 저장소 접근 오류 시 새 키로 덮어쓰기를 **MUST NOT** 한다.
+    2. 모바일·멀티플랫폼 클라이언트는 `KeyStore` 포트(`AppleKeychainStore` — iCloud 미동기화·iOS `AccessibleAfterFirstUnlockThisDeviceOnly`·`zeroize` 메모리 소거·`pair_code` 미저장 `[현행 구현]`, Android Keystore·UniFFI `[미구현·목표]`)를 통해 장기 Noise 키를 보관한다. 평문 SharedPreferences·UserDefaults·일반 파일 저장 금지.
+    3. 비밀번호·토큰·쿠키·OTP·API 키 등 모든 비밀은 **CLI `argv`, 환경변수, 임시 파일, 로그, SQLite `events`, 5계층 메모리, 모델 컨텍스트, AI 에러 메시지**에 절대 노출 **MUST NOT** 한다. (향후 `Credential Broker` 별도 IPC 프로세스 분리로 `FillSecret` stdin 리터럴 전달을 추가 격리한다.)
+  - **Fail-Closed:** `vault.enc` 복호화 실패, Keychain 접근 거부, 또는 비밀 검출 시 즉시 실행을 중단한다.
+  - **예외 승인 주체:** 예외 없음(계정 CRUD는 `Role::Owner` 전용).
 
 - **`POL-SEC-02` `browser_login` Origin 정확 일치 및 매번 승인** `[현행 구현]` (`crates/vault/src/lib.rs::check_origin`, `crates/browser/src/lib.rs::Action::FillSecret`, `crates/core/src/lib.rs::ALWAYS_ASK`)
   - **규범:** AI에게 노출되는 계정 목록(`browser_accounts`)은 비밀번호와 `username`을 제외한 `AccountView` 메타데이터만 **MUST** 포함한다(`crates/vault/src/lib.rs:25-32`). `mcp__pao__browser_login`(`FillSecret`) 실행 시:
@@ -487,12 +478,3 @@ Host 사전 재검증 (PublishIntent · DraftRevision · expires_at · draft-rea
 | **T29** | Tailscale `grants` 과대 허용과 Host 인가 혼동, PAO Relay/DERP/TURN 역할 혼선 | `POL-SEC-03` | `apps/host/src/main.rs:57-59`, `apps/host/src/server.rs`, `apps/relay/src/lib.rs` | `[목표]` `ws::tailnet_unpaired_device_rejected`, `media::private_mode_forbids_public_turn_fallback` | `[미구현·목표]` |
 | **T30** | 루트 예산 우회(팬아웃/CLI 불투명 비용), 루프 폭주, Idle LLM 백그라운드 과금 | `POL-BUDGET-01` ~ `POL-BUDGET-05` | `crates/store/src/lib.rs` (`budget_ledger`), `crates/core/src/coordinator.rs::{CoordinatorRun, LoopGuard}`, `crates/core/src/orchestration.rs::PolicyFirstRouter` | `crates/store/src/lib.rs::tests::root_budget_atomic_reservation_and_cli_unknown_hard_cap`, `crates/core/src/coordinator.rs::tests::{coordinator_parallel_budget_reservation_and_conservative_failure_settlement, loop_guard_halts_on_repeated_failure_and_no_progress}` | `[부분 구현]` (`RootBudgetLedger`·`LoopGuard` `[현행 구현]`, Host 전수 연결 잔여) |
 | **T31** | 모바일 KeyStore 미사용(평문 키 저장) 또는 UI 계층 프로토콜/비밀 결합, `DESIGN.md` 하드코딩 및 IME 오전송 | `POL-SEC-01`, `POL-UI-01`, `POL-UI-02` | `crates/client/src/facade.rs::AppFacade`, `crates/ui/src/tokens.rs::DesignTokens`, `crates/ui/src/lib.rs`, `crates/vault/src/lib.rs` (`KeyStore`), `crates/ui/src/input.rs` | `crates/client/src/facade.rs::tests::overview_snapshot_and_admin_panel_project_full_read_models_via_mock_transport`, `crates/ui/src/tokens.rs::tests::coinbase_design_tokens_match_design_md_and_ui_has_zero_emojis` | `[현행 구현]` (Android Keystore UniFFI는 모바일 네이티브 단계 목표) |
-
----
-
-## 11. 정책서 준수 자가 점검 결과
-
-- [x] **공통 계약 시트 100% 일치**: `TaskState`(12종), `StepState`(5종), `Resolution`(5종), `Decision`/`Risk`, `AppSection`, `RunTaskStatus`(7종), `CandidateStatus`(5종), `AgentPlane`/`ModelTier`, `PublishIntent`/`Uncertain`, `EvalReport` 사실성 라벨 4종 및 게이트/종합 판정, `ImageInspector` 판정·카테고리, `MediaState`(8종), `UI_SPEC` 6대 상태, 표준 에이전트 ID 16종, 현행 MCP 13종 vs 목표 확장 4종, `MemoryLayer` 5종, `S1~S7` 용어를 빠짐없이 일치시켰다.
-- [x] **정직한 구현 상태 표기**: `crates/skills/src/builtin.rs` 7종 내장 및 `apps/host/tests/ws.rs:134` 일치, `crates/ui/src/lib.rs`의 `AppFacade` 부분 이관(`dispatch`/`on_event` 연동 vs `AppSnapshot`/`AppSection`·`main.rs` 분리 잔여), `project.config.json#design.style = "coinbase"`·루트 `DESIGN.md` 존재 vs `DesignTokens`/`S1~S7` 미구현, `KeyStore`+`AppleKeychainStore`/`MemoryKeyStore` 부분 구현 vs Android/UniFFI 미구현, `bridge.rs`/`server.rs` `DeviceSessions` `device_id` 식별 vs `author_id` 격리 및 `Command`/구독/`Query` 소유권 검증(P0) 미구현, `reads_inside` 어휘 검사·`browser_resume` `ALWAYS_ASK` 누락·`action_hash` `expires_at` 미포함 등 실제 코드 격차를 숨김없이 구분했다.
-- [x] **모든 핵심 정책의 규범성·Fail-Closed·예외 주체 명시**: `POL-SCOPE-*`, `POL-AUTH-*`, `POL-DATA-*`, `POL-PUB-*`, `POL-SEC-*`, `POL-MEDIA-*`, `POL-BUDGET-*`, `POL-EVAL-*`, `POL-UI-*` 전 항목에 규범어(`MUST`/`MUST NOT`/`SHOULD`), 상태 태그, 실제 파일 근거, Fail-Closed 동작, 예외 승인 주체를 포함했다.
-- [x] **단일 파일 쓰기 준수**: 오직 `docs/POLICY.md`만 수정했다.

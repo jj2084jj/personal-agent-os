@@ -820,7 +820,7 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 │      백그라운드 원격 푸시 APNs/FCM은 현 단계 미지원 고지) │
 ├────────────────────────────────────────────────────────┤
 │ 2. 기본 실행 설정 (정책 허용 범위 내)                    │
-│    • 새 세션 기본 모드: [웹: ego-browser | 일반 | 블로그 블로그]│
+│    • 새 세션 기본 모드: [웹: ego-browser | 일반 | 블로그]  │
 │    • 기본 CLI · 모델:  [ Claude · Sonnet ▾ ]            │
 ├────────────────────────────────────────────────────────┤
 │ 3. 내 저장 프롬프트 · 즐겨찾기 (PromptFavorite 전체 관리)│
@@ -959,13 +959,13 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
 | 심볼 분류 | 실제 심볼명 및 시그니처 (`crates/client/src/facade.rs`) | 비고 |
 | --- | --- | --- |
 | **포트** | `CommandTransport { fn send_command(&self, cmd: Command) -> CommandId; fn send_query(&self, query: Query) -> Uuid; }` | `Connection`에 구현됨, `MockTransport` 테스트 지원 |
-| **진입점** | `AppFacade<T = Connection>`: `new(Option<T>)`, `attach_transport(T)`, `on_event(&ClientEvent)`, `dispatch(AppIntent) -> Result<DispatchAck, FacadeError>`, `snapshot() -> AppSnapshot`, `admin() -> &Admin`, `state() -> &State` (보조 메서드: `has_transport`, `selected_session`, `active_session`, `is_pending_create`, `set_last_error`, `set_admin_error`, `clear_admin_artifact`, `clear_admin_invite`) | `crates/ui/src/lib.rs`가 `AppFacade::dispatch`/`on_event`/`snapshot`을 이미 사용 중; `self.facade.state()`/`admin()` 직접 참조와 로컬 `View`/`AdminTab`만 잔여 이관 대상 `[부분 구현]` |
-| **내비게이션** | `AppSection`: `Chat`, `Artifacts`, `Workflows`, `Admin` | 4종 |
-| **사용자 의도 (`AppIntent`, 20종)** | `SelectSection(AppSection)`, `SelectSession(SessionId)`, `CreateSession { agent, model, workspace }`, `CloseSession(SessionId)`, `SendMessage { text }`, `SetModel { model }`, `RespondApproval { approval_id, action_hash, response }`, `CancelActiveTask`, `EmergencyStop`, `RunWorkflow(WorkflowSpec)`, `CancelWorkflow(WorkflowId)`, `RefreshAdmin(AdminResource)`, `ReadArtifact { session_id, path }`, `DeleteArtifact { session_id, path }`, `CreateInvite`, `RevokeDevice(String)`, `SaveAccount { account, username, password }`, `DeleteAccount(String)`, `InstallSkill(PathBuf)`, `SetSkillEnabled { id, enabled }` | `SendMessage`는 trim 후 빈 문자열 거부; `CancelActiveTask`는 `busy()` 태스크 필요; `RespondApproval`은 오프라인 큐잉 차단(`facade_forbids_offline_approval_queueing`) |
+| **진입점** | `AppFacade<T = Connection>`: `new(Option<T>)`, `attach_transport(T)`, `on_event(&ClientEvent)`, `dispatch(AppIntent) -> Result<DispatchAck, FacadeError>`, `snapshot() -> AppSnapshot`, `admin_panel() -> AdminSnapshotVm`, `user_preferences() -> &UserPreferencesVm`, `favorite_prompts() -> &[PromptFavoriteVm]` | `crates/ui/src/lib.rs`가 `state()`/`admin()` 직접 조회를 제거하고 읽기모델 경계만 소비 (`[현행 구현]`) |
+| **내비게이션** | `AppSection`: `Chat`, `Artifacts`, `Workflows`, `Admin`, `Settings` | 5종 (`Settings` 추가) |
+| **사용자 의도 (`AppIntent`, 28종)** | 기존 20종(`SelectSection`, `SelectSession`, `CreateSession`, `CloseSession`, `SendMessage`, `SetModel`, `RespondApproval`, `CancelActiveTask`, `EmergencyStop`, `RunWorkflow`, `CancelWorkflow`, `RefreshAdmin`, `ReadArtifact`, `DeleteArtifact`, `CreateInvite`, `RevokeDevice`, `SaveAccount`, `DeleteAccount`, `InstallSkill`, `SetSkillEnabled`) + P1 8종(`UpdateUserPreferences`, `SetAppearance`, `SetSessionMode`, `RenameSession`, `SetSessionFilter`, `SavePromptFavorite`, `TogglePromptFavoritePin`, `DeletePromptFavorite`) | `SendMessage` 공백 거부, `RespondApproval` 오프라인 큐잉 차단, `SavePromptFavorite` 비밀 패턴 차단 |
 | **관리 리소스** | `AdminResource`: `Devices`, `Skills`, `Accounts`, `Stats` | `RefreshAdmin` 인자 |
 | **디스패치 응답** | `DispatchAck`: `LocalStateChanged`, `CommandSent(CommandId)`, `QuerySent(Uuid)` | 로컬 상태 vs Host 명령/쿼리 구분 |
-| **오류 (`FacadeError`, 4종)** | `Disconnected`, `NoActiveSession`, `EmptyMessage`, `NoRunningTask` | 프로토콜 내부 타입 비노출 |
-| **뷰 스냅샷** | `AppSnapshot`: `connected`, `status`, `last_error`, `section`, `sessions: Vec<SessionSummaryVm>`, `active_session: Option<ActiveSessionVm>`, `pending_approvals: Vec<ApprovalCardVm>`, `workflows: Vec<WorkflowView>` | `SessionSummaryVm`(8필드), `ActiveSessionVm`(5필드), `ApprovalCardVm`(2필드) |
+| **오류 (`FacadeError`, 7종)** | `Disconnected`, `OfflineApprovalForbidden`, `NoActiveSession`, `EmptyMessage`, `NoRunningTask`, `SecretInFavoriteForbidden`, `FavoriteNotFound` | 프로토콜 내부 타입 비노출 |
+| **뷰 스냅샷** | `AppSnapshot`: `connected`, `status`, `last_error`, `section`, `sessions: Vec<SessionSummaryVm>`, `active_session: Option<ActiveSessionVm>`, `pending_approvals: Vec<ApprovalCardVm>`, `workflows: Vec<WorkflowView>`, `user_preferences`, `favorite_prompts` | `admin_panel()` 읽기모델 포함 |
 
 ### 4.2 향후 확장 계약 (`[확장 예정/목표]` — P0~P5 마일스톤 매핑)
 
@@ -1110,28 +1110,4 @@ Host 게이트웨이(`apps/host/src/server.rs`)의 `Role::Owner` / `Role::Device
    - 되돌리기 어려운 액션(`DeleteArtifact`, `CloseSession`, `DeletePromptFavorite`, `RevokeDevice`, `EmergencyStop`, `RevokeRubricConsent`)은 실행 전 **명시적 확인 다이얼로그**를 반드시 거친다.
    - `복사됨`, `프롬프트 저장됨`, `승인 전달됨` 같은 비파괴 완료 피드백은 하단 비차단 토스트(자동 소멸)로 알리되, `Uncertain`(결과 불명)이나 보안·정책 오류는 절대 토스트로 덮어 사라지게 하지 않고 지속 배너로 유지한다.
 
----
-
-## 6. 완료 전 자가 점검 및 추적표
-
-### 6.1 스킬 체크리스트 검증 결과
-
-| 점검 항목 (`pao-ui-spec-writer` & `design-guide`) | 충족 여부 | 검증 근거 |
-| --- | --- | --- |
-| `crates/client/src/facade.rs` 실제 심볼(`AppFacade`, `AppIntent` 20종, `AppSnapshot`, `AppSection`, `FacadeError`, `SessionSummaryVm`, `ActiveSessionVm`, `ApprovalCardVm`) 100% 일치 및 현행/확장 구분 | **통과** | 제0장, 제3장 (c)/(d), 제4.1~4.2절에 `[현행 구현]` / `[부분 구현]` / `[확장 예정/목표]` 태그로 명확 분리 (`crates/ui`의 `AppFacade` 기연동 및 잔여 이관 범위 포함) |
-| S1~S7 모든 화면에 (a) 목적·접근주체, (b) ASCII 와이어프레임, (c) 바인딩 데이터, (d) 사용자 액션, (e) **6대 상태(초기/로딩/정상/빈/오류/오프라인·재연결)** 누락 없이 작성 | **통과** | 제3장 S1, S2, S3, S4, S5, S6, S7 각각 5대 항목 및 6대 상태 전이표 완비 |
-| 정책 불변식(재조회 대조, `Uncertain` 재클릭 금지, 비보상 사실성/취향 분리, `PausedSensitive` 민감 화면 가림, Owner/Device 분리, `author_id` 격리, PAO Relay 기본 + Tailscale 고급 옵션) UI 흐름 반영 | **통과** | 제2.3절, S1, S3, S4, S5, S6, S7 및 제5.3절 반영 완료 |
-| `project.config.json#design` 및 루트 `DESIGN.md`(`coinbase`) 출처 준수, `DesignTokens` 1:1 매핑 및 Known Gaps 임의 창작 금지 | **통과** | 제0장, 제5.1~5.2절에서 `style = "coinbase"` / `DESIGN.md` 원문 토큰 매핑 완료 및 미명시 항목(Hover·Motion·Overlay) 명시 |
-| 쓰기 경로 제한 준수 (`docs/UI_SPEC.md` 외 파일 무수정) | **통과** | `docs/UI_SPEC.md` 1개 파일만 작성 |
-
-### 6.2 핵심 보안·정책 불변식 ↔ 화면 반영 추적표
-
-| 정책·아키텍처 불변식 | UI 반영 화면 및 메커니즘 |
-| --- | --- |
-| **지인 기본 경로(PAO Relay + QR 1회 스캔) & Tailscale 고급 옵션** | **S1**: 기본 영역에 카메라 QR 스캔 + 클립보드 붙여넣기 배치, Tailscale Direct는 접힘 토글 + Owner 토큰 입력 금지 + 기기 키 기반 Noise IK/서명 챌린지(1회용 페어링 코드/QR 포함) + 루프백·검증된 Tailnet(`100.64.0.0/10`, `*.ts.net`) 외 `wss://` 강제 (`POL-SEC-03`) |
-| **원고 4,000자 요약 절단 금지 (`DraftRevision` ID + SHA-256)** | **S3 / S5**: 원고 정본 패널 전체 렌더링, `revision_id` + `content_sha256` 명시 및 승인 모달 바인딩 |
-| **사실성 비보상 (`EvalReport` 축 A/B 분리) & 모바일 읽기 우선** | **S3**: 모바일은 세로 뷰포트 ~80% 원고 읽기 우선 + 1줄 분리 요약 필(탭 시 축 A/B 바텀 시트) + 하단 `[수정 요청하기]` 접힘 액션 바; 데스크톱은 분할 패인. 합산 점수 금지, 사실 오류 1건 시 임시저장 잠금 |
-| **`AuthorRubric` 무마찰 온보딩 · `author_id` 격리 · 동의 철회** | **S4**: `"기본 기준으로 첫 글 바로 써보기"`(첫 글 피드백 후 v1 승인 후보 제안) + 3문항 30초 경량 A/B 선택기(경로 2 기본) + 기존 글 업로드(경로 1), 본인 평가서만 조회, 철회 시 원문+파생 예시 삭제 범위 추적 |
-| **외부 게시 `draft-read` 대조 · 분리 TTL/원클릭 재검증 · 2단계 `Uncertain` 복구** | **S5**: 비개발자 한국어 요약 + `"기술 상세 보기"` 점진적 공개(Author 접힘/Owner 펼침), `PublishIntent` 분리 TTL(2~24h) 및 만료 시 `[Re-verify & Reopen Approval]`, `ApproveForSession` 제거, `Uncertain` 재발행 영구 잠금 + Step 1 확인(`draft-read`+스크린샷) → Step 2 `[이미 올라가 있어요]`/`[안 올라갔어요]` |
-| **WebRTC 1단계 수신 전용 · 민감 화면 가림 · 원격 인증 에스컬레이션** | **S6 / S5**: 단일 탭 수신 전용 뷰, 세션 만료 사전 경고, `PausedSensitive` 불투명 가림 오버레이 + 원격 Author용 `[Owner에게 Mac 인증 도움 요청하기]`(비밀·프레임 미노출) → Owner Mac 로컬 완료 후 재개, `PreviewFallback`, Phase 2 `BrowserLease` 예약 슬롯 |
-| **Owner/Device 역할 분리 · 쿼터 추상화 vs 정확한 원장 · Candidate-Only 성찰** | **S2 / S3 / S4 / S7**: Author 모바일 `S2`/`S3`는 친화적 쿼터 바(`오늘 작성 가능 3/5편` · `여유/주의/한도 도달`), S4는 본인 `author_id`의 `AuthorRubric` 및 `MemoryEntry(AuthorProfile)` 후보만 승인 가능, Owner Desktop `S7`은 정확한 USD·토큰·`unknown (CLI)` 원장 및 공용 `MemoryEntry(SiteMemory/ProjectMemory)`·`SkillPrompt`·`ChannelRecipe` 승격·관리 제어(`Role::Owner` 및 `promote_candidate` 호출자 역할 검증 이중 강제) |
+> 보안·정책 불변식의 상세 규범과 위협 추적은 [docs/POLICY.md](POLICY.md) §10을 단일 원천으로 참조한다.

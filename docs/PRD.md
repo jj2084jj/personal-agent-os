@@ -178,7 +178,7 @@ apps/host (Tokio + Axum WS Gateway + Single Actor Engine) ───────�
 
 ### F2. 저자 개인 평가서(`AuthorRubric`) 2경로 온보딩
 
-- **구현 상태:** `[확정설계]` (도메인 `MemoryLayer::AuthorProfile`·`ImprovementTarget::AuthorRubric`·`promote_candidate`의 `author_id` 격리 규칙은 `[부분 구현/미연동]`) · `[미검증]`
+- **구현 상태:** `[현행]`(`crates/memory` `AuthorRubric` 2경로·버전·롤백·`author_id` 격리·`revoke_author_consent` tombstone) · `[부분 구현/미연동]`(Host 엔진·S4 UI E2E 연동) · `[미검증]`
 - **사용자 가치:** 글 작성 경험이 많은 저자는 기존 원고·반려본에서 자기만의 문체 기준을 추출하고, 글이 없는 첫 사용자도 막연한 설문 대신 구체적 문단 비교로 즉시 자기 평가서를 구축할 수 있다.
 - **입력 → 처리 → 출력 흐름:**
   - **경로 A (기존 글 보유 저자):**
@@ -200,7 +200,7 @@ apps/host (Tokio + Axum WS Gateway + Single Actor Engine) ───────�
 
 ### F3. 글 1편의 E2E 파이프라인 (`blog-pm` → `blog-writer` → `blog-evaluator` → `channel-editor`)
 
-- **구현 상태:** `[부분 구현/미연동]` (7종 스킬 파일 `skills/*` 및 `crates/skills/src/builtin.rs` 컴파일 내장, `crates/core/src/orchestration.rs` 역할 상한·`evaluate_agent_action` 구현; 단 `apps/host/src/engine.rs` 연동 및 `Brief`/`DraftRevision`/`EvalReport` 도메인 타입 미구현) · `[확정설계]`
+- **구현 상태:** `[현행]`(7종 내장 스킬, `orchestration.rs` 역할 상한, `coordinator.rs` `Brief`/`DraftRevision` 정규 SHA-256 봉인·비보상 `EvalReport`) · `[부분 구현/미연동]`(`apps/host/src/engine.rs` E2E 파이프라인 실행)
 - **사용자 가치:** "AI가 마음대로 지어내고 마음대로 올리는" 불안을 없애기 위해, 조율·작성·검증·편집의 권한을 물리적으로 쪼개고 4,000자 이상의 긴 글도 끝 문단 예외 조건까지 유실 없이 전달하며, 사실 오류를 문체 점수로 감추지 않는다.
 - **입력 → 처리 → 출력 흐름:**
   1. **입력 (`S2`/`S3`):** 지인 Author가 주제, 허가된 원출처(텍스트/파일/URL), 채널, 계정 별칭을 전달.
@@ -222,7 +222,7 @@ apps/host (Tokio + Axum WS Gateway + Single Actor Engine) ───────�
 
 ### F4. 시연 기반 채널 레시피(PbD) 및 네이버→티스토리 멀티 채널 어댑터
 
-- **구현 상태:** `[부분 구현/미연동]`(`crates/browser` Ego 템플릿 + `mcp__pao__browser_*` 13종 `[현행]`, `skills/naver-blog`·`skills/tistory-blog` 정의 `[현행]`) · `[확정설계]`(`(author_id, account_alias)`별 Ego 프로필·쿠키 격리, `StartTeaching`/`StopTeaching`, `workflow.json`+`tests.json`, MCP 블로그 도구 4종, `PublishIntent` 분리 TTL 2~24h & 원클릭 재검증, `Uncertain` 복구) · `[미검증]`(네이버/티스토리 이용정책 및 테스트 계정 자동화 허용 범위)
+- **구현 상태:** `[현행]`(`crates/browser` Ego 템플릿 + `mcp__pao__browser_*` 13종, `skills/{naver,tistory}-blog`, `crates/store` `publish_intents` Outbox + `(channel, account_alias)` 배타 잠금 + `Uncertain` 크래시 복구) · `[확정설계]`(`(author_id, account_alias)`별 Ego 프로필 격리, PbD 녹화/레시피 실행기, MCP 블로그 도구 4종, 분리 TTL 2~24h & 원클릭 재검증) · `[미검증]`(네이버/티스토리 이용정책 및 테스트 계정 자동화 허용 범위)
 - **사용자 가치:** 블로그 플랫폼 에디터 UI가 바뀌어도 AI가 운영 화면에서 아무 버튼이나 추측 클릭하지 않고, Owner가 테스트 계정에서 시연해 검증된 레시피 범위만 재생하며, 저자·계정별 로그인 쿠키가 서로 섞이지 않고 발행 도중 네트워크·호스트가 죽어도 절대 글을 두 번 올리지 않는다.
 - **입력 → 처리 → 출력 흐름:**
   1. **저자·계정별 Ego 프로필 격리 (`POL-DATA-05`, 다중 저자 선행 조건):** 다중 저자 채널 자동화 개시 전, Host는 `(author_id, account_alias)` 조합마다 독립된 Ego 브라우저 프로필·쿠키·세션 저장소를 강제 할당한다(위협 `T23`/`T27` 대응: Author A의 네이버/티스토리 로그인 쿠키가 Author B 세션으로 혼입·덮어쓰기되는 사고 원천 차단).
@@ -237,7 +237,7 @@ apps/host (Tokio + Axum WS Gateway + Single Actor Engine) ───────�
   - **응답 유실 / 타임아웃 / Host 크래시:** `Dispatching` 중 응답을 못 받거나 Host가 재시작되면 상태를 **`Uncertain` ('결과 불명')** 으로 영속 기록한다. **절대 자동 재시도하거나 재발행하지 않으며**, 사용자가 `S5`에서 원격 글 ID와 `blog_draft_read` 재조회 대조 결과를 직접 확인한 뒤 수동으로 해소한다.
   - **게시 승인 만료 (APNs/FCM 미지원 비동기 모바일 대응):** 게시 승인 TTL이 만료되어도 `DraftSaved` 임시글은 그대로 보존되며, 사용자는 `S5` 만료 카드의 원클릭 **`[Re-verify & Reopen Approval]`** 버튼으로 `blog_draft_read` 재조회 → 새 `action_hash` 발급을 거쳐 안전하게 승인을 재개한다(만료된 구 `action_hash` 재사용 금지).
   - **승인 후 변경 / 대상 경합:** 승인 이후 `DraftRevision` 해시, 채널, 공개 범위, 레시피 버전 중 하나라도 바뀌면 기존 승인을 즉시 무효화하고 재대조·재승인을 요구한다. 동일 대상(채널+계정 별칭)에 대한 동시 쓰기는 직렬화 잠금으로 차단한다.
-  - **프로필 불일치 / 에디터 UI 변경 / 버튼 중복 / 로그인 필요:** 전용 `(author_id, account_alias)` Ego 프로필이 없거나 불일치하면 공용 프로필 폴백 없이 즉시 중단한다(`POL-DATA-05`). 기대한 접근성 요소가 없거나 둘로 늘어나면 AI가 임의 대체 버튼을 누르지 않고 즉시 해당 채널만 Fail-Closed 중단하며 진단을 남긴다(타 채널·작성자·모바일 코드 영향 없음). 로그인·2FA·CAPTCHA 발생 시 `PausedSensitive` 즉시 차단 및 Mac Host 로컬 `browser_handoff`(또는 원격 Author용 `"Request Owner Host Auth Help"` 에스컬레이션, `F5`)로 전환한다.
+  - **프로필 불일치 / 에디터 UI 변경 / 버튼 중복 / 로그인·약관 차단 시 폴백:** 전용 `(author_id, account_alias)` Ego 프로필이 없거나 불일치하면 공용 프로필 폴백 없이 즉시 중단한다(`POL-DATA-05`). 기대한 접근성 요소가 없거나 중복되면 임의 대체 클릭 없이 해당 채널만 Fail-Closed 중단하며, 로그인·2FA·CAPTCHA 발생 시 `PausedSensitive` 차단 및 Mac Host 로컬 `browser_handoff`(또는 `"Request Owner Host Auth Help"`, `F5`)로 전환한다. 채널 정책·CAPTCHA로 자동화가 차단된 경우에도 승인된 `DraftRevision`을 `S3` 원클릭 복사·내보내기로 반자동 수동 발행할 수 있는 폴백 경로를 유지한다.
 
 ---
 
@@ -263,7 +263,7 @@ apps/host (Tokio + Axum WS Gateway + Single Actor Engine) ───────�
 
 ### F6. 개인화 메모리(`crates/memory`), 멀티 모델/프로바이더 라우팅, 토큰·비용 대시보드
 
-- **구현 상태:** `[부분 구현/미연동]`(`MemoryLayer`·`ImprovementCandidate`·`promote_candidate` in `coordinator.rs`, `PolicyFirstRouter` in `orchestration.rs`, 현행 `stats.rs`·`PAO_TASK_BUDGET_USD`) · `[확정설계]`(`crates/memory` FTS5, `Root Budget Ledger`, 루프 감지, P5 멀티 Provider/Runtime 어댑터)
+- **구현 상태:** `[현행]`(`crates/memory` SQLite FTS5 5계층·2,000토큰 상한·`PromptFavorite`, `crates/store` `budget_ledger`, `crates/core` `LoopGuard`·`PolicyFirstRouter`, `crates/ui` `View::Settings`·`SessionMode`) · `[부분 구현/미연동]`(Host 엔진 E2E 연결) · `[확정설계]`(P5 멀티 Provider/Runtime 어댑터)
 - **사용자 가치:** 저자별 문체·사이트별 편집기 특성을 안전하게 누적 기억하여 반복 실행의 비용과 오류를 줄이면서도, 타 저자 데이터 오염이나 모델 무한 루프·과금 폭주를 원천 차단한다.
 - **입력 → 처리 → 출력 흐름:**
   1. **5계층 메모리 (`crates/memory`):** SQLite FTS5 기반의 `AuthorProfile`(저자 격리), `SiteMemory`(Origin/UI 버전별 선택자·주의사항), `ProjectMemory`, `ExecutionTrace`, `EvaluationRecord` 저장. 작업 시 scope/filter/recency/ranking으로 **관련 기억 2,000토큰 이하, 스킬 지침 3,000토큰 이하**만 컨텍스트에 조립(`context.rs`).
@@ -276,7 +276,7 @@ apps/host (Tokio + Axum WS Gateway + Single Actor Engine) ───────�
      - **프롬프트·스킬 즐겨찾기 (`[부분 구현/미연동]` `crates/ui/src/lib.rs` 메모리 `favorite_skills` · `[확장 예정]` `PromptFavorite` 영속화):** 저자가 자주 쓰는 일반 대화·**범용 `ego-browser` 웹 작업 지시**(예: 특정 사이트 조회·가격 비교·폼 입력, 선택적 시작 URL/계정 별칭 태그 포함)·블로그 수정 지시문(커스텀 프롬프트)과 즐겨찾기 스킬(`/browser-operator`, `/naver-blog` 등)을 `S2` 홈 빠른 실행과 `S3` 채팅 입력창 바로 위 빠른 실행 칩 바로 관리한다. 각 Author(`author_id`)의 개인 즐겨찾기는 타 저자와 완전 격리되며, Owner는 `S7`에서 공용 추천 프롬프트 템플릿(읽기 전용 배포)을 제공할 수 있다. 칩을 탭하면 **즉시 전송하지 않고 컴포저에 텍스트만 삽입**하여 내용을 확인·보완한 뒤 전송하게 하며, 비신뢰 입력이므로 `allowed_origins`·`browser_login`/`blog_publish` 1회 승인·`PausedSensitive`·사실성 게이트를 절대 우회하지 못한다(`POL-UI-03`).
   6. **개인 설정 (`Personal Settings`, 모바일 `설정` 시트 / 데스크톱 개인 환경 `[확정설계]`):**
      - Owner의 호스트 운영 설정(`S7`)과 명확히 분리하여, 각 사용자(지인 Author 및 Owner 개인)가 **앱 외관(라이트/다크·시스템 연동), 새 세션 기본 모드(`GeneralChat`/`BrowserTask`/`BlogPost`), 정책 허용 범위 내 기본 CLI·모델, 개인 `PromptFavorite` 전체 편집·순서·핀 고정·삭제, S6 WebRTC 셀룰러 데이터 절약(`PreviewFallback` 기본 사용), 본인에게 허용된 계정 별칭·활성 스킬 요약(읽기 전용), 호스트 연결 정보 확인 및 연결 해제·재페어링(`→ S1`)** 을 한곳에서 관리한다.
-     - 개인 환경설정은 비민감 UI 선호값만 단말에 저장하며(비밀번호·토큰·쿠키 저장 금지), 허용 모델·계정·예산 상한 등 보안 정책은 항상 Mac Host가 단일 권위로 강제한다. 현 단계 알림 설정은 앱 활성/로컬 알림 한정이며 백그라운드 원격 푸시(APNs/FCM)는 미지원 상태임을 고지한다.
+     - 개인 환경설정은 비민감 UI 선호값만 단말에 저장하며(비밀번호·토큰·쿠키 저장 금지), 허용 모델·계정·예산 상한 등 보안 정책은 항상 Mac Host가 단일 권위로 강제한다. 현 단계 알림은 앱 활성/로컬 알림 한정(APNs/FCM 미지원 고지)이며, 필요 시 P2~P4에서 Owner가 선택 연동하는 **메타데이터 전용 외부 알림 브리지**(본문·비밀 미포함, 승인 대기/`Uncertain` 알림 전용 웹훅·메신저)를 옵션으로 확장할 수 있다.
   7. **일상 대화·원출처 UX 완결성 (`S2`/`S3` `[확정설계]`):**
      - **모바일 사진·파일·URL 첨부 업로드 (`UploadAttachment`):** 모바일 단말에는 Mac 로컬 경로가 없으므로, `S3` 컴포저 `[+ 첨부]`에서 사진첩·카메라·파일(PDF/텍스트)·URL을 선택해 썸네일 미리보기·삭제 후 세션 워크스페이스로 암호화 업로드한다(용량/개수 상한 및 `ImageInspector` 사전 점검 적용).
      - **에이전트 질문 대기(`WaitingForInput`) 응답 카드:** 원출처 부족·모호 시 에이전트가 추측하지 않고 멈추면 `S2` 홈에 "답변 필요" 배지를, `S3` 타임라인에 질문과 빠른 선택지(Quick-Reply) 카드를 표시해 즉시 답변할 수 있게 한다.
@@ -298,8 +298,8 @@ apps/host (Tokio + Axum WS Gateway + Single Actor Engine) ───────�
 
 | 단계 | 선행 조건 | 핵심 산출물 (범용 런타임 × 블로그 수직 × 모바일/UI) | 검증 게이트 (실측 통과 기준) |
 | --- | --- | --- | --- |
-| **P0**<br>신뢰·예산·계약 기반 통합 | 현행 코드/테스트 대조 완료 | ① `apps/host/src/engine.rs`에 `AgentRegistry`·`PolicyFirstRouter`·`evaluate_agent_action`(Origin 누락 fail-closed `[현행 반영]`)·`CoordinatorRun`(`reserved_usd` 사전 예약/실패 정산 `[현행 반영]`) 연동 + `ALWAYS_ASK`(`browser_login`/`browser_resume`/`blog_publish`) `ApproveForSession` 서버 거부(`[현행 반영]`)<br>② `apps/host/src/server.rs` `Command`/`subscribe`/`ReadArtifact`/`Devices`/`Accounts`/`Stats`의 `(role, device_id, author_id)` 격리 + `reads_inside` canonicalize + `claude.rs` `denyRead` 확장 + `browser::check_url` SSRF(루프백/사설망) 차단(`[현행 반영]`) + `crates/client` 오프라인 승인 큐잉 차단(`[현행 반영]`)<br>③ SQLite 트랜잭션 기반 명령-이벤트-`PublishIntent` 통합 멱등성 & 크래시 복구(`Uncertain`) + `Root Budget Ledger`·루프 `fingerprint` 차단·프로세스 그룹 감독<br>④ `Credential Broker` IPC 격리 & `KeyStore` 포트(`ThisDeviceOnly`·초대 `pair_code` 미저장·`zeroize`·Android Keystore 준비) 확장<br>⑤ `Brief`·`DraftRevision`·`EvalReport`·`PublishIntent` 도메인 타입 & `protocol` v1 호환 확장<br>⑥ `crates/ui`의 잔여 `state()`/`admin()`·`View`/`AdminTab`을 `AppSnapshot`/`AppSection` 경계로 전면 이관 + `apps/{desktop,mobile}` 분리 및 UniFFI 바인딩 골격 | • `Role::Device` 명령·쿼리·`author_id` 격리 및 오프라인 승인 차단 테스트<br>• 동시 예약(`reserved_usd`)·`root_task_id` 예산 소진·실패 정산 테스트<br>• 크래시 복구 및 `Uncertain` 중복 방지 테스트<br>• 비밀 누출(로그/DB/stdout/argv)·SSRF·심볼릭링크 탈출 검사<br>• T1~T22 전수 회귀 + `cargo fmt/clippy/test/deny/audit` |
-| **P1**<br>개인화 메모리·`AuthorRubric`·네이티브 착수 | P0 게이트 통과 | ① `crates/memory` (SQLite FTS5, 5계층, `author_id` 격리, 2,000/3,000토큰 상한 검색, 중복/만료/철회 삭제)<br>② `AuthorRubric` 2경로(기존 글 분석 + 첫 글 A/B 인터뷰), **`PromptFavorite`(저자별 프롬프트·스킬 즐겨찾기 영속화 + Owner 공용 추천 템플릿)** 및 **개인 설정(`Personal Settings` 시트: 테마·기본 모드/모델·프롬프트 관리·셀룰러 관전 절약·연결 요약)** 도메인·저장소<br>③ 이미 취득된 루트 `DESIGN.md`(`coinbase`) 기반 `DesignTokens` 추상 계층 구현 및 `crates/ui` `Theme` 교체·`S1~S7` 테마 매핑<br>④ **iOS(`Swift/SwiftUI`) & Android(`Kotlin/Compose`)** `S1`(QR 온보딩)·`S2`·`S4`·`개인 설정` 네이티브 셸 착수(UniFFI 공유) | • `author_id` 교차 조회·유출 0건(즐겨찾기 포함)<br>• 동의 철회 시 원문+파생 예시+개인 즐겨찾기 삭제 검증<br>• 합성 100만 건 규모에서 prompt cap 유지 검증<br>• `MockTransport` 기반 `AppFacade` 단위 테스트 |
+| **P0** `[코어 완료 · IPC/UniFFI 잔여]`<br>신뢰·예산·계약 기반 통합 | 현행 코드/테스트 대조 완료 | ① `[현행]` Host `OwnershipScope`(`Role::Owner` vs `Device`)·`EmergencyStop`/민감 승인 차단·기기 워크스페이스 격리·`reads_inside` canonicalize 심볼릭링크 차단·`ALWAYS_ASK` 서버 거부·SSRF 차단·오프라인 승인 큐잉 차단 (PR #7~#9)<br>② `[현행]` SQLite 단일 트랜잭션 명령-이벤트 커밋, `publish_intents` 영속 Outbox·배타 잠금·`Uncertain` 크래시 복구, `budget_ledger`(`unknown (CLI)` 하드캡 차단), `LoopGuard`, `Brief`/`DraftRevision`/`EvalReport` 정규 봉인 (PR #8)<br>③ `[현행]` `KeyStore` `zeroize`·iCloud 미동기화·iOS `ThisDeviceOnly`·`pair_code` 미저장 + `crates/ui` ↔ `AppFacade` 읽기모델 이관 완료 (PR #7)<br>④ `[잔여]` `AgentRegistry` Host 전수 강제, `Credential Broker` IPC 프로세스 분리, Android Keystore & UniFFI 바인딩 | • `Role::Device` 명령·쿼리·소유권 격리, `reads_inside` 심볼릭링크, 오프라인 승인 차단 (`[통과]`)<br>• `publish_intents` 배타 잠금·`Uncertain` 복구·`budget_ledger`·`LoopGuard` (`[통과]`)<br>• `KeyStore` `zeroize`·`pair_code` 미저장·`AppFacade` 단위 테스트 (`[통과]`)<br>• `cargo fmt/clippy -D warnings/test/iOS check` (`[통과]`) |
+| **P1** `[도메인·GPUI 완료 · 네이티브 착수 잔여]`<br>개인화 메모리·`AuthorRubric`·`DesignTokens` | P0 게이트 통과 | ① `[현행]` `crates/memory` (SQLite FTS5 5계층, `author_id` 격리, 2,000토큰 상한, `AuthorRubric` 2경로·버전·롤백, `PromptFavorite` 비밀 가드, `revoke_author_consent` tombstone) (PR #10)<br>② `[현행]` `crates/ui/src/tokens.rs` (`DESIGN.md` Coinbase Light/Dark 23토큰·이모지 0건 강제) + `View::Settings`(`내 설정` 5섹션)·`SessionMode`·세션 검색/필터/별칭·즐겨찾기 삽입 바 (PR #11)<br>③ `[잔여]` `crates/memory` Host 엔진 E2E 연동 + iOS(`Swift/SwiftUI`) & Android(`Kotlin/Compose`) `S1`/`S2`/`S4`/`내 설정` 네이티브 셸 착수(UniFFI 공유) | • `author_id` 교차 유출 0건 & 동의 철회 tombstone 재생성 차단 (`[통과]`)<br>• 대량 코퍼스 2,000토큰 상한 & `PromptFavorite` 비밀 패턴 차단 (`[통과]`)<br>• Coinbase 23토큰 일치·UI 이모지 0건·`MockTransport` `AppFacade` 테스트 (`[통과]`) |
 | **P2**<br>PbD 레시피·네이버 임시저장 첫 수직 슬라이스 | P1 게이트 + 네이버 테스트 계정 정책 확인 + `(author_id, account_alias)` Ego 프로필 격리 설계(`POL-DATA-05`) | ① **`(author_id, account_alias)`별 독립 Ego 브라우저 프로필·쿠키 저장소 격리(`POL-DATA-05`, 다중 저자 채널 자동화 필수 선행 조건)**<br>② `crates/browser` `StartTeaching`/`StopTeaching` 녹화(redact, `@ref` 제거) & 버전 고정 `workflow.json`+`tests.json` 실행기<br>③ 목표 확장 MCP 도구(`mcp__pao__blog_draft_save`, `mcp__pao__blog_draft_read`, `mcp__pao__browser_finish`) 및 `PublishIntent` 분리 TTL(2~24h)·원클릭 `[Re-verify & Reopen Approval]` 구현<br>④ **첫 수직 슬라이스 완성:** 테스트용 네이버 임시글 1편(`blog-pm` → `blog-writer` `DraftRevision` → `blog-evaluator` 분리 `EvalReport` → `channel-editor` `draft-save` → `draft-read` 재조회 대조)<br>⑤ iOS/Android `S3`·`S5`(임시저장 검토·승인) 네이티브 연결 | • Author A/B 간 `(author_id, account_alias)` Ego 프로필·쿠키 교차 오염 0건(`T23`/`T27`)<br>• 4,000자 초과 원고(끝 문단 예외 조건 포함) 무손실 인계 및 재조회 일치<br>• 다중 fixture 재생 + 기존 `Ctrl+A` 금지 회귀 통과<br>• 만료 게시 카드 `[Re-verify & Reopen Approval]` 재조회→신규 해시 검증<br>• UI 변경/중복 버튼 시 추측 클릭 없이 Fail-Closed 중단<br>• 운영 계정 공개 발행 0건 |
 | **P3**<br>동적 서브에이전트·성찰·불변 Holdout | P2 게이트 통과 | ① `apps/host/src/eval.rs`를 후보 독립 `Holdout Fixture` 평가기로 전환(무조건 자동 승인 제거, 고정 평가자·사람 라벨 분리)<br>② `reflector` 종료 후 1회 `ImprovementCandidate` 추출(`idle=0`) 및 `promote_candidate` 승인 흐름(`S7`)<br>③ 부모 예산 상속 및 재귀 방지 강제 | • 자기 평가 기준 변경 차단 및 Holdout 미통과·미승인 승격 0건<br>• 저자별 블라인드 쌍대 비교 및 오판표 생성<br>• first-run vs learned-run 비교 계측 시작 |
 | **P4**<br>WebRTC 관전→Handoff·모바일 네이티브 완성 | P2/P3 게이트 + 사설 TURN + iOS/Android 실기기 | ① `crates/media` (Ego 단일 탭 캡처, VideoToolbox/H.264, DTLS-SRTP, 단기 TURN, Preview Fallback, `PausedSensitive`)<br>② WebRTC 시그널링 프로토콜 & **1단계 수신 전용 탭 관전(`S6`)** 출시<br>③ **2단계 배타적 `BrowserLease` 원격 Handoff**(`RequestBrowserControl`/`ReleaseBrowserControl`/`BrowserInput`, 비민감 편집·비로그인 CAPTCHA 보조 한정·`PausedSensitive` 최우선으로 스트림/입력 동시 차단)<br>④ Tailscale Direct 옵션 및 기기 폐기 E2E 통합 | • 프레임 유발 AI 호출 0회 & 민감 화면(`PausedSensitive` 최우선, `HandedOff` 중 진입 포함) 스트림·`BrowserInput` 동시 차단 100%<br>• stale generation·동시 입력·기기 폐기(3초 내 peer 종료) 차단<br>• iPhone/Android 실기기 Wi-Fi↔셀룰러/TURN 지연·한글 IME 실측 |
@@ -350,12 +350,3 @@ apps/host (Tokio + Axum WS Gateway + Single Actor Engine) ───────�
 - 대상 마일스톤(P0~P5)의 모든 검증 게이트를 **실제 실행 결과(커맨드 로그·테스트 출력·실기기 계측 표)** 로 통과.
 - 위 No-Go 항목 1~10번 **전 항목 0건** 확인.
 - 미검증·범위 제외 항목(예: 일반 Linux 서버 실행 노드, 1Password/Bitwarden 어댑터, 다중 테넌트 PostgreSQL, APNs)을 릴리스 노트에 명확히 제한 사항으로 고지 완료.
-
----
-
-## 7. 완료 전 자가 점검 체크리스트
-
-- [x] PM 공통 계약 시트의 표준 에이전트 ID 16종(`Build` 10 + `Runtime` 6), 표준 상태명(`TaskState`, `StepState`, `Resolution`, `Decision`, `PublishIntent`/`Uncertain`, `EvalReport`, `ImageInspector`, `MediaState`, `S1~S7` 6대 상태), 표준 MCP Tool ID(현행 13종 vs 목표 4종)와 100% 일치하는가?
-- [x] 모든 기능(F1~F6)·로드맵·KPI에 `[현행]` / `[부분 구현/미연동]` / `[확정설계]` / `[미검증]` 구분이 실제 저장소 파일·심볼 대조 근거로 명시되었는가? (`crates/skills/src/builtin.rs` 7종 내장 및 `skills/naver-blog/skill.toml` v2.0.0 포함 현재 저장소 상태 반영)
-- [x] 정책 금지 사항(무승인 발행, `Uncertain` 자동 재시도, 민감 화면 송출, 저자 간 데이터 혼합, 모바일 비밀번호 저장, Holdout/승인 없는 자동 승격)과 충돌하는 기능이 전혀 없는가?
-- [x] 표본 없는 임의 수치를 검증된 성과나 보장 목표로 혼동하지 않고, 계측 방식과 Zero-Tolerance Go/No-Go 기준을 분리 명세했는가?
