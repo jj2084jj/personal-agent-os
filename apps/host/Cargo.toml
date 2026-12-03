@@ -15,6 +15,7 @@ pao-agents = { version = "0.1.0", path = "../../crates/agents" }
 pao-browser = { version = "0.1.0", path = "../../crates/browser" }
 pao-core = { version = "0.1.0", path = "../../crates/core" }
 pao-e2e = { version = "0.1.0", path = "../../crates/e2e" }
+pao-memory = { version = "0.1.0", path = "../../crates/memory" }
 pao-protocol = { version = "0.1.0", path = "../../crates/protocol" }
 pao-relay = { version = "0.1.0", path = "../relay" }
 pao-skills = { version = "0.1.0", path = "../../crates/skills" }

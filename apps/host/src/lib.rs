@@ -4,6 +4,7 @@ pub mod devices;
 pub mod engine;
 pub mod eval;
 pub mod mcp;
+pub mod memory_bridge;
 pub mod server;
 pub mod stats;
 
