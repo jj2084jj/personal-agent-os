@@ -235,7 +235,7 @@ impl TextInput {
         }
     }
 
-    /// Updates read-only text & inline highlight spans while preserving selection when unchanged.
+    /// Updates read-only text & inline highlight spans while preserving selection on streaming append.
     pub fn sync_selectable(
         &mut self,
         text: &str,
@@ -245,9 +245,11 @@ impl TextInput {
     ) {
         let mut changed = false;
         if self.content.as_ref() != text {
+            let is_streaming_append = !self.content.is_empty() && text.starts_with(self.content.as_ref());
             self.content = text.to_string().into();
-            let len = self.content.len();
-            if self.selected_range.end > len || self.selected_range.start > len {
+            if is_streaming_append {
+                self.selected_range = sanitize_selection_for_text(&self.content, self.selected_range.clone());
+            } else {
                 self.selected_range = 0..0;
                 self.selection_reversed = false;
             }
@@ -285,8 +287,14 @@ impl TextInput {
 
     /// Selected substring when a non-empty selection exists and field is not masked.
     pub fn selected_text(&self) -> Option<&str> {
-        (!self.selected_range.is_empty() && !self.masked && self.selected_range.end <= self.content.len())
-            .then(|| &self.content[self.selected_range.clone()])
+        let r = &self.selected_range;
+        (!r.is_empty()
+            && !self.masked
+            && r.start <= r.end
+            && r.end <= self.content.len()
+            && self.content.is_char_boundary(r.start)
+            && self.content.is_char_boundary(r.end))
+        .then(|| &self.content[r.clone()])
     }
 
     /// What is drawn: the placeholder, the text, or one `*` per byte (keeps offsets aligned).
@@ -373,6 +381,8 @@ impl TextInput {
     fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() && self.read_only {
             self.move_to(self.cursor_offset(), window, cx);
+        } else {
+            cx.propagate();
         }
         cx.emit(EscapePressed);
     }
@@ -674,7 +684,7 @@ impl TextInput {
     }
 
     fn move_to_keep_x(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
-        let clamped = offset.min(self.content.len());
+        let clamped = snap_char_boundary(&self.content, offset);
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -701,7 +711,7 @@ impl TextInput {
     }
 
     fn select_to_keep_x(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
-        let offset = offset.min(self.content.len());
+        let offset = snap_char_boundary(&self.content, offset);
         if self.selection_reversed {
             self.selected_range.start = offset
         } else {
@@ -746,7 +756,9 @@ impl TextInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        let a = self.offset_from_utf16(range_utf16.start);
+        let b = self.offset_from_utf16(range_utf16.end);
+        a.min(b)..a.max(b)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -874,6 +886,9 @@ impl EntityInputHandler for TextInput {
     ) {
         if self.read_only {
             return;
+        }
+        if self.marked_range.is_none() {
+            self.push_undo();
         }
         let range = range_utf16
             .as_ref()
@@ -1069,7 +1084,8 @@ impl Element for TextElement {
             });
             let (lines, _) = shape(window, &display, &runs, font_size, width.filter(|_| wraps));
             let height = lines.iter().map(|l| l.size(line_height).height).fold(px(0.), |a, b| a + b).max(line_height);
-            size(width.unwrap_or(px(0.)), height)
+            let natural_width = lines.iter().map(|l| l.size(line_height).width).fold(px(0.), |a, b| a.max(b));
+            size(width.unwrap_or(natural_width), height)
         });
         (id, ())
     }
@@ -1227,6 +1243,29 @@ pub fn selectable_text(
     entity
 }
 
+/// Clamps `offset` to `content.len()` and snaps down to a valid UTF-8 char boundary.
+pub fn snap_char_boundary(content: &str, offset: usize) -> usize {
+    let mut o = offset.min(content.len());
+    while o > 0 && !content.is_char_boundary(o) {
+        o -= 1;
+    }
+    o
+}
+
+/// Validates and resets selection when text changes (including multibyte UTF-8 boundary checks).
+pub fn sanitize_selection_for_text(content: &str, sel: Range<usize>) -> Range<usize> {
+    let len = content.len();
+    if sel.start <= sel.end
+        && sel.end <= len
+        && content.is_char_boundary(sel.start)
+        && content.is_char_boundary(sel.end)
+    {
+        sel
+    } else {
+        0..0
+    }
+}
+
 /// Pure helper returning `(word_start, word_end)` byte offsets for double-click word selection.
 pub fn word_boundaries_at(content: &str, offset: usize) -> (usize, usize) {
     for (idx, w) in content.split_word_bound_indices() {
@@ -1261,5 +1300,21 @@ mod tests {
     #[test]
     fn highlight_style_weight_is_preserved_in_runs() {
         let _ = gpui::FontWeight::BOLD;
+    }
+
+    #[test]
+    fn utf8_boundary_snap_and_selection_sanitize_prevent_multibyte_panics() {
+        let ko = "한글테스트"; // 15 bytes, 3 bytes per char
+        assert_eq!(snap_char_boundary(ko, 0), 0);
+        assert_eq!(snap_char_boundary(ko, 1), 0);
+        assert_eq!(snap_char_boundary(ko, 2), 0);
+        assert_eq!(snap_char_boundary(ko, 3), 3);
+        assert_eq!(snap_char_boundary(ko, 4), 3);
+        assert_eq!(snap_char_boundary(ko, 99), 15);
+
+        assert_eq!(sanitize_selection_for_text(ko, 1..5), 0..0);
+        assert_eq!(sanitize_selection_for_text(ko, 3..9), 3..9);
+        assert_eq!(sanitize_selection_for_text(ko, std::ops::Range { start: 9, end: 3 }), 0..0);
+        assert_eq!(sanitize_selection_for_text(ko, 0..20), 0..0);
     }
 }

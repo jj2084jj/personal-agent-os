@@ -548,11 +548,7 @@ impl Engine {
                 let workspace = match scope {
                     OwnershipScope::Owner => workspace,
                     OwnershipScope::Device { device_id, .. } => {
-                        if self.workspace_matches_device(&workspace, device_id) {
-                            workspace
-                        } else {
-                            resolve_device_workspace(&self.cfg.data_dir, device_id, &workspace, true)?
-                        }
+                        resolve_device_workspace(&self.cfg.data_dir, device_id, &workspace, true)?
                     }
                 };
                 self.create_session_for(agent, model, workspace, scope.clone())
@@ -562,14 +558,9 @@ impl Engine {
                 self.start_task(session_id, text)
             }
             Command::RunWorkflow { mut workflow } => {
-                match scope {
-                    OwnershipScope::Device { device_id, .. }
-                        if !self.workspace_matches_device(&workflow.workspace, device_id) =>
-                    {
-                        workflow.workspace =
-                            resolve_device_workspace(&self.cfg.data_dir, device_id, &workflow.workspace, true)?;
-                    }
-                    _ => {}
+                if let OwnershipScope::Device { device_id, .. } = scope {
+                    workflow.workspace =
+                        resolve_device_workspace(&self.cfg.data_dir, device_id, &workflow.workspace, true)?;
                 }
                 self.start_workflow_for(workflow, scope.clone())
             }
@@ -654,9 +645,21 @@ impl Engine {
             Command::SetModel { session_id, model } => {
                 self.require_session_access(scope, session_id)?;
                 validate_model(model.as_deref())?;
+                let is_busy = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|s| s.current_task)
+                    .and_then(|tid| self.tasks.get(&tid))
+                    .is_some_and(|(_, st)| !st.is_terminal());
                 let s =
                     self.sessions.get_mut(&session_id).ok_or_else(|| err(ErrorCode::NotFound, "no such session"))?;
-                s.model = model.clone();
+                if s.model != model {
+                    s.model = model.clone();
+                    // Respawn idle agent process on next turn so the new `--model` takes effect immediately.
+                    if !is_busy {
+                        s.agent_handle = None;
+                    }
+                }
                 self.emit(session_id, None, EventBody::ModelChanged { model }).map_err(db)?;
                 Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
             }
