@@ -241,6 +241,8 @@ pub struct ChatApp {
     /// Non-blocking feedback toast banner (e.g. "복사됨", "즐겨찾기에 저장됨").
     toast: Option<String>,
     toast_seq: u64,
+    /// Monotonic generation for attached transport event loops so re-pairing ignores stale disconnects.
+    connection_gen: u64,
 }
 
 fn image_format(p: &Path) -> Option<ImageFormat> {
@@ -803,6 +805,7 @@ impl ChatApp {
             last_sent_prompt: None,
             toast: None,
             toast_seq: 0,
+            connection_gen: 0,
         };
         if let Some((conn, events)) = conn {
             this.attach(conn, events, cx);
@@ -823,10 +826,21 @@ impl ChatApp {
     }
 
     fn attach(&mut self, conn: Connection, mut events: UnboundedReceiver<ClientEvent>, cx: &mut Context<Self>) {
+        self.connection_gen = self.connection_gen.wrapping_add(1);
+        let conn_gen = self.connection_gen;
         self.facade.attach_transport(conn);
         cx.spawn(async move |this, cx| {
             while let Some(ev) = events.recv().await {
-                if this.update(cx, |app, cx| app.on_event(ev, cx)).is_err() {
+                let keep_running = this
+                    .update(cx, |app, cx| {
+                        if app.connection_gen != conn_gen {
+                            return false;
+                        }
+                        app.on_event(ev, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
                     break;
                 }
             }
@@ -1369,8 +1383,13 @@ impl ChatApp {
     }
 
     fn connect_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let already_attached = self.facade.has_transport();
         let Some(mut text) = cx.read_from_clipboard().and_then(|i| i.text()) else {
-            self.onboarding_error = Some("클립보드가 비어 있습니다".into());
+            let msg = "클립보드가 비어 있습니다".to_string();
+            self.onboarding_error = Some(msg.clone());
+            if already_attached {
+                self.facade.set_last_error(Some(msg));
+            }
             return cx.notify();
         };
         let result = match &self.connector {
@@ -1381,9 +1400,19 @@ impl ChatApp {
         match result {
             Ok((conn, events)) => {
                 self.onboarding_error = None;
+                self.facade.set_last_error(None);
                 self.attach(conn, events, cx);
+                if already_attached {
+                    self.show_toast("새 초대 코드로 재연결 시도 중...", cx);
+                }
             }
-            Err(e) => self.onboarding_error = Some(format!("초대를 읽을 수 없습니다: {}", localize_error_message(&e))),
+            Err(e) => {
+                let msg = format!("초대를 읽을 수 없습니다: {}", localize_error_message(&e));
+                self.onboarding_error = Some(msg.clone());
+                if already_attached {
+                    self.facade.set_last_error(Some(msg));
+                }
+            }
         }
         cx.notify();
     }
@@ -1845,8 +1874,9 @@ impl ChatApp {
             .into_any_element()
     }
 
-    fn offline_banner(&self) -> impl IntoElement {
+    fn offline_banner(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let can_re_pair = self.connector.is_some();
         div()
             .flex_none()
             .w_full()
@@ -1858,22 +1888,41 @@ impl ChatApp {
             .border_color(t.border_strong)
             .bg(t.surface_panel)
             .flex()
+            .flex_wrap()
             .items_center()
+            .justify_between()
             .gap_2()
-            .child(div().size_2().flex_none().rounded_full().bg(t.status_warn).with_animation(
-                "offline-dot-pulse",
-                motion::reconnect_pulse(),
-                |el, d| el.opacity(d),
-            ))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .text_sm()
-                    .text_color(t.text_primary)
-                    .child("호스트와 재연결 중… (보낸 메시지는 중복 없이 자동 전달됩니다)"),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size_2().flex_none().rounded_full().bg(t.status_warn).with_animation(
+                        "offline-dot-pulse",
+                        motion::reconnect_pulse(),
+                        |el, d| el.opacity(d),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_sm()
+                            .text_color(t.text_primary)
+                            .child("호스트와 재연결 중… (보낸 메시지는 중복 없이 자동 전달됩니다)"),
+                    ),
             )
+            .when(can_re_pair, |d| {
+                d.child(self.btn_secondary(
+                    compact,
+                    "reconnect-paste-invite",
+                    "초대 붙여넣기",
+                    cx,
+                    |this, _, cx| this.connect_from_clipboard(cx),
+                ))
+            })
     }
 
     fn toast_banner(&self, msg: &str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7138,6 +7187,7 @@ impl Render for ChatApp {
                 .chat(compact, keyboard_open, connected, snap.active_session.as_ref(), window, cx)
                 .into_any_element(),
         };
+        let offline_el = (!connected).then(|| self.offline_banner(compact, cx).into_any_element());
         let header_el = self.header(compact, keyboard_open, snap.active_session.as_ref(), cx);
         let last_error = snap.last_error;
         let toast_msg = self.toast.clone();
@@ -7151,7 +7201,7 @@ impl Render for ChatApp {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .when(!connected, |d| d.child(self.offline_banner()))
+            .when_some(offline_el, |d, el| d.child(el))
             .child(header_el)
             .child(body)
             .when_some(last_error, |d, e| {
@@ -7905,5 +7955,23 @@ mod tests {
         for required in ["quota-gauge-", "pao-output-gauge-", "총량 대비 출력", "사용 {used}% / 100%"] {
             assert!(lib_src.contains(required), "missing quota gauge UI token `{required}`");
         }
+    }
+
+    #[test]
+    fn offline_banner_exposes_reconnect_paste_invite_button_for_mobile() {
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        assert!(
+            lib_src.contains("reconnect-paste-invite"),
+            "offline_banner must render a reconnect-paste-invite button when mobile connector is available"
+        );
+        assert!(
+            lib_src.contains("초대 붙여넣기"),
+            "offline_banner must display explicit Korean label '초대 붙여넣기' for mobile re-pairing"
+        );
+        assert!(
+            lib_src.contains("connection_gen"),
+            "App::attach must guard old event loops with a connection generation counter"
+        );
     }
 }
