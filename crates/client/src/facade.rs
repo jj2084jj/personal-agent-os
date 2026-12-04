@@ -403,6 +403,16 @@ pub enum AppIntent {
         model: Option<String>,
         workspace: PathBuf,
     },
+    /// Creates a new session using the selected AI/model (and optional non-default provider profile)
+    /// and automatically dispatches `text` as soon as the host confirms session creation.
+    CreateSessionAndSend {
+        agent: AgentKind,
+        profile_id: Option<String>,
+        model: Option<String>,
+        workspace: PathBuf,
+        mode: SessionMode,
+        text: String,
+    },
     CloseSession(SessionId),
     SendMessage {
         text: String,
@@ -525,6 +535,7 @@ pub enum FacadeError {
     Disconnected,
     OfflineApprovalForbidden,
     NoActiveSession,
+    SessionCreationPending,
     EmptyMessage,
     NoRunningTask,
     SecretInFavoriteForbidden,
@@ -537,6 +548,7 @@ impl fmt::Display for FacadeError {
             Self::Disconnected => write!(f, "host connection is not available"),
             Self::OfflineApprovalForbidden => write!(f, "approvals cannot be queued while offline"),
             Self::NoActiveSession => write!(f, "no session is currently selected"),
+            Self::SessionCreationPending => write!(f, "session creation is already in progress"),
             Self::EmptyMessage => write!(f, "message text cannot be empty"),
             Self::NoRunningTask => write!(f, "active session has no running task to cancel"),
             Self::SecretInFavoriteForbidden => write!(f, "secrets or credentials cannot be saved in prompt favorites"),
@@ -733,6 +745,23 @@ pub struct AdminPanelVm<'a> {
     pub workflows: &'a [WorkflowView],
 }
 
+#[derive(Debug, Clone)]
+struct PendingCreateSend {
+    agent: AgentKind,
+    profile_id: Option<String>,
+    model: Option<String>,
+    text: String,
+}
+
+fn default_profile_for_agent(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Claude => "claude-cli",
+        AgentKind::Agy => "agy-cli",
+        AgentKind::Codex => "codex-cli",
+        AgentKind::Mock => "mock",
+    }
+}
+
 /// Explicit Facade owning `State` + `CommandTransport` + navigation selection.
 pub struct AppFacade<T: CommandTransport = Connection> {
     transport: Option<T>,
@@ -740,6 +769,7 @@ pub struct AppFacade<T: CommandTransport = Connection> {
     selected_session: Option<SessionId>,
     pending_create: Option<CommandId>,
     pending_create_mode: Option<SessionMode>,
+    pending_create_send: Option<PendingCreateSend>,
     pending_send_sessions: HashMap<SessionId, (CommandId, bool)>,
     section: AppSection,
     user_preferences: UserPreferencesVm,
@@ -762,6 +792,7 @@ impl<T: CommandTransport> AppFacade<T> {
             selected_session: None,
             pending_create: None,
             pending_create_mode: None,
+            pending_create_send: None,
             pending_send_sessions: HashMap::new(),
             section: AppSection::Chat,
             user_preferences: UserPreferencesVm::default(),
@@ -799,6 +830,20 @@ impl<T: CommandTransport> AppFacade<T> {
                 if let Some(mode) = self.pending_create_mode.take() {
                     self.session_modes.insert(*sid, mode);
                 }
+                if let Some(pending) = self.pending_create_send.take() {
+                    if let Some(profile_id) =
+                        pending.profile_id.filter(|pid| pid != default_profile_for_agent(pending.agent))
+                    {
+                        let _ = self.send_cmd(Command::SwitchProvider {
+                            session_id: *sid,
+                            profile_id,
+                            model: pending.model,
+                        });
+                    }
+                    if let Ok(send_id) = self.send_cmd(Command::SendMessage { session_id: *sid, text: pending.text }) {
+                        self.pending_send_sessions.insert(*sid, (send_id, false));
+                    }
+                }
             }
             ClientEvent::Host(HostMsg::Event(Event { session_id, body: EventBody::SessionCreated { .. }, .. }))
                 if self.state.session(*session_id).is_none() =>
@@ -810,6 +855,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 self.pending_send_sessions.clear();
                 self.pending_create = None;
                 self.pending_create_mode = None;
+                self.pending_create_send = None;
             }
             ClientEvent::Host(HostMsg::Event(Event {
                 session_id,
@@ -826,6 +872,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 if self.pending_create == Some(*cmd_id) {
                     self.pending_create = None;
                     self.pending_create_mode = None;
+                    self.pending_create_send = None;
                 }
                 self.pending_send_sessions.retain(|_, (pending_cmd_id, _)| pending_cmd_id != cmd_id);
             }
@@ -915,9 +962,29 @@ impl<T: CommandTransport> AppFacade<T> {
             AppIntent::CreateSession { agent, model, workspace } => {
                 let id = self.send_cmd(Command::CreateSession { agent, model, workspace })?;
                 self.pending_create = Some(id);
+                self.pending_create_send = None;
                 if self.pending_create_mode.is_none() {
                     self.pending_create_mode = Some(self.user_preferences.default_session_mode);
                 }
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::CreateSessionAndSend { agent, profile_id, model, workspace, mode, text } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Err(FacadeError::EmptyMessage);
+                }
+                if self.pending_create.is_some() {
+                    return Err(FacadeError::SessionCreationPending);
+                }
+                let id = self.send_cmd(Command::CreateSession { agent, model: model.clone(), workspace })?;
+                self.pending_create = Some(id);
+                self.pending_create_mode = Some(mode);
+                self.pending_create_send = Some(PendingCreateSend {
+                    agent,
+                    profile_id: profile_id.filter(|p| !p.trim().is_empty()),
+                    model,
+                    text: trimmed.to_string(),
+                });
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::CloseSession(session_id) => {
@@ -1381,6 +1448,11 @@ impl<T: CommandTransport> AppFacade<T> {
     /// True while a provider list or on-demand quota refresh query is in flight (`UX-06`).
     pub fn providers_loading(&self) -> bool {
         self.state.providers_loading
+    }
+
+    /// True while a `CreateSession` command is awaiting host confirmation.
+    pub fn is_creating_session(&self) -> bool {
+        self.pending_create.is_some()
     }
 
     /// True once a transport has been attached (e.g. after desktop launch or mobile onboarding).
@@ -2689,5 +2761,200 @@ mod tests {
             app.transport.as_ref().unwrap().commands.borrow().last().map(|(_, c)| c.clone()),
             Some(Command::UpdateRoutingPreferences { preferences: next_vm.routing_preferences() })
         );
+    }
+
+    #[test]
+    fn create_session_and_send_creates_session_and_dispatches_message_on_confirmation() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+
+        let ack = app
+            .dispatch(AppIntent::CreateSessionAndSend {
+                agent: AgentKind::Agy,
+                profile_id: Some("agy-cli".into()),
+                model: Some("auto".into()),
+                workspace: "/work".into(),
+                mode: SessionMode::GeneralChat,
+                text: "  안녕 PAO  ".into(),
+            })
+            .expect("auto-create and send should dispatch CreateSession");
+        let DispatchAck::CommandSent(create_cmd_id) = ack else {
+            panic!("expected CommandSent, got {ack:?}");
+        };
+
+        assert_eq!(
+            app.transport.as_ref().unwrap().commands.borrow().as_slice(),
+            &[(
+                create_cmd_id,
+                Command::CreateSession { agent: AgentKind::Agy, model: Some("auto".into()), workspace: "/work".into() }
+            )]
+        );
+
+        let sid = Uuid::new_v4();
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            id: Uuid::new_v4(),
+            seq: 1,
+            at: 100,
+            session_id: sid,
+            task_id: None,
+            body: EventBody::SessionCreated {
+                agent: AgentKind::Agy,
+                model: Some("auto".into()),
+                workspace: "/work".into(),
+            },
+        })));
+        app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
+            cmd_id: create_cmd_id,
+            outcome: Outcome::Ok { session_id: Some(sid), task_id: None },
+        }));
+
+        assert_eq!(app.selected_session(), Some(sid));
+        assert_eq!(app.session_mode(sid), SessionMode::GeneralChat);
+        let cmds = app.transport.as_ref().unwrap().commands.borrow();
+        assert_eq!(cmds.len(), 2, "expected CreateSession then SendMessage (no redundant SwitchProvider)");
+        assert_eq!(cmds[1].1, Command::SendMessage { session_id: sid, text: "안녕 PAO".into() });
+        assert!(app.snapshot().active_session.is_some_and(|s| s.summary.busy));
+    }
+
+    #[test]
+    fn create_session_and_send_switches_non_default_provider_before_sending() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+
+        let DispatchAck::CommandSent(create_cmd_id) = app
+            .dispatch(AppIntent::CreateSessionAndSend {
+                agent: AgentKind::Codex,
+                profile_id: Some("openai-direct".into()),
+                model: Some("gpt-4.1".into()),
+                workspace: "/work".into(),
+                mode: SessionMode::Orchestration,
+                text: "코드 리뷰해줘".into(),
+            })
+            .expect("should create session")
+        else {
+            panic!("expected CommandSent");
+        };
+
+        let sid = Uuid::new_v4();
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            id: Uuid::new_v4(),
+            seq: 1,
+            at: 100,
+            session_id: sid,
+            task_id: None,
+            body: EventBody::SessionCreated {
+                agent: AgentKind::Codex,
+                model: Some("gpt-4.1".into()),
+                workspace: "/work".into(),
+            },
+        })));
+        app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
+            cmd_id: create_cmd_id,
+            outcome: Outcome::Ok { session_id: Some(sid), task_id: None },
+        }));
+
+        let cmds = app.transport.as_ref().unwrap().commands.borrow();
+        assert_eq!(cmds.len(), 3, "expected CreateSession -> SwitchProvider -> SendMessage");
+        assert_eq!(
+            cmds[1].1,
+            Command::SwitchProvider {
+                session_id: sid,
+                profile_id: "openai-direct".into(),
+                model: Some("gpt-4.1".into()),
+            }
+        );
+        assert_eq!(cmds[2].1, Command::SendMessage { session_id: sid, text: "코드 리뷰해줘".into() });
+    }
+
+    #[test]
+    fn create_session_and_send_rejects_empty_text_without_creating_session() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+
+        let err = app
+            .dispatch(AppIntent::CreateSessionAndSend {
+                agent: AgentKind::Claude,
+                profile_id: None,
+                model: None,
+                workspace: "/work".into(),
+                mode: SessionMode::GeneralChat,
+                text: "   \n\t  ".into(),
+            })
+            .expect_err("blank message must be rejected");
+        assert_eq!(err, FacadeError::EmptyMessage);
+        assert!(app.transport.as_ref().unwrap().commands.borrow().is_empty());
+    }
+
+    #[test]
+    fn create_session_and_send_clears_pending_state_on_error_or_disconnect() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+
+        let DispatchAck::CommandSent(first_create) = app
+            .dispatch(AppIntent::CreateSessionAndSend {
+                agent: AgentKind::Claude,
+                profile_id: None,
+                model: None,
+                workspace: "/work".into(),
+                mode: SessionMode::GeneralChat,
+                text: "첫 메시지".into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected CommandSent");
+        };
+
+        // Host rejects the first CreateSession; pending message must be cleared.
+        app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
+            cmd_id: first_create,
+            outcome: Outcome::Err { code: ErrorCode::InvalidState, message: "failed".into() },
+        }));
+
+        // A later plain CreateSession must NOT auto-send the stale first message.
+        let DispatchAck::CommandSent(second_create) = app
+            .dispatch(AppIntent::CreateSession { agent: AgentKind::Claude, model: None, workspace: "/work".into() })
+            .unwrap()
+        else {
+            panic!("expected CommandSent");
+        };
+        let sid = Uuid::new_v4();
+        app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
+            cmd_id: second_create,
+            outcome: Outcome::Ok { session_id: Some(sid), task_id: None },
+        }));
+
+        let cmds = app.transport.as_ref().unwrap().commands.borrow();
+        assert_eq!(cmds.len(), 2, "stale pending send must not fire after CreateSession error");
+        assert!(matches!(cmds[1].1, Command::CreateSession { .. }));
+    }
+
+    #[test]
+    fn create_session_and_send_prevents_duplicate_session_while_create_in_flight() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+
+        assert!(matches!(
+            app.dispatch(AppIntent::CreateSessionAndSend {
+                agent: AgentKind::Claude,
+                profile_id: None,
+                model: None,
+                workspace: "/work".into(),
+                mode: SessionMode::GeneralChat,
+                text: "첫 번째".into(),
+            }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+
+        // Second rapid submit while CreateSession is still in-flight must not create a second session.
+        let second = app.dispatch(AppIntent::CreateSessionAndSend {
+            agent: AgentKind::Claude,
+            profile_id: None,
+            model: None,
+            workspace: "/work".into(),
+            mode: SessionMode::GeneralChat,
+            text: "두 번째".into(),
+        });
+        assert_eq!(second, Err(FacadeError::SessionCreationPending));
+        assert_eq!(app.transport.as_ref().unwrap().commands.borrow().len(), 1);
     }
 }

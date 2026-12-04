@@ -511,6 +511,7 @@ fn facade_error_code(err: &FacadeError) -> &'static str {
         FacadeError::Disconnected => "disconnected",
         FacadeError::OfflineApprovalForbidden => "offline_approval_forbidden",
         FacadeError::NoActiveSession => "no_active_session",
+        FacadeError::SessionCreationPending => "session_creation_pending",
         FacadeError::EmptyMessage => "empty_message",
         FacadeError::NoRunningTask => "no_running_task",
         FacadeError::SecretInFavoriteForbidden => "secret_in_favorite_forbidden",
