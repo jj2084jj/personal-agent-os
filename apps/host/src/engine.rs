@@ -431,9 +431,12 @@ impl Engine {
                     },
                 );
             }
-            EventBody::AgentAttached { resume_token: Some(t) } => {
+            EventBody::AgentAttached { resume_token } => {
                 if let Some(s) = self.sessions.get_mut(&ev.session_id) {
-                    s.resume_token = Some(t.clone());
+                    if let Some(t) = resume_token {
+                        s.resume_token = Some(t.clone());
+                    }
+                    s.pending_handoff = false;
                 }
             }
             EventBody::AgentExited { .. } => {
@@ -464,13 +467,15 @@ impl Engine {
                     s.model = model.clone();
                 }
             }
-            EventBody::ProviderChanged { profile_id, agent, model, .. } => {
+            EventBody::ProviderChanged { profile_id, agent, model, handoff_messages } => {
                 if let Some(s) = self.sessions.get_mut(&ev.session_id) {
                     s.profile_id = profile_id.clone();
                     s.agent = *agent;
                     s.model = model.clone();
                     s.resume_token = None;
                     s.allowed.clear();
+                    s.skill_tools = None;
+                    s.pending_handoff = *handoff_messages > 0;
                 }
             }
             EventBody::AgentMessage { text } => {
