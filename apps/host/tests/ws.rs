@@ -634,3 +634,71 @@ async fn ws_protocol_v1_e2e_favorites_providers_and_isolation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn set_model_respawns_idle_agent_and_switch_provider_enforces_gates_and_handoff() {
+    let (url, ws_dir) = server().await;
+    let (mut ws, _) = connect(&url, "secret", PROTOCOL_VERSION, Some(0)).await;
+    let mut seen = vec![];
+
+    // 1. Create a Mock session with initial model "sonnet".
+    let Outcome::Ok { session_id: Some(sid), .. } = send_cmd_collect(
+        &mut ws,
+        Command::CreateSession { agent: AgentKind::Mock, model: Some("sonnet".into()), workspace: ws_dir },
+        &mut seen,
+    )
+    .await
+    else {
+        panic!("session creation should succeed");
+    };
+
+    // Helper: send a prompt and wait for the next AgentMessage + Completed.
+    async fn ask_turn(ws: &mut Ws, seen: &mut Vec<HostMsg>, sid: Uuid, prompt: &str) -> String {
+        let out = send_cmd_collect(ws, Command::SendMessage { session_id: sid, text: prompt.into() }, seen).await;
+        assert!(matches!(out, Outcome::Ok { task_id: Some(_), .. }), "{out:?}");
+        let mut reply = String::new();
+        loop {
+            let msg = recv(ws).await;
+            if let HostMsg::Event(Event { session_id, body, .. }) = &msg
+                && *session_id == sid
+            {
+                match body {
+                    EventBody::AgentMessage { text } => reply = text.clone(),
+                    EventBody::TaskStateChanged { state: TaskState::Completed } => return reply,
+                    _ => {}
+                }
+            }
+            seen.push(msg);
+        }
+    }
+
+    // Turn 1 runs on "sonnet".
+    assert_eq!(ask_turn(&mut ws, &mut seen, sid, "model?").await, "model=sonnet handoff=0");
+
+    // 2. Slice 1: Change model mid-session -> idle handle is dropped and next turn uses "opus".
+    let out =
+        send_cmd_collect(&mut ws, Command::SetModel { session_id: sid, model: Some("opus".into()) }, &mut seen).await;
+    assert!(matches!(out, Outcome::Ok { session_id: Some(s), .. } if s == sid));
+    assert_eq!(ask_turn(&mut ws, &mut seen, sid, "model?").await, "model=opus handoff=0");
+
+    // 3. Slice 3: Unverified CLI profile (`agy-cli`) is rejected fail-closed by POL-AUTH-04.
+    let blocked = send_cmd_collect(
+        &mut ws,
+        Command::SwitchProvider { session_id: sid, profile_id: "agy-cli".into(), model: Some("gemini-2.5-pro".into()) },
+        &mut seen,
+    )
+    .await;
+    assert!(matches!(blocked, Outcome::Err { code: ErrorCode::BadRequest, .. }), "{blocked:?}");
+
+    // 4. Slice 3: Switching provider to `"mock"` with a new model clears resume_token and hands off prior turns.
+    let switched = send_cmd_collect(
+        &mut ws,
+        Command::SwitchProvider { session_id: sid, profile_id: "mock".into(), model: Some("gpt-4.1".into()) },
+        &mut seen,
+    )
+    .await;
+    assert!(matches!(switched, Outcome::Ok { session_id: Some(s), .. } if s == sid));
+    let reply = ask_turn(&mut ws, &mut seen, sid, "model?").await;
+    assert!(reply.starts_with("model=gpt-4.1 handoff="), "expected handoff on switched provider: {reply}");
+    assert!(!reply.ends_with("handoff=0"), "expected non-zero handoff messages: {reply}");
+}

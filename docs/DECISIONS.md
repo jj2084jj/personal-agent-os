@@ -190,3 +190,13 @@
      - 메모리를 `AuthorProfile`/`SiteMemory`/`ProjectMemory`/`ExecutionTrace`/`EvaluationRecord` 5계층으로 분리하고 저자 격리(`author_id`)를 강제한다.
      - 읽기 전용 `reflector` 에이전트를 작업 종료 시 1회만 실행(Idle LLM 호출 0회)해 `ImprovementCandidate`만 추출하며, `promote_candidate`는 **불변 Holdout 통과 + Owner/저자 명시 승인** 둘 다 충족할 때만 승격을 허용한다.
 - 결과: 외부 런타임 중복 없이 환각 억제(`DecisionGate`), 고난도 품질 비교(`ParallelFanOut`), 중단 복구(`DurableRun`), 안전한 누적 학습(`Candidate-Only Reflection`)을 모두 PAO 보안 경계 안에서 달성한다.
+
+## ADR-028 `ProviderRegistry` 단일 원천화 및 세션 내 타사 모델·프로바이더 전환 아키텍처
+- 상태: Accepted (2026-12-04)
+- 맥락: 현재 `Command::SetModel`은 `Session.model`만 갱신하고 실행 중인 `agent_handle`을 유지해 세션 중간 모델 변경이 실제 프로세스에 즉시 반영되지 않는다. 또한 `AgentKind`가 세션 생성 시 고정되어 Claude ↔ Codex(GPT) ↔ Antigravity(Gemini) 간 세션 내 전환이 불가능하며, `crates/agents/src/providers.rs`의 `ProviderRegistry`가 관리 화면 조회용으로만 쓰이고 UI 모델 목록(`crates/ui/src/lib.rs`)과 실제 `Engine::ensure_agent()` 실행 경로가 분리되어 있다.
+- 결정: 상세 설계는 `docs/MODEL_SWITCHING_ARCHITECTURE.md`에 두고 다음 4단계를 순차 적용한다.
+  1. **동일 런타임 내 모델 즉시 반영:** 유휴 세션의 `Command::SetModel` 처리 시 `s.agent_handle`을 드롭(기존 `resume_token` 유지)해 다음 `SendMessage`에서 새 `--model`로 재스폰되도록 수정한다. 실행 중 턴에서는 fail-closed(`InvalidState`)로 차단한다.
+  2. **카탈로그 단일 원천화:** `ProviderStatusWire`에 모델 카탈로그·검증 상태(`ADR-009`)를 additive 필드로 추가해 UI가 `ProviderRegistry`를 단일 원천으로 렌더링하고, `Engine`도 `ProviderRegistry` 정책 게이트(`POL-AUTH-04`, `POL-BUDGET-02/05`)를 거쳐 모델을 검증한다.
+  3. **세션 내 타사 전환(`Command::SwitchProvider`):** 타사 프로바이더 전환 시 `agent_handle`·`resume_token`·세션 승인 캐시(`s.allowed`)를 초기화하고, `events.db`의 최근 대화 내역(비밀·민감 도구 출력 제외)을 새 런타임 첫 턴 컨텍스트로 핸드오프한다.
+  4. **Direct/Local API 어댑터 연결:** `providers.rs`의 `anthropic-direct`, `openai-direct`, `google-direct`, `local-api`를 `crates/agents/src/api/` HTTP 스트리밍 어댑터로 구현해, CLI `resume_token` 제약 없는 무중단 타사 전환과 `MeteredUsd` 하드캡을 지원한다.
+- 결과: UI·Host·어댑터 간 모델 정의 중복이 사라지고, 세션 중단 없이 동일 런타임 모델 교체 및 타사 프로바이더 전환을 PAO 보안·예산 경계 안에서 일관되게 처리할 수 있다.

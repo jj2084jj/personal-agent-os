@@ -241,6 +241,16 @@ pub fn classify_orchestration_intent(input: &str) -> IntentClassification {
     }
 }
 
+/// Automatically assigns a concrete `SessionMode` from the user's opening prompt without
+/// blocking free-form conversation: clear browser/blog cues route to their specialized modes,
+/// and all other prompts default cleanly to `SessionMode::GeneralChat`.
+pub fn auto_assign_session_mode(input: &str) -> SessionMode {
+    match classify_orchestration_intent(input) {
+        IntentClassification::Matched(mode) => mode,
+        IntentClassification::Ambiguous { .. } => SessionMode::GeneralChat,
+    }
+}
+
 /// Quick-insert prompt or slash-skill favorite (`POL-UI-03`).
 /// Clicking a favorite only inserts `body` into the composer and never auto-sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,6 +375,7 @@ pub enum AppIntent {
     CloseSession(SessionId),
     SendMessage { text: String },
     SetModel { model: Option<String> },
+    SwitchProvider { profile_id: String, model: Option<String> },
     RespondApproval { approval_id: ApprovalId, action_hash: String, response: ApprovalResponse },
     CancelActiveTask,
     EmergencyStop,
@@ -448,6 +459,7 @@ impl std::error::Error for FacadeError {}
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSummaryVm {
     pub id: SessionId,
+    pub profile_id: Option<String>,
     pub agent: AgentKind,
     pub model: Option<String>,
     pub workspace: PathBuf,
@@ -463,6 +475,7 @@ impl From<&Session> for SessionSummaryVm {
     fn from(s: &Session) -> Self {
         Self {
             id: s.id,
+            profile_id: s.profile_id.clone(),
             agent: s.agent,
             model: s.model.clone(),
             workspace: s.workspace.clone(),
@@ -813,6 +826,11 @@ impl<T: CommandTransport> AppFacade<T> {
             AppIntent::SetModel { model } => {
                 let session_id = self.selected_session.ok_or(FacadeError::NoActiveSession)?;
                 let id = self.send_cmd(Command::SetModel { session_id, model })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::SwitchProvider { profile_id, model } => {
+                let session_id = self.selected_session.ok_or(FacadeError::NoActiveSession)?;
+                let id = self.send_cmd(Command::SwitchProvider { session_id, profile_id, model })?;
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::RespondApproval { approval_id, action_hash, response } => {
@@ -1975,6 +1993,14 @@ mod tests {
                     egress: "approved_cloud".into(),
                     gate_ready: true,
                     gate_reason: None,
+                    display_name: "Claude Code CLI".into(),
+                    default_model: "sonnet".into(),
+                    models: vec![ProviderModelWire {
+                        model_id: "sonnet".into(),
+                        label: "Sonnet".into(),
+                        verification: "verified".into(),
+                        failure_reason: None,
+                    }],
                 }],
             },
         }));
@@ -2035,6 +2061,12 @@ mod tests {
                 "expected Ambiguous ask-back for `{vague}`"
             );
         }
+
+        // Free-form conversation auto-assigns without ever blocking.
+        assert_eq!(auto_assign_session_mode("https://example.com 최저가 비교해줘"), SessionMode::BrowserTask);
+        assert_eq!(auto_assign_session_mode("네이버 블로그 초안 작성해줘"), SessionMode::BlogPost);
+        assert_eq!(auto_assign_session_mode("안녕 오늘 뭐하지?"), SessionMode::GeneralChat);
+        assert_eq!(auto_assign_session_mode("도와줘"), SessionMode::GeneralChat);
     }
 
     #[test]
@@ -2138,5 +2170,48 @@ mod tests {
             outcome: Outcome::Err { code: ErrorCode::Internal, message: "boom".into() },
         }));
         assert!(!app.snapshot().active_session.unwrap().summary.busy);
+    }
+
+    #[test]
+    fn switch_provider_dispatches_command_and_updates_active_session_projection() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+        let sid = Uuid::now_v7();
+        app.on_event(&host_ev(
+            1,
+            sid,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: Some("sonnet".into()),
+                workspace: "/w".into(),
+            },
+        ));
+
+        assert!(matches!(
+            app.dispatch(AppIntent::SwitchProvider {
+                profile_id: "openai-direct".into(),
+                model: Some("gpt-4.1".into()),
+            }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+
+        app.on_event(&host_ev(
+            2,
+            sid,
+            None,
+            EventBody::ProviderChanged {
+                profile_id: "openai-direct".into(),
+                agent: AgentKind::Codex,
+                model: Some("gpt-4.1".into()),
+                handoff_messages: 2,
+            },
+        ));
+
+        let active = app.snapshot().active_session.expect("active session");
+        assert_eq!(active.summary.profile_id.as_deref(), Some("openai-direct"));
+        assert_eq!(active.summary.agent, AgentKind::Codex);
+        assert_eq!(active.summary.model.as_deref(), Some("gpt-4.1"));
+        assert!(active.items.iter().any(|it| matches!(it, Item::Notice(t) if t.contains("openai-direct"))));
     }
 }

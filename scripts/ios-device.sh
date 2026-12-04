@@ -8,6 +8,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/.."
 udid="$1"
 : "${PAO_RELAY_URL:?set PAO_RELAY_URL}"
+echo "Running PAO UI UX regression gate..."
+cargo test -p pao-ui --lib --quiet
 invite="$(./target/release/pao-host pair | grep '^{')"
 out="target/ios-device"
 PAO_INVITE="$invite" PAO_WORKSPACE="${PAO_WORKSPACE:-}" \

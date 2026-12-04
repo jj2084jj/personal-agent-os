@@ -6,21 +6,22 @@ pub mod icons;
 pub mod input;
 pub mod markdown;
 pub mod motion;
+pub mod native_ios_input;
 pub mod tokens;
 
 pub use tokens::*;
 
 use gpui::{
     AnimationExt, AnyElement, App, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla, Image, ImageFormat,
-    KeyBinding, ScrollHandle, SharedString, Window, WindowHandle, WindowOptions, actions, deferred, div, hsla, img,
-    prelude::*, px, relative, rgb,
+    KeyBinding, MouseButton, ScrollHandle, SharedString, Window, WindowHandle, WindowOptions, actions, deferred, div,
+    hsla, img, prelude::*, px, relative, rgb,
 };
 use icons::{LucideIcon, lucide_icon};
-use input::{EscapePressed, Submitted, TextInput, selectable_text};
+use input::{EscapePressed, Submitted, TextInput, selectable_text, selectable_text_fit};
 use pao_client::facade::{
     ActiveSessionVm, AdminResource, AppFacade, AppIntent, AppSection, AppSnapshot, AppearanceMode,
-    DEFAULT_CHAT_PAGE_SIZE, DispatchAck, FacadeError, IntentClassification, MediaViewState, SessionMode,
-    SessionSummaryVm, agent_display_label, agent_short_label, classify_orchestration_intent, is_always_ask_tool,
+    DEFAULT_CHAT_PAGE_SIZE, DispatchAck, FacadeError, MediaViewState, SessionMode, SessionSummaryVm,
+    agent_display_label, agent_short_label, auto_assign_session_mode, is_always_ask_tool,
 };
 use pao_client::{ClientEvent, Connection, Item};
 use pao_protocol::*;
@@ -188,10 +189,10 @@ pub struct ChatApp {
     show_model_picker: bool,
     /// Left navigation aside drawer open/closed state (`UX-03`).
     aside_open: bool,
-    /// Composer right-side model menu-select open/closed state (`UX-01`).
-    show_composer_model_menu: bool,
-    /// Currently open `select_dropdown` menu key (at most one dropdown open at a time).
+    /// Currently open floating select popover key (mutually exclusive across all selects).
     open_select: Option<&'static str>,
+    /// Small tools button popover for saved prompt/skill favorites above the composer.
+    show_favorites_tray: bool,
     /// Whether incoming streaming events should auto-scroll to the bottom (`UX-05`).
     auto_follow_bottom: bool,
     /// Throttle guard for reverse history pagination (`UX-05`).
@@ -255,6 +256,87 @@ fn truncate_chars(s: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// Translates English host/protocol/network error messages into clear Korean for the UI.
+fn localize_error_message(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "알 수 없는 오류가 발생했습니다.".into();
+    }
+    // Already contains Korean characters: keep as-is.
+    if trimmed.chars().any(|c| ('가'..='힣').contains(&c)) {
+        return trimmed.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("not_found_error") || lower.contains("api error: 404") {
+        return "선택한 모델을 현재 런타임에서 찾을 수 없습니다 (404). 다른 모델이나 런타임을 선택하세요.".into();
+    }
+    if lower.contains("unparseable message") || lower.contains("failed to parse") || lower.contains("unknown variant") {
+        return "호스트와 메시지 형식이 맞지 않습니다. Mac 호스트를 최신 버전으로 재시작해 주세요.".into();
+    }
+    if lower.contains("host connection is not available")
+        || lower.contains("disconnected")
+        || lower.contains("not connected")
+    {
+        return "호스트에 연결되어 있지 않습니다. 연결 상태를 확인해 주세요.".into();
+    }
+    if lower.contains("connection refused") || lower.contains("connect error") || lower.contains("websocket") {
+        return "호스트 서버에 연결할 수 없습니다. 서버 실행 상태와 네트워크를 확인해 주세요.".into();
+    }
+    if lower.contains("approvals cannot be queued while offline") {
+        return "오프라인 상태에서는 승인할 수 없습니다. 재연결 후 다시 시도해 주세요.".into();
+    }
+    if lower.contains("no session is currently selected")
+        || lower.contains("session not found")
+        || lower.contains("no active session")
+    {
+        return "선택된 세션이 없습니다. 먼저 새 세션을 만들거나 세션을 선택해 주세요.".into();
+    }
+    if lower.contains("message text cannot be empty") {
+        return "메시지 내용을 입력해 주세요.".into();
+    }
+    if lower.contains("no running task") {
+        return "현재 중지할 실행 중인 작업이 없습니다.".into();
+    }
+    if lower.contains("secrets or credentials cannot be saved") {
+        return "보안 정책상 API 키·토큰·비밀번호는 즐겨찾기에 저장할 수 없습니다.".into();
+    }
+    if lower.contains("favorite was not found") || lower.contains("favorite not found") {
+        return "저장된 프롬프트를 찾을 수 없습니다.".into();
+    }
+    if lower.contains("this build cannot pair") {
+        return "이 빌드에서는 기기 페어링을 지원하지 않습니다.".into();
+    }
+    if lower.contains("invite") || lower.contains("pairing code") || lower.contains("pair code") {
+        return "초대 코드 형식이 올바르지 않거나 만료되었습니다. Mac에서 다시 복사해 주세요.".into();
+    }
+    if lower.contains("unauthorized")
+        || lower.contains("invalid token")
+        || lower.contains("owner role")
+        || lower.contains("forbidden")
+    {
+        return "권한이 없습니다. Mac 호스트(소유자)에서 실행하거나 기기 연결을 다시 확인해 주세요.".into();
+    }
+    if lower.contains("failed to spawn") || lower.contains("no such file or directory") {
+        return "실행 파일(CLI)을 찾지 못했거나 시작에 실패했습니다. Mac 호스트에 해당 CLI가 설치되어 있는지 확인해 주세요.".into();
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.".into();
+    }
+    if lower.contains("budget") || lower.contains("cost cap") {
+        return "설정된 작업 예산 한도를 초과해 작업이 중단되었습니다.".into();
+    }
+    if lower.contains("policy") || lower.contains("denied") {
+        return "보안 정책에 의해 요청이 차단되었습니다.".into();
+    }
+    if lower.contains("expired") {
+        return "유효 시간이 만료되었습니다. 다시 요청해 주세요.".into();
+    }
+    if lower.contains("too large") || lower.contains("truncated") {
+        return "데이터 크기가 제한을 초과했습니다.".into();
+    }
+    format!("요청을 처리하는 중 오류가 발생했습니다. ({trimmed})")
 }
 
 fn model_display_label(model: Option<&str>) -> String {
@@ -492,8 +574,8 @@ impl ChatApp {
             show_sessions: false,
             show_model_picker: false,
             aside_open: false,
-            show_composer_model_menu: false,
             open_select: None,
+            show_favorites_tray: false,
             auto_follow_bottom: true,
             last_loaded_total: None,
             expanded_approvals: HashSet::new(),
@@ -521,6 +603,18 @@ impl ChatApp {
         if let Some((conn, events)) = conn {
             this.attach(conn, events, cx);
         }
+        let (focus_tx, mut focus_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        native_ios_input::set_on_focus_change(move || {
+            let _ = focus_tx.send(());
+        });
+        cx.spawn(async move |this, cx| {
+            while focus_rx.recv().await.is_some() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         this
     }
 
@@ -795,7 +889,7 @@ impl ChatApp {
         } else {
             self.draft_model = model;
         }
-        self.show_composer_model_menu = false;
+        self.open_select = None;
         self.show_model_picker = false;
         self.show_toast(format!("모델 설정: {label}"), cx);
     }
@@ -822,6 +916,14 @@ impl ChatApp {
         }
     }
 
+    fn dismiss_overlays_and_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        native_ios_input::blur();
+        window.blur(cx);
+        self.open_select = None;
+        self.show_favorites_tray = false;
+        cx.notify();
+    }
+
     fn handle_escape(&mut self, cx: &mut Context<Self>) {
         if self.pending_confirm.take().is_some() {
             return cx.notify();
@@ -833,8 +935,8 @@ impl ChatApp {
             self.aside_open = false;
             return cx.notify();
         }
-        if self.show_composer_model_menu {
-            self.show_composer_model_menu = false;
+        if self.show_favorites_tray {
+            self.show_favorites_tray = false;
             return cx.notify();
         }
         if self.show_model_picker {
@@ -858,6 +960,9 @@ impl ChatApp {
     }
 
     fn save_composer_as_favorite(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        let body = native_ios_input::get_text();
+        #[cfg(not(target_os = "ios"))]
         let body = self.composer.read(cx).text().to_string();
         let mode = SessionMode::Orchestration;
         match self.facade.dispatch(AppIntent::SavePromptFavorite {
@@ -882,7 +987,7 @@ impl ChatApp {
                 cx.notify();
             }
             Err(e) => {
-                self.facade.set_last_error(Some(e.to_string()));
+                self.facade.set_last_error(Some(localize_error_message(&e.to_string())));
                 cx.notify();
             }
         }
@@ -915,18 +1020,26 @@ impl ChatApp {
                 cx.notify();
             }
             Err(e) => {
-                self.favorite_error = Some(e.to_string());
+                self.favorite_error = Some(localize_error_message(&e.to_string()));
                 cx.notify();
             }
         }
     }
 
     fn insert_into_composer(&mut self, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        {
+            let _ = window;
+            native_ios_input::set_text(body);
+        }
+        #[cfg(not(target_os = "ios"))]
         self.composer.update(cx, |c, cx| c.set_text(body, window, cx));
+        self.show_favorites_tray = false;
         if self.view == View::Settings {
             self.view = View::Chat;
             let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
         }
+        #[cfg(not(target_os = "ios"))]
         window.focus(&self.composer.read(cx).focus_handle(cx), cx);
         self.show_toast("입력창에 삽입됨 (확인 후 전송하세요)", cx);
     }
@@ -939,12 +1052,14 @@ impl ChatApp {
         if text.trim().is_empty() {
             return;
         }
+        self.show_favorites_tray = false;
+        self.open_select = None;
         // Internally auto-assign whether this turn is a task or general conversation; never block sending.
-        let inferred_mode = match classify_orchestration_intent(&text) {
-            IntentClassification::Matched(mode) => mode,
-            IntentClassification::Ambiguous { .. } => SessionMode::GeneralChat,
-        };
-        let _ = self.facade.dispatch(AppIntent::SetSessionMode { session_id: sid, mode: inferred_mode });
+        let active_mode = self.facade.session_mode(sid);
+        if active_mode == SessionMode::Orchestration {
+            let assigned = auto_assign_session_mode(&text);
+            let _ = self.facade.dispatch(AppIntent::SetSessionMode { session_id: sid, mode: assigned });
+        }
         self.last_sent_prompt = Some(text.clone());
         self.facade.set_last_error(None);
         self.auto_follow_bottom = true;
@@ -958,10 +1073,19 @@ impl ChatApp {
             self.facade.set_last_error(Some("먼저 세션을 만드세요".into()));
             return cx.notify();
         }
+        #[cfg(target_os = "ios")]
+        let draft = native_ios_input::get_text();
+        #[cfg(not(target_os = "ios"))]
         let draft = self.composer.read(cx).text().to_string();
         if draft.trim().is_empty() {
             return;
         }
+        #[cfg(target_os = "ios")]
+        let text = {
+            let _ = window;
+            native_ios_input::take_text()
+        };
+        #[cfg(not(target_os = "ios"))]
         let text = self.composer.update(cx, |c, cx| c.take(window, cx));
         self.send_prompt_text(text, cx);
     }
@@ -1013,7 +1137,7 @@ impl ChatApp {
                 self.onboarding_error = None;
                 self.attach(conn, events, cx);
             }
-            Err(e) => self.onboarding_error = Some(format!("초대를 읽을 수 없습니다: {e}")),
+            Err(e) => self.onboarding_error = Some(format!("초대를 읽을 수 없습니다: {}", localize_error_message(&e))),
         }
         cx.notify();
     }
@@ -1081,7 +1205,7 @@ impl ChatApp {
             .border_color(t.border_subtle)
             .bg(t.surface_strong)
             .text_xs()
-            .text_color(t.text_secondary)
+            .text_color(t.text_muted)
             .cursor_pointer()
             .hover(move |s| s.border_color(t.border_focus).text_color(t.text_accent))
             .active(|s| s.opacity(0.72))
@@ -1151,6 +1275,9 @@ impl ChatApp {
             .flex()
             .items_center()
             .justify_center()
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
             .px_4()
             .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
             .when(!compact, |d| d.py_1())
@@ -1182,6 +1309,9 @@ impl ChatApp {
             .flex()
             .items_center()
             .justify_center()
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
             .px_3()
             .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
             .when(!compact, |d| d.py_1())
@@ -1215,6 +1345,9 @@ impl ChatApp {
             .flex()
             .items_center()
             .justify_center()
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
             .px_3()
             .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
             .when(!compact, |d| d.py_1())
@@ -1232,6 +1365,44 @@ impl ChatApp {
             .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
     }
 
+    /// Single selectable row inside an open select-box dropdown list.
+    fn select_option(
+        &self,
+        compact: bool,
+        id: impl Into<SharedString>,
+        label: &str,
+        selected: bool,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let t = self.theme;
+        div()
+            .id(id.into())
+            .flex_shrink_0()
+            .w_full()
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
+            .when(!compact, |d| d.py_1p5())
+            .rounded(px(RADIUS_INPUT_MD))
+            .bg(if selected { t.surface_strong } else { t.surface_elevated })
+            .text_sm()
+            .text_color(if selected { t.text_accent } else { t.text_primary })
+            .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.surface_strong))
+            .active(|s| s.opacity(0.75))
+            .child(div().flex_1().min_w_0().truncate().child(label.to_string()))
+            .when(selected, |d| d.child(div().flex_none().text_xs().text_color(t.text_accent).child("선택됨")))
+            .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
+    }
+
     /// Status alert pill with a semantic dot indicator and neutral surface (never status-filled).
     fn btn_status_pill(
         &self,
@@ -1246,6 +1417,9 @@ impl ChatApp {
         div()
             .id(id.into())
             .flex_none()
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap_2()
@@ -1263,7 +1437,7 @@ impl ChatApp {
             .hover(move |s| s.border_color(t.border_focus))
             .active(|s| s.opacity(0.72))
             .child(div().size_2().flex_none().rounded_full().bg(dot_color))
-            .child(label.to_string())
+            .child(div().min_w_0().truncate().child(label.to_string()))
             .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
     }
 
@@ -1283,6 +1457,9 @@ impl ChatApp {
             .flex()
             .items_center()
             .justify_center()
+            .max_w_full()
+            .min_w_0()
+            .overflow_hidden()
             .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3().py_2())
             .when(!compact, |d| d.px_3().py_1())
             .rounded(px(RADIUS_PILL))
@@ -1372,6 +1549,8 @@ impl ChatApp {
                     .bg(t.surface_elevated)
                     .shadow_md()
                     .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                         if this.open_select == Some(key) {
                             this.open_select = None;
@@ -1382,6 +1561,7 @@ impl ChatApp {
                         let cb = on_select.clone();
                         div()
                             .id(SharedString::from(format!("select-{key}-opt-{idx}")))
+                            .flex_shrink_0()
                             .w_full()
                             .min_w_0()
                             .flex()
@@ -1422,8 +1602,10 @@ impl ChatApp {
     fn offline_banner(&self) -> impl IntoElement {
         let t = self.theme;
         div()
+            .flex_none()
             .w_full()
             .min_w_0()
+            .overflow_hidden()
             .px_4()
             .py_2()
             .border_b_1()
@@ -1441,6 +1623,7 @@ impl ChatApp {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .text_sm()
                     .text_color(t.text_primary)
                     .child("호스트와 재연결 중… (보낸 메시지는 중복 없이 자동 전달됩니다)"),
@@ -1553,7 +1736,6 @@ impl ChatApp {
             View::Settings => this.open_settings(cx),
         })
     }
-
     fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let overview = self.facade.overview();
@@ -1593,7 +1775,6 @@ impl ChatApp {
                         }))
                     }),
             )
-            .child(self.nav_pills(compact, "side-nav", inbox_badge, cx))
             .when(inbox_badge > 0, |d| {
                 let alert_text = if uncertain_count > 0 && pending_count > 0 {
                     format!("결과 불명 {uncertain_count}건 · 승인 대기 {pending_count}건 →")
@@ -1732,6 +1913,8 @@ impl ChatApp {
                                                 this.show_sessions = false;
                                                 this.auto_follow_bottom = true;
                                                 this.scroll.scroll_to_bottom();
+                                                #[cfg(target_os = "ios")]
+                                                let _ = window;
                                                 #[cfg(not(target_os = "ios"))]
                                                 window.focus(&this.composer.read(cx).focus_handle(cx), cx);
                                                 cx.notify();
@@ -1851,7 +2034,7 @@ impl ChatApp {
             Item::User(text) => {
                 let text_copy = text.clone();
                 let text_resend = text.clone();
-                let selectable = selectable_text(
+                let selectable = selectable_text_fit(
                     SharedString::from(format!("sel-user-{session_id}-{i}")),
                     text.clone(),
                     vec![],
@@ -1862,12 +2045,14 @@ impl ChatApp {
                 div()
                     .w_full()
                     .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .justify_end()
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
+                            .flex_shrink_0()
                             .flex()
                             .flex_col()
                             .items_end()
@@ -1876,6 +2061,7 @@ impl ChatApp {
                                 div()
                                     .min_w_0()
                                     .max_w(relative(0.85))
+                                    .flex_shrink_0()
                                     .px_3()
                                     .py_2()
                                     .rounded(px(RADIUS_CARD_LG))
@@ -1936,6 +2122,7 @@ impl ChatApp {
                     .w_full()
                     .min_w_0()
                     .max_w(px(760.))
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -1975,9 +2162,10 @@ impl ChatApp {
                     .into_any_element()
             }
             Item::Notice(text) => {
+                let localized = localize_error_message(text);
                 let selectable = selectable_text(
                     SharedString::from(format!("sel-notice-{session_id}-{i}")),
-                    text.clone(),
+                    localized,
                     vec![],
                     sel_bg,
                     window,
@@ -1986,6 +2174,7 @@ impl ChatApp {
                 div()
                     .w_full()
                     .min_w_0()
+                    .flex_shrink_0()
                     .pl_3()
                     .py_1()
                     .border_l_2()
@@ -2042,6 +2231,7 @@ impl ChatApp {
                 div()
                     .w_full()
                     .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -2054,6 +2244,9 @@ impl ChatApp {
                     .text_sm()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
                             .flex()
                             .items_start()
                             .gap_2()
@@ -2370,11 +2563,18 @@ impl ChatApp {
                     })
                     .child(
                         div()
+                            .id("header-title-btn")
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_color(t.text_primary)
                             .font_weight(FontWeight::MEDIUM)
+                            .when(compact, |d| {
+                                d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_sessions = true;
+                                    cx.notify();
+                                }))
+                            })
                             .child(title),
                     )
                     .when(compact && inbox_badge > 0, |d| {
@@ -2614,6 +2814,10 @@ impl ChatApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.dismiss_overlays_and_blur(window, cx)),
+                    )
                     .px_4()
                     .when(compact && keyboard_open, |d| d.py_2())
                     .when(!(compact && keyboard_open), |d| d.py_4())
@@ -2751,19 +2955,33 @@ impl ChatApp {
     ) -> impl IntoElement {
         let t = self.theme;
         let line = window.line_height();
-        let focused = self.composer.read(cx).is_focused(window);
+        let focused = self.composer.read(cx).is_focused(window) || native_ios_input::is_focused();
         let selected_sid = self.facade.selected_session();
         let active_session = self.facade.active_session();
         let active_agent = active_session.map(|s| s.agent).unwrap_or(self.draft_agent);
+        let active_profile_id = active_session.map(|s| {
+            s.profile_id.clone().unwrap_or_else(|| {
+                match s.agent {
+                    AgentKind::Claude | AgentKind::Mock => "claude-cli",
+                    AgentKind::Agy => "agy-cli",
+                    AgentKind::Codex => "codex-cli",
+                }
+                .to_string()
+            })
+        });
         let active_model = match active_session {
             Some(s) => s.model.as_deref(),
             None => self.draft_model.as_deref().or_else(|| self.facade.user_preferences().default_model.as_deref()),
         };
         let active_model_label = model_display_label(active_model);
-        let selector_badge_label = format!("{} · {}", agent_short_label(active_agent), active_model_label);
-
-        // Favorite prompts & skills bar (`POL-UI-03`; hides while mobile keyboard is open).
-        let show_top_bars = !(compact && keyboard_open);
+        let registry_providers: Vec<ProviderStatusWire> =
+            self.facade.admin_panel().providers.as_ref().map(|list| list.to_vec()).unwrap_or_default();
+        let active_provider_short = active_profile_id
+            .as_deref()
+            .and_then(|pid| registry_providers.iter().find(|p| p.id == pid))
+            .map(|p| if p.display_name.is_empty() { p.id.clone() } else { p.display_name.clone() })
+            .unwrap_or_else(|| agent_short_label(active_agent).to_string());
+        let selector_badge_label = format!("{active_provider_short} · {active_model_label}");
 
         // Favorite prompts & skills bar (`POL-UI-03`: click inserts into composer without auto-sending).
         let mut fav_chips: Vec<AnyElement> = self
@@ -2800,120 +3018,267 @@ impl ChatApp {
             .into_any_element(),
         );
 
-        let model_menu = self.show_composer_model_menu.then(|| {
-            let presets = models_for_agent(active_agent);
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .rounded(px(RADIUS_INPUT_MD))
-                .border_1()
-                .border_color(t.border_strong)
-                .bg(t.surface_elevated)
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_start()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            div().flex_1().when(compact, |d| d.w_full()).when(!compact, |d| d.min_w(px(160.))).child(
-                                self.select_dropdown(
+        let favorites_tray = self.show_favorites_tray.then(|| {
+            deferred(
+                div()
+                    .id("composer-favorites-tray")
+                    .occlude()
+                    .absolute()
+                    .bottom_full()
+                    .left_0()
+                    .right_0()
+                    .mb_2()
+                    .max_h(px(150.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .bg(t.surface_elevated)
+                    .shadow_lg()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .children(fav_chips)
+                    .with_spring("anim-favorites-tray", motion::spring_popover(), |el, v| {
+                        let op = v.clamp(0.0, 1.0);
+                        el.opacity(op).mb(px(8.0 - 6.0 * (1.0 - op)))
+                    }),
+            )
+            .with_priority(20)
+        });
+        let composer_model_open = self.open_select == Some("composer-model");
+        let model_menu = composer_model_open.then(|| {
+            let selected_agent = self.draft_agent;
+            let provider_groups: Vec<AnyElement> = if !registry_providers.is_empty() {
+                registry_providers
+                    .iter()
+                    .enumerate()
+                    .map(|(p_idx, p)| {
+                        let display_name =
+                            if p.display_name.is_empty() { p.id.clone() } else { p.display_name.clone() };
+                        let header_text = if p.gate_ready {
+                            format!("{display_name} · {}", p.billing)
+                        } else {
+                            format!("{display_name} · 격리 검증 대기 (POL-AUTH-04)")
+                        };
+                        let mapped_agent = if p.id == "agy-cli" || p.provider == "antigravity" {
+                            AgentKind::Agy
+                        } else if p.id == "codex-cli" || p.provider == "openai" {
+                            AgentKind::Codex
+                        } else {
+                            AgentKind::Claude
+                        };
+                        let models: Vec<ProviderModelWire> = if p.models.is_empty() {
+                            vec![ProviderModelWire {
+                                model_id: p.default_model.clone(),
+                                label: if p.default_model.is_empty() {
+                                    "기본".to_string()
+                                } else {
+                                    p.default_model.clone()
+                                },
+                                verification: "candidate".to_string(),
+                                failure_reason: None,
+                            }]
+                        } else {
+                            p.models.clone()
+                        };
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .pt_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if p.gate_ready { t.text_muted } else { t.text_warn })
+                                    .child(header_text),
+                            )
+                            .children(models.into_iter().enumerate().map(|(m_idx, m)| {
+                                let is_failed = m.verification == "failed";
+                                let is_blocked = !p.gate_ready || is_failed;
+                                let row_label = if is_failed {
+                                    format!("{} (검증 실패)", m.label)
+                                } else if !p.gate_ready {
+                                    format!("{} (차단됨)", m.label)
+                                } else {
+                                    m.label.clone()
+                                };
+                                let is_selected = active_profile_id.as_deref() == Some(p.id.as_str())
+                                    && active_model == Some(m.model_id.as_str());
+                                let profile_id = p.id.clone();
+                                let profile_name = display_name.clone();
+                                let gate_ready = p.gate_ready;
+                                let gate_reason = p.gate_reason.clone();
+                                let model_id = m.model_id.clone();
+                                let model_label = m.label.clone();
+                                let failure_reason = m.failure_reason.clone();
+                                let current_profile_id = active_profile_id.clone();
+                                self.select_option(
                                     compact,
-                                    "composer-agent",
-                                    "AI 런타임",
-                                    agent_display_label(self.draft_agent),
-                                    UI_AGENTS
-                                        .iter()
-                                        .map(|&(agent, label, _)| {
-                                            (label.to_string(), self.draft_agent == agent, (agent, label))
-                                        })
-                                        .collect(),
+                                    format!("composer-provider-{p_idx}-{m_idx}"),
+                                    &row_label,
+                                    is_selected,
                                     cx,
-                                    move |this, (agent, label), window, cx| {
-                                        this.draft_agent = agent;
-                                        this.draft_model = None;
+                                    move |this, window, cx| {
+                                        if is_blocked {
+                                            let msg = if !gate_ready {
+                                                format!(
+                                                    "{profile_name}은(는) 격리 검증 대기 상태입니다 ({})",
+                                                    gate_reason.as_deref().unwrap_or("POL-AUTH-04")
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{model_label} 모델 검증 실패: {}",
+                                                    failure_reason.as_deref().unwrap_or("실패 상태")
+                                                )
+                                            };
+                                            this.show_toast(msg, cx);
+                                            return;
+                                        }
+                                        let opt_model = (!model_id.is_empty()).then_some(model_id.clone());
+                                        this.draft_agent = mapped_agent;
+                                        this.draft_model = opt_model.clone();
                                         let mut prefs = this.facade.user_preferences().clone();
-                                        prefs.default_agent = agent;
-                                        prefs.default_model = None;
+                                        prefs.default_agent = mapped_agent;
+                                        prefs.default_model = opt_model.clone();
                                         let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(prefs));
-                                        this.model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
-                                        this.draft_model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
-                                        if selected_sid.is_some() && active_agent != agent {
-                                            this.show_toast(
-                                        format!(
-                                            "기본 런타임: {label} (현재 세션은 유지되며 '+ 새 세션'부터 적용됩니다)"
-                                        ),
-                                        cx,
-                                    );
+                                        this.model_input.update(cx, |inp, cx| {
+                                            inp.set_text(opt_model.as_deref().unwrap_or(""), window, cx)
+                                        });
+                                        this.open_select = None;
+                                        if selected_sid.is_some() {
+                                            if current_profile_id.as_deref() == Some(profile_id.as_str()) {
+                                                let _ = this.facade.dispatch(AppIntent::SetModel { model: opt_model });
+                                                this.show_toast(
+                                                    format!("{profile_name} · {model_label} (다음 턴부터 적용)"),
+                                                    cx,
+                                                );
+                                            } else {
+                                                let _ = this.facade.dispatch(AppIntent::SwitchProvider {
+                                                    profile_id: profile_id.clone(),
+                                                    model: opt_model,
+                                                });
+                                                this.show_toast(
+                                                    format!("{profile_name} · {model_label} 전환 요청됨"),
+                                                    cx,
+                                                );
+                                            }
                                         } else {
-                                            this.show_toast(format!("런타임: {label}"), cx);
+                                            this.show_toast(format!("{profile_name} · {model_label}"), cx);
                                         }
                                     },
-                                ),
-                            ),
-                        )
-                        .when(selected_sid.is_some() && active_agent != self.draft_agent, |row| {
-                            let target_agent = self.draft_agent;
-                            row.child(self.btn_secondary(
-                                compact,
-                                "composer-spawn-selected-agent",
-                                &format!("+ {} 새 세션 시작", agent_short_label(target_agent)),
-                                cx,
-                                move |this, _, cx| {
-                                    this.show_composer_model_menu = false;
-                                    this.create_session(cx);
-                                },
-                            ))
-                        }),
-                )
-                .child(
-                    self.select_dropdown(
-                        compact,
-                        "composer-model-preset",
-                        "추천 모델",
-                        &active_model_label,
-                        presets
-                            .iter()
-                            .map(|&(label, val)| {
-                                let selected = active_model == val || (val.is_none() && active_model.is_none());
-                                (label.to_string(), selected, (label, val))
-                            })
-                            .collect(),
-                        cx,
-                        move |this, (label, val), window, cx| {
-                            if selected_sid.is_none() || active_agent == this.draft_agent {
-                                this.draft_model = val.map(str::to_string);
-                            }
-                            this.model_input.update(cx, |inp, cx| inp.set_text(val.unwrap_or(""), window, cx));
-                            this.show_composer_model_menu = false;
-                            this.open_select = None;
-                            if selected_sid.is_some() {
-                                let _ = this.facade.dispatch(AppIntent::SetModel { model: val.map(str::to_string) });
-                            }
-                            this.show_toast(format!("모델: {label}"), cx);
-                        },
-                    ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(div().flex_1().min_w_0().child(self.field(&self.model_input)))
-                        .child(self.btn_primary(
-                            compact,
-                            "composer-apply-custom-model",
-                            "적용",
-                            cx,
-                            |this, _, cx| this.apply_custom_session_model(cx),
-                        )),
-                )
+                                )
+                            }))
+                            .into_any_element()
+                    })
+                    .collect()
+            } else {
+                UI_AGENTS
+                    .iter()
+                    .enumerate()
+                    .map(|(a_idx, &(agent, agent_label, short))| {
+                        let presets = models_for_agent(agent);
+                        let fallback_profile_id = match agent {
+                            AgentKind::Claude | AgentKind::Mock => "claude-cli",
+                            AgentKind::Agy => "agy-cli",
+                            AgentKind::Codex => "codex-cli",
+                        };
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .pt_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_muted)
+                                    .child(agent_label),
+                            )
+                            .children(presets.iter().enumerate().map(|(m_idx, &(label, val))| {
+                                let is_selected = selected_agent == agent
+                                    && (active_model == val || (val.is_none() && active_model.is_none()));
+                                self.select_option(
+                                    compact,
+                                    format!("composer-model-{a_idx}-{m_idx}"),
+                                    label,
+                                    is_selected,
+                                    cx,
+                                    move |this, window, cx| {
+                                        this.draft_agent = agent;
+                                        this.draft_model = val.map(str::to_string);
+                                        let mut prefs = this.facade.user_preferences().clone();
+                                        prefs.default_agent = agent;
+                                        prefs.default_model = val.map(str::to_string);
+                                        let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(prefs));
+                                        this.model_input
+                                            .update(cx, |inp, cx| inp.set_text(val.unwrap_or(""), window, cx));
+                                        this.open_select = None;
+                                        if selected_sid.is_some() {
+                                            if active_agent == agent {
+                                                let _ = this
+                                                    .facade
+                                                    .dispatch(AppIntent::SetModel { model: val.map(str::to_string) });
+                                                this.show_toast(format!("{short} · {label}"), cx);
+                                            } else {
+                                                let _ = this.facade.dispatch(AppIntent::SwitchProvider {
+                                                    profile_id: fallback_profile_id.to_string(),
+                                                    model: val.map(str::to_string),
+                                                });
+                                                this.show_toast(format!("{short} · {label} 전환 요청됨"), cx);
+                                            }
+                                        } else {
+                                            this.show_toast(format!("{short} · {label}"), cx);
+                                        }
+                                    },
+                                )
+                            }))
+                            .into_any_element()
+                    })
+                    .collect()
+            };
+            deferred(
+                div()
+                    .id("composer-model-menu")
+                    .occlude()
+                    .absolute()
+                    .bottom_full()
+                    .left_0()
+                    .right_0()
+                    .mb_2()
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .bg(t.surface_elevated)
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .children(provider_groups)
+                    .with_spring("anim-composer-model", motion::spring_popover(), |el, v| {
+                        let op = v.clamp(0.0, 1.0);
+                        el.opacity(op).mb(px(8.0 - 6.0 * (1.0 - op)))
+                    }),
+            )
+            .with_priority(20)
         });
 
         let input_max_h = if compact && keyboard_open {
@@ -2956,83 +3321,170 @@ impl ChatApp {
                 .into_any_element()
         };
 
-        let make_model_select_btn = |cx: &mut Context<Self>| {
-            div()
-                .id("composer-model-select")
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_3()
-                .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2().text_sm())
-                .when(!compact, |d| d.py_1p5().text_xs())
-                .rounded(px(RADIUS_INPUT_MD))
-                .border_1()
-                .border_color(if self.show_composer_model_menu { t.border_focus } else { t.border_strong })
-                .bg(t.surface_panel)
-                .text_color(t.text_primary)
-                .cursor_pointer()
-                .hover(|s| s.bg(t.surface_strong))
-                .active(|s| s.opacity(0.75))
-                .child(selector_badge_label.clone())
-                .child(lucide_icon(
-                    if self.show_composer_model_menu { LucideIcon::ChevronUp } else { LucideIcon::ChevronDown },
-                    12.0,
-                    t.text_secondary,
-                ))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_composer_model_menu = !this.show_composer_model_menu;
-                    if !this.show_composer_model_menu {
-                        this.open_select = None;
-                    }
-                    cx.notify();
-                }))
+        let is_dark = self.theme.is_dark;
+        let show_native_composer = self.view == View::Chat
+            && !self.aside_open
+            && !self.show_sessions
+            && self.open_select.is_none()
+            && !self.show_favorites_tray
+            && self.facade.has_transport();
+        let composer_input_slot: AnyElement = {
+            #[cfg(target_os = "ios")]
+            {
+                let _ = input_max_h;
+                let h = if keyboard_open { px(52.) } else { px(42.) };
+                div()
+                    .id("composer")
+                    .w_full()
+                    .min_w_0()
+                    .h(h)
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| {},
+                            move |bounds, _, _, _| {
+                                native_ios_input::sync(
+                                    show_native_composer,
+                                    f64::from(bounds.origin.x),
+                                    f64::from(bounds.origin.y),
+                                    f64::from(bounds.size.width),
+                                    f64::from(bounds.size.height),
+                                    "메시지 또는 작업 지시 입력",
+                                    is_dark,
+                                );
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .into_any_element()
+            }
+            #[cfg(not(target_os = "ios"))]
+            {
+                let _ = (is_dark, show_native_composer);
+                div()
+                    .id("composer")
+                    .w_full()
+                    .min_w_0()
+                    .min_h(px(28.))
+                    .max_h(input_max_h)
+                    .overflow_y_scroll()
+                    .track_scroll(&self.composer_scroll)
+                    .px_1()
+                    .py_0p5()
+                    .text_color(t.text_primary)
+                    .child(self.composer.clone())
+                    .into_any_element()
+            }
         };
-        let compact_model_bar = compact
-            .then(|| div().flex().items_center().justify_between().gap_2().min_w_0().child(make_model_select_btn(cx)));
-        let desktop_model_btn = (!compact).then(|| make_model_select_btn(cx));
 
         div()
+            .relative()
             .flex_none()
             .flex()
             .flex_col()
             .gap_2()
             .when(compact, |d| d.px_3().py_2())
-            .when(!compact, |d| d.p_3())
-            .border_t_1()
-            .border_color(t.border_subtle)
+            .when(!compact, |d| d.px_4().py_3())
             .bg(t.surface_canvas)
-            .when(show_top_bars, |d| {
-                d.child(div().flex().flex_wrap().items_center().gap_1().min_w_0().children(fav_chips))
-            })
-            .children(compact_model_bar)
-            .children(model_menu)
             .child(
                 div()
+                    .relative()
                     .w_full()
-                    .flex()
-                    .items_end()
-                    .gap_2()
                     .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_3()
+                    .py_2p5()
+                    .rounded(px(18.))
+                    .when(focused, |d| d.border_2().border_color(t.border_focus))
+                    .when(!focused, |d| d.border_1().border_color(t.border_strong))
+                    .bg(t.surface_panel)
+                    .children(favorites_tray)
+                    .children(model_menu)
+                    .child(composer_input_slot)
                     .child(
                         div()
-                            .id("composer")
-                            .flex_1()
+                            .w_full()
                             .min_w_0()
-                            .max_h(input_max_h)
-                            .overflow_y_scroll()
-                            .track_scroll(&self.composer_scroll)
-                            .px_3()
-                            .py_2()
-                            .rounded(px(RADIUS_INPUT_MD))
-                            .border_1()
-                            .border_color(if focused { t.border_focus } else { t.border_strong })
-                            .bg(t.surface_panel)
-                            .text_color(t.text_primary)
-                            .child(self.composer.clone()),
-                    )
-                    .children(desktop_model_btn)
-                    .child(action_btn),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("toggle-favorites-tray")
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3())
+                                    .when(!compact, |d| d.px_2p5().py_1())
+                                    .rounded(px(RADIUS_PILL))
+                                    .border_1()
+                                    .border_color(if self.show_favorites_tray {
+                                        t.border_focus
+                                    } else {
+                                        t.border_subtle
+                                    })
+                                    .bg(if self.show_favorites_tray { t.surface_strong } else { t.surface_elevated })
+                                    .text_xs()
+                                    .text_color(if self.show_favorites_tray { t.text_accent } else { t.text_secondary })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_strong))
+                                    .active(|s| s.opacity(0.75))
+                                    .child("도구")
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_favorites_tray = !this.show_favorites_tray;
+                                        if this.show_favorites_tray {
+                                            this.open_select = None;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().flex_1().min_w_0())
+                            .child(
+                                div()
+                                    .id("composer-model-select")
+                                    .flex_none()
+                                    .max_w(px(if compact { 160. } else { 220. }))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3())
+                                    .when(!compact, |d| d.px_2p5().py_1())
+                                    .rounded(px(RADIUS_PILL))
+                                    .border_1()
+                                    .border_color(if composer_model_open { t.border_focus } else { t.border_subtle })
+                                    .bg(t.surface_elevated)
+                                    .text_xs()
+                                    .text_color(t.text_primary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_strong))
+                                    .active(|s| s.opacity(0.75))
+                                    .child(div().min_w_0().truncate().child(selector_badge_label))
+                                    .child(div().flex_none().child(lucide_icon(
+                                        if composer_model_open {
+                                            LucideIcon::ChevronUp
+                                        } else {
+                                            LucideIcon::ChevronDown
+                                        },
+                                        12.0,
+                                        t.text_secondary,
+                                    )))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.open_select == Some("composer-model") {
+                                            this.open_select = None;
+                                        } else {
+                                            this.open_select = Some("composer-model");
+                                            this.show_favorites_tray = false;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(action_btn),
+                    ),
             )
     }
 
@@ -4034,6 +4486,9 @@ impl ChatApp {
         let execution_card = card_box()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("2. 기본 실행 설정 (런타임 · 모델)"))
             .child(
+                div().text_xs().text_color(t.text_muted).child("작업 모드는 대화 시작 시 주제에 맞게 자동 할당됩니다."),
+            )
+            .child(
                 self.select_dropdown(
                     compact,
                     "pref-def-agent",
@@ -4094,7 +4549,9 @@ impl ChatApp {
                         "pref-save-custom-model",
                         if compact { "저장" } else { "커스텀 모델 저장" },
                         cx,
-                        |this, _, cx| this.apply_custom_draft_model(cx),
+                        |this, _, cx| {
+                            this.apply_custom_draft_model(cx);
+                        },
                     )),
             );
 
@@ -4154,6 +4611,9 @@ impl ChatApp {
                                 "현재 입력창 초안 가져오기",
                                 cx,
                                 |this, window, cx| {
+                                    #[cfg(target_os = "ios")]
+                                    let draft = native_ios_input::get_text();
+                                    #[cfg(not(target_os = "ios"))]
                                     let draft = this.composer.read(cx).text().to_string();
                                     this.fav_body_input.update(cx, |i, cx| i.set_text(&draft, window, cx));
                                     cx.notify();
@@ -4491,7 +4951,13 @@ impl ChatApp {
                         div().text_color(t.text_warn).child("이미지가 너무 커서 미리 볼 수 없습니다").into_any_element()
                     }
                     _ => match self.facade.admin_panel().error {
-                        Some(e) => div().text_color(t.text_danger).child(e.clone()).into_any_element(),
+                        Some(e) => div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_color(t.text_danger)
+                            .child(localize_error_message(e))
+                            .into_any_element(),
                         None => div().text_color(t.text_muted).child("불러오는 중…").into_any_element(),
                     },
                 },
@@ -4754,7 +5220,17 @@ impl ChatApp {
             .flex()
             .flex_col()
             .gap_3()
-            .when_some(a.error.clone(), |d, e| d.child(div().text_sm().text_color(t.text_danger).child(e)))
+            .when_some(a.error.clone(), |d, e| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_sm()
+                        .text_color(t.text_danger)
+                        .child(localize_error_message(&e)),
+                )
+            })
             .child(body)
             .into_any_element()
     }
@@ -5263,6 +5739,14 @@ fn event_label(b: &EventBody) -> String {
         EventBody::ModelChanged { model } => {
             format!("모델 변경 → {}", model.as_deref().unwrap_or("기본"))
         }
+        EventBody::ProviderChanged { profile_id, model, handoff_messages, .. } => {
+            format!(
+                "런타임 전환 → {} ({}, 핸드오프 {}건)",
+                profile_id,
+                model.as_deref().unwrap_or("기본"),
+                handoff_messages
+            )
+        }
     }
 }
 
@@ -5293,8 +5777,8 @@ impl ChatApp {
             .flex()
             .flex_col()
             .gap_1()
-            .when_some(safe_insets, |d, (top, bottom, left)| {
-                d.pt(top + px(12.)).pb(bottom + px(12.)).pl(left + px(12.)).pr_3()
+            .when_some(safe_insets, |d, (safe_top, safe_bottom, safe_left)| {
+                d.pt(safe_top + px(12.)).pb(safe_bottom + px(12.)).pl(safe_left + px(12.)).pr_3()
             })
             .when(safe_insets.is_none(), |d| d.p_3())
             .bg(t.surface_panel)
@@ -5450,7 +5934,7 @@ impl Render for ChatApp {
             .flex()
             .bg(t.surface_canvas)
             .text_color(t.text_primary)
-            .text_size(px(if compact { 16. } else { 14. }))
+            .text_size(px(if compact { 14.5 } else { 14. }))
             .pt(insets.safe_area.top)
             .pb(bottom)
             .pl(insets.safe_area.left)
@@ -5479,7 +5963,16 @@ impl Render for ChatApp {
                 cx.notify();
             }));
         if !self.facade.has_transport() {
+            native_ios_input::hide();
             return root.child(self.onboarding(compact, cx));
+        }
+        if self.view != View::Chat
+            || self.aside_open
+            || self.show_sessions
+            || self.open_select.is_some()
+            || self.show_favorites_tray
+        {
+            native_ios_input::hide();
         }
         let mut snap = self.facade.snapshot();
         // Sync auto_follow_bottom when user scrolls back to the bottom (`UX-A06`).
@@ -5553,7 +6046,14 @@ impl Render for ChatApp {
             .child(header_el)
             .child(body)
             .when_some(last_error, |d, e| {
-                let err_sel = selectable_text(SharedString::from("sel-last-error"), e, vec![], sel_bg, window, cx);
+                let err_sel = selectable_text(
+                    SharedString::from("sel-last-error"),
+                    localize_error_message(&e),
+                    vec![],
+                    sel_bg,
+                    window,
+                    cx,
+                );
                 d.child(
                     div()
                         .flex_none()
@@ -5608,45 +6108,64 @@ impl Render for ChatApp {
             .when_some(toast_msg, |d, msg| {
                 d.child(deferred(div().absolute().bottom(px(84.)).right_4().child(self.toast_banner(&msg, cx))))
             });
+        let dim_backdrop = (self.open_select.is_some() || self.show_favorites_tray).then(|| {
+            deferred(
+                div()
+                    .id("select-dim-backdrop")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.dismiss_overlays_and_blur(window, cx)),
+                    ),
+            )
+            .with_priority(10)
+        });
         if !compact {
             root.when(self.aside_open, |d| d.child(self.aside_nav(false, inbox_badge, None, cx)))
                 .child(self.sidebar(false, cx))
                 .child(main)
+                .children(dim_backdrop)
         } else {
             let content =
                 if self.show_sessions { self.sidebar(true, cx).into_any_element() } else { main.into_any_element() };
             let drawer_insets = Some((insets.safe_area.top, insets.safe_area.bottom, insets.safe_area.left));
-            root.child(content).when(self.aside_open, |d| {
+            root.child(content).children(dim_backdrop).when(self.aside_open, |d| {
                 d.child(
-                    div()
-                        .id("aside-overlay")
-                        .absolute()
-                        .inset_0()
-                        .overflow_hidden()
-                        .flex()
-                        .child(
-                            div()
-                                .h_full()
-                                .flex_none()
-                                .child(self.aside_nav(true, inbox_badge, drawer_insets, cx))
-                                .with_spring("aside-drawer-spring", motion::spring_drawer(), |el, v| {
-                                    el.ml(px(-268.0 * (1.0 - v)))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("aside-backdrop")
-                                .flex_1()
-                                .h_full()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.aside_open = false;
-                                    this.open_select = None;
-                                    cx.notify();
-                                }))
-                                .with_spring("aside-backdrop-spring", motion::spring_drawer(), |el, v| {
-                                    el.bg(hsla(0., 0., 0., 0.36 * v.clamp(0.0, 1.0)))
-                                }),
-                        ),
+                    deferred(
+                        div()
+                            .id("aside-overlay")
+                            .absolute()
+                            .inset_0()
+                            .overflow_hidden()
+                            .flex()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .flex_none()
+                                    .child(self.aside_nav(true, inbox_badge, drawer_insets, cx))
+                                    .with_spring("aside-drawer-spring", motion::spring_drawer(), |el, v| {
+                                        el.ml(px(-268.0 * (1.0 - v)))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("aside-backdrop")
+                                    .flex_1()
+                                    .h_full()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.aside_open = false;
+                                        this.open_select = None;
+                                        cx.notify();
+                                    }))
+                                    .with_spring("aside-backdrop-spring", motion::spring_drawer(), |el, v| {
+                                        el.bg(hsla(0., 0., 0., 0.36 * v.clamp(0.0, 1.0)))
+                                    }),
+                            ),
+                    )
+                    .with_priority(30),
                 )
             })
         }
@@ -5835,5 +6354,79 @@ mod tests {
 
         assert_eq!(truncate_chars("가나다라마바사", 4), "가나다라…");
         assert_eq!(truncate_chars("짧음", 4), "짧음");
+    }
+
+    #[test]
+    fn localize_error_message_translates_known_english_errors_to_korean() {
+        assert!(localize_error_message("unparseable message").contains("메시지 형식"));
+        assert!(localize_error_message("host connection is not available").contains("호스트에 연결"));
+        assert!(localize_error_message("no session is currently selected").contains("선택된 세션"));
+        assert!(localize_error_message("failed to spawn codex: No such file or directory").contains("실행 파일"));
+        assert!(localize_error_message("unauthorized").contains("권한"));
+        assert!(
+            localize_error_message(
+                r#"API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: gemini-2.5-pro"}}"#
+            )
+            .contains("404")
+        );
+        assert_eq!(localize_error_message("이미 한글 오류입니다"), "이미 한글 오류입니다");
+    }
+
+    #[test]
+    fn ux_auditor_regression_guards_pass() {
+        let input_src = include_str!("input.rs");
+        let markdown_src = include_str!("markdown.rs");
+        let lib_full = include_str!("lib.rs");
+        // Strip the unit-test tail so guard string literals don't match themselves.
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+
+        // 1. No vertical-collapse `.overflow_hidden()` in text/markdown blocks.
+        assert!(
+            !input_src.contains(".overflow_hidden()"),
+            "input.rs must not use .overflow_hidden() (causes Taffy vertical collapse)"
+        );
+        assert!(
+            !markdown_src.contains(".overflow_hidden()"),
+            "markdown.rs must not use .overflow_hidden() (causes Taffy vertical collapse)"
+        );
+
+        // 2. Every floating popover & dim backdrop must occlude and stop scroll propagation.
+        for popover_id in ["composer-favorites-tray", "composer-model-menu", "select-dim-backdrop"] {
+            let needle = format!(".id(\"{popover_id}\")");
+            let idx = lib_src.find(&needle).unwrap_or_else(|| panic!("missing floating popover `{popover_id}`"));
+            let window_slice = &lib_src[idx..(idx + 1100).min(lib_src.len())];
+            assert!(
+                window_slice.contains(".occlude()"),
+                "floating popover `{popover_id}` must call .occlude() to block scroll/pointer passthrough"
+            );
+            assert!(
+                window_slice.contains(".on_scroll("),
+                "floating popover `{popover_id}` must call .on_scroll(|_, _, cx| cx.stop_propagation())"
+            );
+        }
+        let select_menu_idx =
+            lib_src.find("select-menu-{key}").expect("missing floating select_dropdown menu `select-menu-{key}`");
+        let select_menu_slice = &lib_src[select_menu_idx..(select_menu_idx + 1100).min(lib_src.len())];
+        assert!(select_menu_slice.contains(".occlude()"), "select_dropdown menu must call .occlude()");
+        assert!(select_menu_slice.contains(".on_scroll("), "select_dropdown menu must stop scroll propagation");
+
+        // 3. Aside overlay must respect top safe area / notch inset.
+        assert!(lib_src.contains("safe_top + px("), "aside_nav must apply safe_top inset padding below the notch");
+
+        // 4. Native iOS composer bridge hooks must stay wired.
+        for hook in [
+            "native_ios_input::sync(",
+            "native_ios_input::hide()",
+            "native_ios_input::blur()",
+            "native_ios_input::is_focused()",
+            "native_ios_input::set_on_focus_change(",
+        ] {
+            assert!(lib_src.contains(hook), "missing iOS native composer hook `{hook}`");
+        }
+
+        // 5. Removed manual mode / inline composer custom model input must not regress back into the UI.
+        for forbidden in ["composer-apply-custom-model", "새 세션 기본 모드:"] {
+            assert!(!lib_src.contains(forbidden), "removed UI element `{forbidden}` regressed into lib.rs");
+        }
     }
 }
