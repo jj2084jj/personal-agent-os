@@ -7,7 +7,10 @@ use pao_client::facade::{
     FacadeError, MediaViewState, MediaViewVm, PromptFavoriteVm, SessionMode, SessionSummaryVm, UncertainPublishVm,
     UserPreferencesVm,
 };
-use pao_protocol::{AgentKind, ApprovalId, ApprovalResponse, Command, CommandId, HostMsg, Query, SessionId, Uuid};
+use pao_protocol::{
+    AgentKind, ApprovalId, ApprovalResponse, Command, CommandId, HostMsg, Query, RoutingPreferencesWire, SessionId,
+    Uuid,
+};
 use pao_vault::KeyStore;
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
@@ -227,6 +230,10 @@ impl From<&PromptFavoriteVm> for FfiPromptFavorite {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FfiUserPreferences {
     pub appearance: FfiAppearanceMode,
@@ -236,6 +243,12 @@ pub struct FfiUserPreferences {
     pub default_model: Option<String>,
     pub cellular_preview_fallback: bool,
     pub notifications_enabled: bool,
+    #[serde(default = "default_true")]
+    pub complex_plan_confirm: bool,
+    #[serde(default)]
+    pub cross_platform_fallback: bool,
+    #[serde(default)]
+    pub cross_platform_priority: Vec<String>,
 }
 
 impl From<&UserPreferencesVm> for FfiUserPreferences {
@@ -247,6 +260,9 @@ impl From<&UserPreferencesVm> for FfiUserPreferences {
             default_model: v.default_model.clone(),
             cellular_preview_fallback: v.cellular_preview_fallback,
             notifications_enabled: v.notifications_enabled,
+            complex_plan_confirm: v.complex_plan_confirm,
+            cross_platform_fallback: v.cross_platform_fallback,
+            cross_platform_priority: v.cross_platform_priority.clone(),
         }
     }
 }
@@ -260,6 +276,9 @@ impl From<FfiUserPreferences> for UserPreferencesVm {
             default_model: v.default_model,
             cellular_preview_fallback: v.cellular_preview_fallback,
             notifications_enabled: v.notifications_enabled,
+            complex_plan_confirm: v.complex_plan_confirm,
+            cross_platform_fallback: v.cross_platform_fallback,
+            cross_platform_priority: v.cross_platform_priority,
         }
     }
 }
@@ -421,6 +440,9 @@ pub enum FfiIntent {
     SwitchToPreviewFallback,
     RequestOwnerHostAuthHelp { reason: String },
     CompleteOwnerHostAuthHelp,
+    RefreshProviderQuotas,
+    RespondWorkflowPlan { plan_id: String, approve: bool },
+    UpdateRoutingPreferences { preferences: RoutingPreferencesWire },
 }
 
 impl From<FfiIntent> for AppIntent {
@@ -447,6 +469,9 @@ impl From<FfiIntent> for AppIntent {
             FfiIntent::SwitchToPreviewFallback => Self::SwitchToPreviewFallback,
             FfiIntent::RequestOwnerHostAuthHelp { reason } => Self::RequestOwnerHostAuthHelp { reason },
             FfiIntent::CompleteOwnerHostAuthHelp => Self::CompleteOwnerHostAuthHelp,
+            FfiIntent::RefreshProviderQuotas => Self::RefreshProviderQuotas,
+            FfiIntent::RespondWorkflowPlan { plan_id, approve } => Self::RespondWorkflowPlan { plan_id, approve },
+            FfiIntent::UpdateRoutingPreferences { preferences } => Self::UpdateRoutingPreferences { preferences },
         }
     }
 }
@@ -858,5 +883,37 @@ mod tests {
 
             pao_ffi_destroy(handle);
         }
+    }
+
+    #[test]
+    fn ffi_routing_preferences_backward_compatible_and_dispatchable() {
+        let legacy_json = r#"{
+            "appearance": "system",
+            "default_session_mode": "orchestration",
+            "default_model": null,
+            "cellular_preview_fallback": true,
+            "notifications_enabled": true
+        }"#;
+        let prefs: FfiUserPreferences = serde_json::from_str(legacy_json).unwrap();
+        assert!(prefs.complex_plan_confirm);
+        assert!(!prefs.cross_platform_fallback);
+        assert!(prefs.cross_platform_priority.is_empty());
+
+        let mut handle: FfiClientHandle<OfflineTransport> = FfiClientHandle::new(None);
+        let intent = FfiIntent::UpdateRoutingPreferences {
+            preferences: RoutingPreferencesWire {
+                complex_plan_confirm: false,
+                cross_platform_fallback: true,
+                cross_platform_priority: vec!["claude-cli".into()],
+            },
+        };
+        let raw = handle.dispatch_intent(&serde_json::to_string(&intent).unwrap());
+        let res: FfiDispatchResult = serde_json::from_str(&raw).unwrap();
+        assert!(res.ok);
+
+        let snap: FfiSnapshot = serde_json::from_str(&handle.snapshot_json()).unwrap();
+        assert!(!snap.user_preferences.complex_plan_confirm);
+        assert!(snap.user_preferences.cross_platform_fallback);
+        assert_eq!(snap.user_preferences.cross_platform_priority, vec!["claude-cli".to_string()]);
     }
 }

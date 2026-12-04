@@ -200,3 +200,13 @@
   3. **세션 내 타사 전환(`Command::SwitchProvider`):** 타사 프로바이더 전환 시 `agent_handle`·`resume_token`·세션 승인 캐시(`s.allowed`)를 초기화하고, `events.db`의 최근 대화 내역(비밀·민감 도구 출력 제외)을 새 런타임 첫 턴 컨텍스트로 핸드오프한다.
   4. **Direct/Local API 어댑터 연결:** `providers.rs`의 `anthropic-direct`, `openai-direct`, `google-direct`, `local-api`를 `crates/agents/src/api/` HTTP 스트리밍 어댑터로 구현해, CLI `resume_token` 제약 없는 무중단 타사 전환과 `MeteredUsd` 하드캡을 지원한다.
 - 결과: UI·Host·어댑터 간 모델 정의 중복이 사라지고, 세션 중단 없이 동일 런타임 모델 교체 및 타사 프로바이더 전환을 PAO 보안·예산 경계 안에서 일관되게 처리할 수 있다.
+
+## ADR-029 AI 플랫폼별 `Auto` 하이브리드 모델 라우팅 및 온디맨드 CLI 연결·잔여량 조회
+- 상태: Accepted (2026-12-04)
+- 맥락: 단일 플랫폼 내에서도 단순 질의·코드 구현·심층 설계·복합 워크플로마다 적합한 모델 티어가 다르며, 소유자는 플랫폼별 `Auto` 선택·토큰 소진 시 안전한 폴백·복합 작업 계획표 사전 확인(`ORCH-07`~`ORCH-10`)과 함께 채팅창에 연결된 AI만 노출하고 관리 화면에서 CLI 잔여 토큰/쿼터를 조회(`UX-06`)하기를 원한다.
+- 결정:
+  1. **플랫폼별 `Auto` (`AUTO_MODEL_ID = "auto"`) 및 수동 고정 보호:** `crates/protocol`에 v1 하위 호환(`#[serde(default)]`)으로 `RouteAttributionWire`, `PlannedStepWire`, `RoutingPreferencesWire`, `ProviderQuotaStatusWire`, `Query::RefreshProviderQuotas`, `Command::UpdateRoutingPreferences`, `Command::RespondWorkflowPlan`, `EventBody::RouteAssigned/WorkflowPlanProposed/WorkflowPlanResolved`를 추가한다. 수동 고정 모델 세션은 호스트가 임의 변경하지 않는다.
+  2. **하이브리드 판별(`ORCH-08`):** 1차로 `pao_core::classify_task_locally`가 추가 토큰 0으로 판별하고, 애매할 때만 선택 플랫폼의 `fast` 티어 모델로 1회 분류(도구 차단 `--tools ""`, 빈 임시 CWD, `POL-AUTH-04` 선검증, 닫힌 enum 파싱)를 실행한다. 실패 시 로컬 폴백, 판별 불가 시 `ORCH-05` 되묻기로 종료한다.
+  3. **하위 티어 폴백 & Opt-in 교차 폴백(`ORCH-09`):** 쿼터·토큰 소진 시 동일 플랫폼 내 `ModelTier::downgrade_chain()` 순서로 재시도하고 전체 소진 시 중단한다. 타 플랫폼 교차 폴백은 `routing_preferences.json`의 `cross_platform_fallback`(기본 `false`)과 우선순위 목록을 소유자가 명시적으로 켠 경우에만 실행 직전 승인·연결·egress 재검증과 맥락 핸드오프를 거쳐 전환한다.
+  4. **복합 작업 계획표 확인 게이트(`ORCH-10`) 및 온디맨드 쿼터(`UX-06`):** 복합 요청은 `WorkflowPlanProposed`를 먼저 표시해 `(session_id, plan_id)` 바인딩·TTL(15분)·`validate_workflow` 재검증 후 실행한다. 연결 여부(`probe_provider`)와 CLI 잔여량(`agy usage`, `codex` rateLimits, 미지원 CLI는 PAO 누적 사용량 + 미지원 표기, PII 비노출)은 관리 화면 진입·수동 새로고침 시에만 Owner 전용으로 조회한다(백그라운드 폴링 0).
+- 결과: 작업 성격별 모델 자동 배정과 작업 중 모델·활동·응답별 소요시간/토큰 가시성을 확보하면서도 v1 프로토콜 호환성, 데이터 반출 경계, 소유자 승인 불변식을 유지한다.

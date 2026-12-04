@@ -68,6 +68,7 @@ impl Role {
 struct Ctx {
     gateway: Gateway,
     device_sessions: DeviceSessions,
+    quota_cache: std::sync::Mutex<HashMap<String, ProviderQuotaStatusWire>>,
 }
 
 pub async fn serve(listener: TcpListener, gateway: Gateway) -> std::io::Result<()> {
@@ -79,7 +80,11 @@ pub async fn serve_with_sessions(
     gateway: Gateway,
     device_sessions: DeviceSessions,
 ) -> std::io::Result<()> {
-    let app = Router::new().route("/ws", get(upgrade)).with_state(Arc::new(Ctx { gateway, device_sessions }));
+    let app = Router::new().route("/ws", get(upgrade)).with_state(Arc::new(Ctx {
+        gateway,
+        device_sessions,
+        quota_cache: std::sync::Mutex::new(HashMap::new()),
+    }));
     axum::serve(listener, app).await
 }
 
@@ -182,7 +187,7 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
                         HostMsg::CommandResult { cmd_id, outcome }
                     }
                     Some(ClientMsg::Query { query_id, query }) => {
-                        let result = query_result(&ctx.gateway, &role, &scope, query).await;
+                        let result = query_result(&ctx, &role, &scope, query).await;
                         HostMsg::QueryResult { query_id, result }
                     }
                     Some(ClientMsg::Ping) => HostMsg::Pong,
@@ -210,6 +215,12 @@ async fn dispatch_command(
                 message: "only the Mac owner can trigger global emergency stop".into(),
             };
         }
+        (OwnershipScope::Device { .. }, Command::UpdateRoutingPreferences { .. }) => {
+            return Outcome::Err {
+                code: ErrorCode::Unauthorized,
+                message: "only the Mac owner can update routing preferences".into(),
+            };
+        }
         (OwnershipScope::Device { device_id, .. }, Command::CreateSession { agent, model, workspace }) => {
             let strict = role.has_paired_identity();
             let ws = match resolve_device_workspace(&gateway.data_dir, device_id, &workspace, strict) {
@@ -232,7 +243,8 @@ async fn dispatch_command(
     gateway.engine.command_scoped(cmd_id, cmd, scope.clone()).await
 }
 
-async fn query_result(ctx: &Gateway, role: &Role, scope: &OwnershipScope, query: Query) -> QueryResult {
+async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScope, query: Query) -> QueryResult {
+    let ctx = &state.gateway;
     let err = |m: String| QueryResult::Error { message: m };
     match query {
         Query::Devices => match crate::devices::list(&ctx.data_dir) {
@@ -452,76 +464,166 @@ async fn query_result(ctx: &Gateway, role: &Role, scope: &OwnershipScope, query:
                 Err(e) => err(e.to_string()),
             }
         }
-        Query::Providers => {
-            let reg = crate::engine::load_provider_registry(&ctx.data_dir);
-            let req = pao_agents::providers::ProviderSelectionRequest {
-                role_id: "default".into(),
-                allows_side_effects: false,
-                requires_tools: false,
-                requires_vision: false,
-                requires_structured_output: false,
-                requires_strict_hard_cap: false,
-                data_egress_policy: pao_agents::providers::DataEgressPolicy::AnyCloud,
-                approved_providers: None,
-                preferred_profile_id: None,
-                requested_model: None,
-                estimated_tokens: 0,
-                estimated_usd: 0.0,
-                author_quota: None,
-            };
-            let providers = reg
-                .list()
-                .into_iter()
-                .map(|profile| {
-                    let (gate_ready, gate_reason) = match profile.check_eligibility(&req) {
-                        Ok(_) => (true, None),
-                        Err(reason) => (false, Some(format!("{reason:?}"))),
-                    };
-                    let egress = match profile.data_egress {
-                        pao_agents::providers::DataEgressPolicy::LocalOnly => "local_only",
-                        pao_agents::providers::DataEgressPolicy::ApprovedCloud => "approved_cloud",
-                        pao_agents::providers::DataEgressPolicy::AnyCloud => "any_cloud",
-                    };
-                    let models = profile
-                        .models
-                        .iter()
-                        .map(|m| {
-                            let (verification, failure_reason) = match &m.verification {
-                                pao_agents::ModelVerificationState::Candidate => ("candidate".to_string(), None),
-                                pao_agents::ModelVerificationState::Verified => ("verified".to_string(), None),
-                                pao_agents::ModelVerificationState::Failed { reason } => {
-                                    ("failed".to_string(), Some(reason.clone()))
-                                }
-                            };
-                            ProviderModelWire {
-                                model_id: m.model_id.clone(),
-                                label: m.model_id.clone(),
-                                verification,
-                                failure_reason,
-                            }
-                        })
-                        .collect();
-                    ProviderStatusWire {
-                        id: profile.id.clone(),
-                        provider: profile.provider.as_str().to_string(),
-                        runtime: profile.runtime.as_str().to_string(),
-                        billing: profile.billing_mode.ledger_cost_label().to_string(),
-                        egress: egress.to_string(),
-                        gate_ready,
-                        gate_reason,
-                        display_name: profile.display_name.clone(),
-                        default_model: profile.default_model.clone(),
-                        models,
-                    }
-                })
-                .collect();
-            QueryResult::Providers { providers }
+        Query::Providers => query_providers(state, scope, false).await,
+        Query::RefreshProviderQuotas => {
+            if !matches!(scope, OwnershipScope::Owner) {
+                err("only the Mac owner can refresh live provider quotas".to_string())
+            } else {
+                query_providers(state, scope, true).await
+            }
+        }
+        Query::RoutingPreferences => {
+            QueryResult::RoutingPreferences { preferences: crate::engine::load_routing_preferences(&ctx.data_dir) }
         }
         Query::UncertainPublishes => match list_uncertain_publishes(ctx, scope) {
             Ok(publishes) => QueryResult::UncertainPublishes { publishes },
             Err(e) => err(e),
         },
     }
+}
+
+async fn query_providers(state: &Ctx, scope: &OwnershipScope, include_live_quota: bool) -> QueryResult {
+    let ctx = &state.gateway;
+    let reg = crate::engine::load_provider_registry(&ctx.data_dir);
+    let profiles: Vec<pao_agents::ConnectionProfile> = reg.list().into_iter().cloned().collect();
+
+    let mut probes = tokio::task::JoinSet::new();
+    for profile in &profiles {
+        let p = profile.clone();
+        probes.spawn(async move {
+            let res = pao_agents::probe::probe_provider(&p, include_live_quota).await;
+            (p.id, res)
+        });
+    }
+    let mut probe_results: HashMap<String, pao_agents::ProviderProbeResult> = HashMap::new();
+    while let Some(joined) = probes.join_next().await {
+        if let Ok((id, res)) = joined {
+            probe_results.insert(id, res);
+        }
+    }
+
+    if include_live_quota {
+        let mut cache = state.quota_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (id, res) in &probe_results {
+            if let Some(q) = &res.quota {
+                cache.insert(id.clone(), q.clone());
+            }
+        }
+    }
+    let cached_quotas: HashMap<String, ProviderQuotaStatusWire> = if matches!(scope, OwnershipScope::Owner) {
+        state.quota_cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    } else {
+        HashMap::new()
+    };
+
+    let usage_by_profile = match ctx.engine.subscribe(0).await {
+        Some(sub) => {
+            let scoped: Vec<Event>;
+            let events: &[Event] = match scope {
+                OwnershipScope::Owner => &sub.backlog,
+                OwnershipScope::Device { .. } => {
+                    scoped = sub.backlog.into_iter().filter(|e| ctx.engine.can_access(scope, e.session_id)).collect();
+                    &scoped
+                }
+            };
+            crate::stats::compute_provider_usage(events)
+        }
+        None => HashMap::new(),
+    };
+
+    let req = pao_agents::providers::ProviderSelectionRequest {
+        role_id: "default".into(),
+        allows_side_effects: false,
+        requires_tools: false,
+        requires_vision: false,
+        requires_structured_output: false,
+        requires_strict_hard_cap: false,
+        data_egress_policy: pao_agents::providers::DataEgressPolicy::AnyCloud,
+        approved_providers: None,
+        preferred_profile_id: None,
+        requested_model: None,
+        estimated_tokens: 0,
+        estimated_usd: 0.0,
+        author_quota: None,
+    };
+
+    let providers = profiles
+        .iter()
+        .map(|profile| {
+            let (gate_ready, gate_reason) = match profile.check_eligibility(&req) {
+                Ok(_) => (true, None),
+                Err(reason) => (false, Some(format!("{reason:?}"))),
+            };
+            let egress = match profile.data_egress {
+                pao_agents::providers::DataEgressPolicy::LocalOnly => "local_only",
+                pao_agents::providers::DataEgressPolicy::ApprovedCloud => "approved_cloud",
+                pao_agents::providers::DataEgressPolicy::AnyCloud => "any_cloud",
+            };
+            let models = profile
+                .models
+                .iter()
+                .map(|m| {
+                    let (verification, failure_reason) = match &m.verification {
+                        pao_agents::ModelVerificationState::Candidate => ("candidate".to_string(), None),
+                        pao_agents::ModelVerificationState::Verified => ("verified".to_string(), None),
+                        pao_agents::ModelVerificationState::Failed { reason } => {
+                            ("failed".to_string(), Some(reason.clone()))
+                        }
+                    };
+                    ProviderModelWire {
+                        model_id: m.model_id.clone(),
+                        label: m.model_id.clone(),
+                        verification,
+                        failure_reason,
+                    }
+                })
+                .collect();
+
+            let probe = probe_results.get(&profile.id);
+            let connected = probe.is_some_and(|p| p.connected);
+            let connection_reason = probe.and_then(|p| p.reason.clone());
+            let usage = usage_by_profile.get(&profile.id).copied();
+            let base_quota = probe.and_then(|p| p.quota.clone()).or_else(|| cached_quotas.get(&profile.id).cloned());
+            let quota = match (base_quota, usage) {
+                (Some(mut q), Some(u)) => {
+                    q.pao_input_tokens = u.input_tokens;
+                    q.pao_output_tokens = u.output_tokens;
+                    q.pao_cost_micros = u.cost_micros;
+                    Some(q)
+                }
+                (Some(q), None) => Some(q),
+                (None, Some(u)) if u.input_tokens > 0 || u.output_tokens > 0 || u.cost_micros > 0 => {
+                    Some(ProviderQuotaStatusWire {
+                        supported: false,
+                        summary: "PAO 누적 사용량".into(),
+                        buckets: Vec::new(),
+                        pao_input_tokens: u.input_tokens,
+                        pao_output_tokens: u.output_tokens,
+                        pao_cost_micros: u.cost_micros,
+                        note: Some("PAO에서 기록된 누적 사용량입니다.".into()),
+                    })
+                }
+                (None, _) => None,
+            };
+
+            ProviderStatusWire {
+                id: profile.id.clone(),
+                provider: profile.provider.as_str().to_string(),
+                runtime: profile.runtime.as_str().to_string(),
+                billing: profile.billing_mode.ledger_cost_label().to_string(),
+                egress: egress.to_string(),
+                gate_ready,
+                gate_reason,
+                display_name: profile.display_name.clone(),
+                default_model: profile.default_model.clone(),
+                models,
+                connected,
+                connection_reason,
+                quota,
+            }
+        })
+        .collect();
+    QueryResult::Providers { providers }
 }
 
 fn scope_author_id(scope: &OwnershipScope) -> &str {

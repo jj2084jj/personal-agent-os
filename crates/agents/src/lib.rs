@@ -6,8 +6,10 @@ pub mod api;
 mod claude;
 mod codex;
 mod mock;
+pub mod probe;
 pub mod providers;
 
+pub use probe::ProviderProbeResult;
 pub use providers::{
     AuthorQuotaState, BillingMode, CapabilityFlags, ConnectionProfile, DataEgressPolicy, ModelCatalogEntry,
     ModelVerificationState, ProviderError, ProviderKind, ProviderRegistry, ProviderRejectionReason,

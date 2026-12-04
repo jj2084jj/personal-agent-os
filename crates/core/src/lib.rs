@@ -4,6 +4,11 @@ pub mod coordinator;
 pub mod holdout;
 pub mod orchestration;
 
+pub use orchestration::{
+    FastRouteCategory, LocalTaskClassification, ModelTier, PlannedAutoStep, TaskComplexity, build_auto_workflow_plan,
+    classify_task_locally, parse_fast_classifier_response, route_from_fast_category,
+};
+
 use pao_protocol::{ApprovalId, ApprovalRequest, Risk, TaskId, TaskState, WorkflowSpec};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -595,6 +600,10 @@ mod tests {
                     depends_on: deps.iter().map(|d| d.to_string()).collect(),
                     isolate: false,
                     timeout_secs: None,
+                    role_id: None,
+                    profile_id: None,
+                    model: None,
+                    agent: None,
                 })
                 .collect(),
             max_parallel: 2,

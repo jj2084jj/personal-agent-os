@@ -22,6 +22,10 @@ fn step(id: &str, prompt: &str, deps: &[&str]) -> StepSpec {
         depends_on: deps.iter().map(|d| d.to_string()).collect(),
         isolate: false,
         timeout_secs: None,
+        role_id: None,
+        profile_id: None,
+        model: None,
+        agent: None,
     }
 }
 
