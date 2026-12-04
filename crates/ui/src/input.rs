@@ -8,17 +8,20 @@
 
 use crate::tokens::DesignTokenHex;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, HighlightStyle, Hsla, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Style, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, rgb,
-    size,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, HighlightStyle, Hsla, KeyBinding,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Style,
+    Task, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px,
+    relative, rgb, size,
 };
 use smallvec::SmallVec;
 use std::ops::Range;
+use std::time::Duration;
 use unicode_segmentation::*;
 
 const MAX_UNDO_HISTORY: usize = 100;
+const CARET_WIDTH_PX: f32 = 2.0;
+const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
 actions!(
     pao_input,
@@ -81,6 +84,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-left", SelectLineStart, ctx),
         KeyBinding::new("cmd-shift-right", SelectLineEnd, ctx),
         KeyBinding::new("cmd-a", SelectAll, ctx),
+        #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-a", SelectAll, ctx),
         KeyBinding::new("cmd-v", Paste, ctx),
         KeyBinding::new("ctrl-v", Paste, ctx),
@@ -126,6 +130,7 @@ struct Layout {
     tops: Vec<Pixels>,
     line_height: Pixels,
     bounds: Bounds<Pixels>,
+    scroll_x: Pixels,
     text: SharedString,
 }
 
@@ -140,7 +145,7 @@ impl Layout {
             return 0;
         }
         let i = self.tops.iter().rposition(|top| *top <= local.y).unwrap_or(0);
-        let line_local = point(local.x.max(px(0.)), (local.y - self.tops[i]).max(px(0.)));
+        let line_local = point((local.x + self.scroll_x).max(px(0.)), (local.y - self.tops[i]).max(px(0.)));
         let ix = match self.lines[i].closest_index_for_position(line_local, self.line_height) {
             Ok(ix) | Err(ix) => ix,
         };
@@ -152,7 +157,7 @@ impl Layout {
         let i = self.starts.iter().rposition(|s| *s <= offset)?;
         let line_rel = offset.saturating_sub(self.starts[i]).min(self.lines[i].len());
         let p = self.lines[i].position_for_index(line_rel, self.line_height)?;
-        Some(point(p.x, p.y + self.tops[i]))
+        Some(point(p.x - self.scroll_x, p.y + self.tops[i]))
     }
 }
 
@@ -166,12 +171,18 @@ pub struct TextInput {
     last_layout: Option<Layout>,
     is_selecting: bool,
     preferred_x: Option<Pixels>,
+    /// Horizontal scroll offset for single-line inputs (`UX-A09`).
+    scroll_x: Pixels,
     /// Single-line fields (e.g. a path): newlines are never inserted.
     single_line: bool,
     /// Password fields: shown as `*`, never copied.
     masked: bool,
     /// Read-only selectable text block (no caret, no text mutation, optional syntax/markdown highlights).
     read_only: bool,
+    /// Caret visibility state for 530ms blink cycle (`MOTION-04`).
+    caret_visible: bool,
+    blink_epoch: u64,
+    _blink_task: Option<Task<()>>,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     selection_bg: Hsla,
     caret_color: Hsla,
@@ -194,9 +205,13 @@ impl TextInput {
             last_layout: None,
             is_selecting: false,
             preferred_x: None,
+            scroll_x: px(0.),
             single_line: false,
             masked: false,
             read_only: false,
+            caret_visible: true,
+            blink_epoch: 0,
+            _blink_task: None,
             highlights: Vec::new(),
             selection_bg: default_selection_bg(),
             caret_color: default_caret_color(),
@@ -224,9 +239,13 @@ impl TextInput {
             last_layout: None,
             is_selecting: false,
             preferred_x: None,
+            scroll_x: px(0.),
             single_line: false,
             masked: false,
             read_only: true,
+            caret_visible: true,
+            blink_epoch: 0,
+            _blink_task: None,
             highlights,
             selection_bg,
             caret_color: default_caret_color(),
@@ -332,8 +351,60 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.preferred_x = None;
+        if text.is_empty() {
+            self.scroll_x = px(0.);
+        }
+        self.reset_caret_blink(window, cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
+    }
+
+    fn start_caret_blink(&mut self, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        if self.read_only || cx.reduce_motion() {
+            self._blink_task = None;
+            return;
+        }
+        self.blink_epoch = self.blink_epoch.wrapping_add(1);
+        let epoch = self.blink_epoch;
+        self._blink_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CARET_BLINK_INTERVAL).await;
+                let keep_going = this
+                    .update(cx, |input, cx| {
+                        if input.blink_epoch != epoch || input.read_only {
+                            return false;
+                        }
+                        if cx.reduce_motion() {
+                            input.caret_visible = true;
+                            input._blink_task = None;
+                            return false;
+                        }
+                        input.caret_visible = !input.caret_visible;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn stop_caret_blink(&mut self) {
+        self.blink_epoch = self.blink_epoch.wrapping_add(1);
+        self._blink_task = None;
+        self.caret_visible = true;
+    }
+
+    fn reset_caret_blink(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        if !self.read_only && self.focus_handle.is_focused(window) && !cx.reduce_motion() {
+            self.start_caret_blink(cx);
+        } else {
+            self.stop_caret_blink();
+        }
     }
 
     fn push_undo(&mut self) {
@@ -404,6 +475,7 @@ impl TextInput {
             self.selected_range = prev_sel.start.min(len)..prev_sel.end.min(len);
             self.selection_reversed = false;
             self.preferred_x = None;
+            self.reset_caret_blink(window, cx);
             window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
         }
@@ -420,6 +492,7 @@ impl TextInput {
             self.selected_range = next_sel.start.min(len)..next_sel.end.min(len);
             self.selection_reversed = false;
             self.preferred_x = None;
+            self.reset_caret_blink(window, cx);
             window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
         }
@@ -627,12 +700,14 @@ impl TextInput {
             let end = self.line_end_offset(ix);
             self.selected_range = start..end;
             self.selection_reversed = false;
+            self.reset_caret_blink(window, cx);
             window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();
         } else if event.click_count == 2 {
             let (start, end) = self.word_range_at(ix);
             self.selected_range = start..end;
             self.selection_reversed = false;
+            self.reset_caret_blink(window, cx);
             window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();
         } else if event.modifiers.shift {
@@ -687,6 +762,7 @@ impl TextInput {
         let clamped = snap_char_boundary(&self.content, offset);
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
+        self.reset_caret_blink(window, cx);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
     }
@@ -721,6 +797,7 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.reset_caret_blink(window, cx);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
     }
@@ -832,6 +909,7 @@ impl EntityInputHandler for TextInput {
     fn set_selected_text_range(&mut self, range_utf16: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_range = self.range_from_utf16(&range_utf16);
         self.selection_reversed = false;
+        self.reset_caret_blink(window, cx);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -872,6 +950,7 @@ impl EntityInputHandler for TextInput {
         self.selection_reversed = false;
         self.preferred_x = None;
         self.marked_range.take();
+        self.reset_caret_blink(window, cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -909,6 +988,7 @@ impl EntityInputHandler for TextInput {
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
         self.preferred_x = None;
+        self.reset_caret_blink(window, cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -1102,12 +1182,13 @@ impl Element for TextElement {
         let input = self.input.read(cx);
         let style = window.text_style();
         let empty = input.content.is_empty();
+        let single_line = input.single_line;
         let display = input.display();
         let color = if empty { style.color.opacity(0.4) } else { style.color };
         let runs = runs_for(input, &display, color, style.font());
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
-        let wrap = (!input.single_line).then_some(bounds.size.width);
+        let wrap = (!single_line).then_some(bounds.size.width);
         let (lines, starts) = shape(window, &display, &runs, font_size, wrap);
         let mut tops = Vec::with_capacity(lines.len());
         let mut y = px(0.);
@@ -1118,18 +1199,27 @@ impl Element for TextElement {
         let caret_color = input.caret_color;
         let show_cursor = !input.read_only && input.selected_range.is_empty();
         let offset = if empty { 0 } else { input.cursor_offset() };
-        let layout = Layout { lines, starts, tops, line_height, bounds, text: input.content.clone() };
+        let cursor_line_ix = starts.iter().rposition(|s| *s <= offset).unwrap_or(0);
+        let cursor_pos = lines
+            .get(cursor_line_ix)
+            .and_then(|l| l.position_for_index(offset - starts[cursor_line_ix], line_height))
+            .unwrap_or_default();
+        let scroll_x = if single_line {
+            let content_width =
+                if empty { px(0.) } else { lines.first().map(|l| l.size(line_height).width).unwrap_or(px(0.)) };
+            compute_single_line_scroll_x(input.scroll_x, cursor_pos.x, bounds.size.width, content_width)
+        } else {
+            px(0.)
+        };
+        let layout = Layout { lines, starts, tops, line_height, bounds, scroll_x, text: input.content.clone() };
         let cursor = show_cursor.then(|| {
-            let i = layout.starts.iter().rposition(|s| *s <= offset).unwrap_or(0);
-            let p = layout
-                .lines
-                .get(i)
-                .and_then(|l| l.position_for_index(offset - layout.starts[i], line_height))
-                .unwrap_or_default();
             fill(
                 Bounds::new(
-                    point(bounds.left() + p.x, bounds.top() + layout.tops.get(i).copied().unwrap_or_default() + p.y),
-                    size(px(2.), line_height),
+                    point(
+                        bounds.left() + cursor_pos.x - scroll_x,
+                        bounds.top() + layout.tops.get(cursor_line_ix).copied().unwrap_or_default() + cursor_pos.y,
+                    ),
+                    size(px(CARET_WIDTH_PX), line_height),
                 ),
                 caret_color,
             )
@@ -1147,33 +1237,59 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus_handle, read_only) = {
+        let (focus_handle, read_only, single_line, caret_visible) = {
             let inp = self.input.read(cx);
-            (inp.focus_handle.clone(), inp.read_only)
+            (inp.focus_handle.clone(), inp.read_only, inp.single_line, inp.caret_visible || cx.reduce_motion())
         };
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
         let layout = prepaint.layout.take().expect("prepainted");
-        for (line, top) in layout.lines.iter().zip(&layout.tops) {
-            let origin = point(bounds.left(), bounds.top() + *top);
-            let _ = line.paint_background(origin, layout.line_height, gpui::TextAlign::Left, Some(bounds), window, cx);
-            let _ = line.paint(origin, layout.line_height, gpui::TextAlign::Left, Some(bounds), window, cx);
+        let scroll_x = layout.scroll_x;
+        let mut paint_contents = |window: &mut Window, cx: &mut App| {
+            for (line, top) in layout.lines.iter().zip(&layout.tops) {
+                let origin = point(bounds.left() - scroll_x, bounds.top() + *top);
+                let _ =
+                    line.paint_background(origin, layout.line_height, gpui::TextAlign::Left, Some(bounds), window, cx);
+                let _ = line.paint(origin, layout.line_height, gpui::TextAlign::Left, Some(bounds), window, cx);
+            }
+            if !read_only
+                && focus_handle.is_focused(window)
+                && caret_visible
+                && let Some(cursor) = prepaint.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
+        };
+        if single_line {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                paint_contents(window, cx);
+            });
+        } else {
+            paint_contents(window, cx);
         }
-        if !read_only
-            && focus_handle.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
-        }
-        self.input.update(cx, |input, _cx| input.last_layout = Some(layout));
+        self.input.update(cx, |input, _cx| {
+            input.scroll_x = scroll_x;
+            input.last_layout = Some(layout);
+        });
     }
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus_handle.is_focused(window);
+        if focused && !self.read_only {
+            if cx.reduce_motion() {
+                self.stop_caret_blink();
+            } else if self._blink_task.is_none() {
+                self.start_caret_blink(cx);
+            }
+        } else if self._blink_task.is_some() || !self.caret_visible {
+            self.stop_caret_blink();
+        }
         div()
             .flex()
             .w_full()
             .min_w_0()
+            .when(self.single_line, |d| d.overflow_hidden())
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -1241,6 +1357,28 @@ pub fn selectable_text(
         inp.sync_selectable(&text, highlights, selection_bg, cx);
     });
     entity
+}
+
+/// Computes the horizontal scroll offset (`scroll_x`) for a single-line `TextInput`
+/// so the caret at `cursor_x` stays inside `[scroll_x, scroll_x + visible_width]`.
+pub fn compute_single_line_scroll_x(
+    current_scroll_x: Pixels,
+    cursor_x: Pixels,
+    visible_width: Pixels,
+    content_width: Pixels,
+) -> Pixels {
+    if visible_width <= px(0.) {
+        return px(0.);
+    }
+    let effective_width = (visible_width - px(CARET_WIDTH_PX)).max(px(0.));
+    let max_scroll = (content_width.max(cursor_x) - effective_width).max(px(0.));
+    let mut scroll_x = current_scroll_x.max(px(0.)).min(max_scroll);
+    if cursor_x < scroll_x {
+        scroll_x = cursor_x.max(px(0.));
+    } else if cursor_x > scroll_x + effective_width {
+        scroll_x = (cursor_x - effective_width).max(px(0.));
+    }
+    scroll_x.max(px(0.)).min(max_scroll)
 }
 
 /// Clamps `offset` to `content.len()` and snaps down to a valid UTF-8 char boundary.
@@ -1316,5 +1454,32 @@ mod tests {
         assert_eq!(sanitize_selection_for_text(ko, 3..9), 3..9);
         assert_eq!(sanitize_selection_for_text(ko, std::ops::Range { start: 9, end: 3 }), 0..0);
         assert_eq!(sanitize_selection_for_text(ko, 0..20), 0..0);
+    }
+
+    #[test]
+    fn single_line_scroll_x_keeps_caret_within_visible_bounds() {
+        // Text fits within visible width: scroll stays at 0.
+        assert_eq!(compute_single_line_scroll_x(px(0.), px(40.), px(100.), px(60.)), px(0.));
+
+        // Caret moves past right edge (visible 100 - caret 2 = 98): scrolls right so caret stays visible.
+        let s1 = compute_single_line_scroll_x(px(0.), px(120.), px(100.), px(160.));
+        assert_eq!(s1, px(22.));
+        assert!(px(120.) >= s1 && px(120.) <= s1 + px(100.));
+
+        // Caret moves inside visible window: scroll does not jitter.
+        assert_eq!(compute_single_line_scroll_x(s1, px(60.), px(100.), px(160.)), s1);
+
+        // Caret moves left of scroll_x: scrolls left to reveal caret.
+        let s2 = compute_single_line_scroll_x(s1, px(10.), px(100.), px(160.));
+        assert_eq!(s2, px(10.));
+
+        // Caret returns to start: scroll returns to 0.
+        assert_eq!(compute_single_line_scroll_x(s2, px(0.), px(100.), px(160.)), px(0.));
+
+        // Content shrinks below visible width after deletion: scroll resets to 0.
+        assert_eq!(compute_single_line_scroll_x(px(50.), px(70.), px(100.), px(70.)), px(0.));
+
+        // Zero or negative visible width: safely returns 0.
+        assert_eq!(compute_single_line_scroll_x(px(30.), px(50.), px(0.), px(100.)), px(0.));
     }
 }

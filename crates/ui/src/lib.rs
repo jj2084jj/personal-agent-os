@@ -5,14 +5,15 @@
 pub mod icons;
 pub mod input;
 pub mod markdown;
+pub mod motion;
 pub mod tokens;
 
 pub use tokens::*;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla, Image, ImageFormat, KeyBinding,
-    ScrollHandle, SharedString, Window, WindowHandle, WindowOptions, actions, div, hsla, img, prelude::*, px, relative,
-    rgb,
+    AnimationExt, AnyElement, App, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla, Image, ImageFormat,
+    KeyBinding, ScrollHandle, SharedString, Window, WindowHandle, WindowOptions, actions, deferred, div, hsla, img,
+    prelude::*, px, relative, rgb,
 };
 use icons::{LucideIcon, lucide_icon};
 use input::{EscapePressed, Submitted, TextInput, selectable_text};
@@ -42,7 +43,7 @@ const IS_REMOTE_IOS: bool = true;
 #[cfg(not(target_os = "ios"))]
 const IS_REMOTE_IOS: bool = false;
 
-actions!(pao_ui, [StopGeneration]);
+actions!(pao_ui, [StopGeneration, OpenSettings, NewSession, FocusSearch, ToggleAside]);
 
 const UI_AGENTS: &[(AgentKind, &str, &str)] = &[
     (AgentKind::Claude, "Claude Code", "Claude"),
@@ -127,6 +128,16 @@ const F_ORIGIN: &str = "사이트 주소 (예: https://nid.naver.com)";
 const F_USERNAME: &str = "아이디";
 const F_PASSWORD: &str = "비밀번호 (수정 시 비우면 유지)";
 
+/// Two-step confirmation state for irreversible destructive actions (`UX-A05`).
+#[derive(Clone, PartialEq, Eq)]
+enum ConfirmAction {
+    EmergencyStop,
+    CloseSession(SessionId),
+    DeleteFavorite(String),
+    RevokeDevice(String),
+    DeleteAccount(String),
+}
+
 struct AccountForm {
     fields: Vec<(&'static str, Entity<TextInput>)>,
     editing: bool,
@@ -199,16 +210,22 @@ pub struct ChatApp {
     artifact: Option<PathBuf>,
     /// Artifact waiting for the second "정말 삭제" click.
     confirm_delete: Option<PathBuf>,
+    /// Generic two-step confirmation for destructive actions (`UX-A05`).
+    pending_confirm: Option<ConfirmAction>,
     account_form: Option<AccountForm>,
     onboarding_error: Option<String>,
     /// Favorite skill IDs, shown as quick-access chips above the composer.
     favorite_skills: HashSet<String>,
     /// Custom model input for the active session & composer model menu.
     model_input: Entity<TextInput>,
-    /// Custom model input for new session creation & personal default settings.
+    /// Custom model input for personal default settings (`UX-A03` single mount).
     draft_model_input: Entity<TextInput>,
+    /// Dedicated custom model input for the top "새 세션 만들기" card (`UX-A03` single mount).
+    new_session_model_input: Entity<TextInput>,
     /// Skill path input for installing new skills.
     skill_path_input: Entity<TextInput>,
+    /// Last user prompt dispatched in the active session for quick retry (`UX-A06`).
+    last_sent_prompt: Option<String>,
     /// Non-blocking feedback toast banner (e.g. "복사됨", "즐겨찾기에 저장됨").
     toast: Option<String>,
     toast_seq: u64,
@@ -388,7 +405,12 @@ impl ChatApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let composer = cx.new(|cx| TextInput::new(cx, "메시지나 웹·블로그 작업 지시를 입력하세요", ""));
+        let composer_placeholder = if IS_REMOTE_IOS {
+            "메시지 또는 작업 지시 입력"
+        } else {
+            "메시지나 웹·블로그 작업 지시를 입력하세요"
+        };
+        let composer = cx.new(|cx| TextInput::new(cx, composer_placeholder, ""));
         let ws_placeholder = if IS_REMOTE_IOS {
             "작업 폴더 (비우면 기기 전용 폴더 자동 사용)"
         } else {
@@ -398,13 +420,14 @@ impl ChatApp {
         let session_search_input = cx.new(|cx| TextInput::new(cx, "세션·주제 검색", "").single_line());
         let rename_input = cx.new(|cx| TextInput::new(cx, "세션 별칭 입력 (비우면 기본값)", "").single_line());
         let fav_label_input = cx.new(|cx| TextInput::new(cx, "즐겨찾기 이름 (예: 쿠팡 최저가 확인)", "").single_line());
-        let fav_body_input =
-            cx.new(|cx| TextInput::new(cx, "프롬프트 본문 또는 /스킬 명령어 (비밀 저장 금지)", "").single_line());
+        let fav_body_input = cx.new(|cx| TextInput::new(cx, "프롬프트 본문 또는 /스킬 명령어 (비밀 저장 금지)", ""));
         let model_input = cx.new(|cx| {
             TextInput::new(cx, "직접 모델 ID 입력 (예: claude-sonnet-4-5, gemini-2.5-pro, o3)", "").single_line()
         });
         let draft_model_input =
             cx.new(|cx| TextInput::new(cx, "직접 모델 ID 입력 (비우면 선택 프리셋/기본값)", "").single_line());
+        let new_session_model_input =
+            cx.new(|cx| TextInput::new(cx, "새 세션 커스텀 모델 ID (선택)", "").single_line());
         let skill_path_input =
             cx.new(|cx| TextInput::new(cx, "스킬 폴더 경로 (예: /path/to/my-skill)", "").single_line());
 
@@ -415,6 +438,8 @@ impl ChatApp {
         cx.subscribe_in(&model_input, window, |this, _, _: &Submitted, _, cx| this.apply_custom_session_model(cx))
             .detach();
         cx.subscribe_in(&draft_model_input, window, |this, _, _: &Submitted, _, cx| this.apply_custom_draft_model(cx))
+            .detach();
+        cx.subscribe_in(&new_session_model_input, window, |this, _, _: &Submitted, _, cx| this.create_session(cx))
             .detach();
         cx.subscribe_in(&fav_body_input, window, |this, _, _: &Submitted, window, cx| {
             this.add_favorite_from_settings(window, cx)
@@ -481,12 +506,15 @@ impl ChatApp {
             requested: HashSet::new(),
             artifact: None,
             confirm_delete: None,
+            pending_confirm: None,
             account_form: None,
             onboarding_error: None,
             favorite_skills: HashSet::new(),
             model_input,
             draft_model_input,
+            new_session_model_input,
             skill_path_input,
+            last_sent_prompt: None,
             toast: None,
             toast_seq: 0,
         };
@@ -629,12 +657,14 @@ impl ChatApp {
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        self.toast = Some(msg.into());
+        let text = msg.into();
+        let duration_ms = motion::toast_duration_ms(&text);
+        self.toast = Some(text);
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(2400)).await;
+            cx.background_executor().timer(std::time::Duration::from_millis(duration_ms)).await;
             let _ = this.update(cx, |app, cx| {
                 if app.toast_seq == seq {
                     app.toast = None;
@@ -736,9 +766,12 @@ impl ChatApp {
     fn create_session_with_mode(&mut self, mode: SessionMode, cx: &mut Context<Self>) {
         let workspace = PathBuf::from(self.workspace.read(cx).text().trim());
         self.facade.set_last_error(None);
-        let typed = self.draft_model_input.read(cx).text().trim().to_string();
-        let model = if !typed.is_empty() {
-            Some(typed)
+        let typed_new = self.new_session_model_input.read(cx).text().trim().to_string();
+        let typed_draft = self.draft_model_input.read(cx).text().trim().to_string();
+        let model = if !typed_new.is_empty() {
+            Some(typed_new)
+        } else if !typed_draft.is_empty() {
+            Some(typed_draft)
         } else {
             self.draft_model.clone().or_else(|| self.facade.user_preferences().default_model.clone())
         };
@@ -790,6 +823,9 @@ impl ChatApp {
     }
 
     fn handle_escape(&mut self, cx: &mut Context<Self>) {
+        if self.pending_confirm.take().is_some() {
+            return cx.notify();
+        }
         if self.open_select.take().is_some() {
             return cx.notify();
         }
@@ -895,27 +931,39 @@ impl ChatApp {
         self.show_toast("입력창에 삽입됨 (확인 후 전송하세요)", cx);
     }
 
-    fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_prompt_text(&mut self, text: String, cx: &mut Context<Self>) {
         let Some(sid) = self.facade.selected_session() else {
             self.facade.set_last_error(Some("먼저 세션을 만드세요".into()));
             return cx.notify();
         };
-        let draft = self.composer.read(cx).text().to_string();
-        if draft.trim().is_empty() {
+        if text.trim().is_empty() {
             return;
         }
         // Internally auto-assign whether this turn is a task or general conversation; never block sending.
-        let inferred_mode = match classify_orchestration_intent(&draft) {
+        let inferred_mode = match classify_orchestration_intent(&text) {
             IntentClassification::Matched(mode) => mode,
             IntentClassification::Ambiguous { .. } => SessionMode::GeneralChat,
         };
         let _ = self.facade.dispatch(AppIntent::SetSessionMode { session_id: sid, mode: inferred_mode });
-        let text = self.composer.update(cx, |c, cx| c.take(window, cx));
+        self.last_sent_prompt = Some(text.clone());
         self.facade.set_last_error(None);
         self.auto_follow_bottom = true;
         let _ = self.facade.dispatch(AppIntent::SendMessage { text });
         self.scroll.scroll_to_bottom();
         cx.notify();
+    }
+
+    fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.facade.selected_session().is_none() {
+            self.facade.set_last_error(Some("먼저 세션을 만드세요".into()));
+            return cx.notify();
+        }
+        let draft = self.composer.read(cx).text().to_string();
+        if draft.trim().is_empty() {
+            return;
+        }
+        let text = self.composer.update(cx, |c, cx| c.take(window, cx));
+        self.send_prompt_text(text, cx);
     }
 
     fn respond(&mut self, req: &ApprovalRequest, response: ApprovalResponse) {
@@ -1012,13 +1060,22 @@ impl ChatApp {
 
     // ------------------------------------------------------------ Coinbase semantic widgets
 
-    fn copy_button(&self, id: impl Into<SharedString>, text: String, cx: &mut Context<Self>) -> impl IntoElement {
+    fn copy_button(
+        &self,
+        compact: bool,
+        id: impl Into<SharedString>,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme;
         div()
             .id(id.into())
             .flex_none()
-            .px_2()
-            .py_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3())
+            .when(!compact, |d| d.px_2().py_1())
             .rounded(px(RADIUS_PILL))
             .border_1()
             .border_color(t.border_subtle)
@@ -1026,12 +1083,56 @@ impl ChatApp {
             .text_xs()
             .text_color(t.text_secondary)
             .cursor_pointer()
-            .hover(move |s| s.border_color(t.border_focus).text_color(t.accent_primary))
+            .hover(move |s| s.border_color(t.border_focus).text_color(t.text_accent))
+            .active(|s| s.opacity(0.72))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 this.show_toast("복사됨", cx);
             }))
             .child("복사")
+    }
+
+    /// Two-step inline destructive confirmation control (`UX-A05`, Apple HIG Alerts/GenAI).
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_danger_btn(
+        &self,
+        compact: bool,
+        id: impl Into<SharedString>,
+        label: &str,
+        confirm_label: &str,
+        action: ConfirmAction,
+        cx: &mut Context<Self>,
+        on_confirm: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let id = id.into();
+        if self.pending_confirm.as_ref() == Some(&action) {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(self.btn_danger_outline(
+                    compact,
+                    format!("{id}-ok"),
+                    confirm_label,
+                    cx,
+                    move |this, window, cx| {
+                        this.pending_confirm = None;
+                        on_confirm(this, window, cx);
+                    },
+                ))
+                .child(self.btn_secondary(compact, format!("{id}-cancel"), "취소", cx, |this, _, cx| {
+                    this.pending_confirm = None;
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            self.btn_danger_outline(compact, id, label, cx, move |this, _, cx| {
+                this.pending_confirm = Some(action.clone());
+                cx.notify();
+            })
+            .into_any_element()
+        }
     }
 
     /// Signature Coinbase Blue pill CTA (`accent_primary` + `RADIUS_PILL`).
@@ -1047,8 +1148,11 @@ impl ChatApp {
         div()
             .id(id.into())
             .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
             .px_4()
-            .when(compact, |d| d.py_2())
+            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
             .when(!compact, |d| d.py_1())
             .rounded(px(RADIUS_PILL))
             .bg(t.accent_primary)
@@ -1057,6 +1161,7 @@ impl ChatApp {
             .text_sm()
             .cursor_pointer()
             .hover(move |s| s.bg(t.accent_active))
+            .active(|s| s.opacity(0.75))
             .child(label.to_string())
             .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
     }
@@ -1074,8 +1179,11 @@ impl ChatApp {
         div()
             .id(id.into())
             .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
             .px_3()
-            .when(compact, |d| d.py_2())
+            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
             .when(!compact, |d| d.py_1())
             .rounded(px(RADIUS_PILL))
             .border_1()
@@ -1086,11 +1194,12 @@ impl ChatApp {
             .text_sm()
             .cursor_pointer()
             .hover(move |s| s.border_color(t.border_strong))
+            .active(|s| s.opacity(0.72))
             .child(label.to_string())
             .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
     }
 
-    /// Destructive/reject outline pill (`border_strong` + `status_danger` text; never red fill).
+    /// Destructive/reject outline pill (`border_strong` + `text_danger` text; never red fill).
     fn btn_danger_outline(
         &self,
         compact: bool,
@@ -1103,18 +1212,22 @@ impl ChatApp {
         div()
             .id(id.into())
             .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
             .px_3()
-            .when(compact, |d| d.py_2())
+            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
             .when(!compact, |d| d.py_1())
             .rounded(px(RADIUS_PILL))
             .border_1()
             .border_color(t.border_strong)
             .bg(t.surface_elevated)
-            .text_color(t.status_danger)
+            .text_color(t.text_danger)
             .font_weight(FontWeight::SEMIBOLD)
             .text_sm()
             .cursor_pointer()
-            .hover(move |s| s.border_color(t.status_danger))
+            .hover(move |s| s.border_color(t.text_danger))
+            .active(|s| s.opacity(0.72))
             .child(label.to_string())
             .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
     }
@@ -1137,7 +1250,7 @@ impl ChatApp {
             .items_center()
             .gap_2()
             .px_3()
-            .when(compact, |d| d.py_2())
+            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
             .when(!compact, |d| d.py_1())
             .rounded(px(RADIUS_PILL))
             .border_1()
@@ -1148,6 +1261,7 @@ impl ChatApp {
             .text_sm()
             .cursor_pointer()
             .hover(move |s| s.border_color(t.border_focus))
+            .active(|s| s.opacity(0.72))
             .child(div().size_2().flex_none().rounded_full().bg(dot_color))
             .child(label.to_string())
             .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
@@ -1166,7 +1280,10 @@ impl ChatApp {
         div()
             .id(id.into())
             .flex_none()
-            .when(compact, |d| d.px_3().py_2())
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3().py_2())
             .when(!compact, |d| d.px_3().py_1())
             .rounded(px(RADIUS_PILL))
             .text_sm()
@@ -1174,15 +1291,17 @@ impl ChatApp {
             .border_1()
             .border_color(if active { t.border_focus } else { t.border_strong })
             .bg(if active { t.surface_strong } else { t.surface_elevated })
-            .text_color(if active { t.accent_primary } else { t.text_primary })
+            .text_color(if active { t.text_accent } else { t.text_primary })
             .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
             .hover(move |s| s.border_color(t.border_focus))
+            .active(|s| s.opacity(0.72))
             .child(label.to_string())
             .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
     }
 
-    /// Reusable dropdown select control for any selection group with 3+ options.
-    /// Keeps the interface compact and opens a clean vertical option list on click.
+    /// Reusable floating dropdown select control for any selection group with 3+ options (`UX-A04`).
+    /// Renders options in a deferred absolute popover so opening never shifts surrounding layout,
+    /// closes on outside click/tap, scrolls cleanly on small viewports, and enters with an iOS spring.
     #[allow(clippy::too_many_arguments)]
     fn select_dropdown<T: Clone + 'static>(
         &self,
@@ -1202,19 +1321,19 @@ impl ChatApp {
             format!("{prefix_label}: {current_label}")
         };
         div()
-            .flex()
-            .flex_col()
-            .gap_1()
+            .relative()
+            .w_full()
             .min_w_0()
             .child(
                 div()
                     .id(SharedString::from(format!("select-{key}")))
+                    .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .px_3()
-                    .when(compact, |d| d.py_2())
+                    .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
                     .when(!compact, |d| d.py_1())
                     .rounded(px(RADIUS_INPUT_MD))
                     .border_1()
@@ -1224,56 +1343,78 @@ impl ChatApp {
                     .text_color(t.text_primary)
                     .cursor_pointer()
                     .hover(move |s| s.border_color(t.border_focus))
+                    .active(|s| s.opacity(0.78))
                     .child(div().flex_1().min_w_0().truncate().child(trigger_text))
-                    .child(lucide_icon(LucideIcon::ChevronDown, 14.0, t.text_secondary))
+                    .child(lucide_icon(
+                        if is_open { LucideIcon::ChevronUp } else { LucideIcon::ChevronDown },
+                        14.0,
+                        t.text_secondary,
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_select = if this.open_select == Some(key) { None } else { Some(key) };
                         cx.notify();
                     })),
             )
             .when(is_open, |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .p_1()
-                        .rounded(px(RADIUS_INPUT_MD))
-                        .border_1()
-                        .border_color(t.border_strong)
-                        .bg(t.surface_elevated)
-                        .children(options.into_iter().enumerate().map(|(idx, (opt_label, active, val))| {
-                            let cb = on_select.clone();
-                            div()
-                                .id(SharedString::from(format!("select-{key}-opt-{idx}")))
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .px_3()
-                                .when(compact, |el| el.py_2())
-                                .when(!compact, |el| el.py_1())
-                                .rounded(px(RADIUS_INPUT_MD))
-                                .bg(if active { t.surface_strong } else { t.surface_elevated })
-                                .text_sm()
-                                .text_color(if active { t.accent_primary } else { t.text_primary })
-                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(t.surface_strong))
-                                .child(div().flex_1().min_w_0().truncate().child(opt_label))
-                                .when(active, |el| {
-                                    el.child(div().text_xs().text_color(t.accent_primary).child("선택됨"))
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_select = None;
-                                    cb(this, val.clone(), window, cx);
-                                }))
-                        })),
-                )
+                let menu = div()
+                    .id(SharedString::from(format!("select-menu-{key}")))
+                    .w_full()
+                    .min_w(px(180.))
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .p_1()
+                    .rounded(px(RADIUS_INPUT_MD))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .bg(t.surface_elevated)
+                    .shadow_md()
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                        if this.open_select == Some(key) {
+                            this.open_select = None;
+                            cx.notify();
+                        }
+                    }))
+                    .children(options.into_iter().enumerate().map(|(idx, (opt_label, active, val))| {
+                        let cb = on_select.clone();
+                        div()
+                            .id(SharedString::from(format!("select-{key}-opt-{idx}")))
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .when(compact, |el| el.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
+                            .when(!compact, |el| el.py_1())
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .bg(if active { t.surface_strong } else { t.surface_elevated })
+                            .text_sm()
+                            .text_color(if active { t.text_accent } else { t.text_primary })
+                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.surface_strong))
+                            .active(|s| s.opacity(0.75))
+                            .child(div().flex_1().min_w_0().truncate().child(opt_label))
+                            .when(active, |el| el.child(div().text_xs().text_color(t.text_accent).child("선택됨")))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_select = None;
+                                cb(this, val.clone(), window, cx);
+                            }))
+                    }))
+                    .with_spring(
+                        SharedString::from(format!("select-spring-{key}")),
+                        motion::spring_popover(),
+                        |el, v| {
+                            let op = v.clamp(0.0, 1.0);
+                            el.opacity(op).mt(px(4.0 - (1.0 - op) * 6.0))
+                        },
+                    );
+                d.child(deferred(div().absolute().top_full().left_0().right_0().child(menu)).with_priority(20))
             })
             .into_any_element()
     }
@@ -1291,7 +1432,11 @@ impl ChatApp {
             .flex()
             .items_center()
             .gap_2()
-            .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
+            .child(div().size_2().flex_none().rounded_full().bg(t.status_warn).with_animation(
+                "offline-dot-pulse",
+                motion::reconnect_pulse(),
+                |el, d| el.opacity(d),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1304,29 +1449,35 @@ impl ChatApp {
 
     fn toast_banner(&self, msg: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        div().px_4().py_1().flex().justify_end().min_w_0().child(
-            div()
-                .id("toast-banner")
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_1()
-                .rounded(px(RADIUS_PILL))
-                .border_1()
-                .border_color(t.border_strong)
-                .bg(t.surface_elevated)
-                .text_xs()
-                .text_color(t.text_primary)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toast = None;
-                    cx.notify();
-                }))
-                .child(div().size_2().flex_none().rounded_full().bg(t.status_ok))
-                .child(msg.to_string())
-                .child(div().text_color(t.text_muted).child("닫기")),
-        )
+        let seq = self.toast_seq;
+        div()
+            .id(SharedString::from(format!("toast-banner-{seq}")))
+            .flex()
+            .items_center()
+            .gap_2()
+            .max_w(px(320.))
+            .px_3()
+            .py_2()
+            .rounded(px(RADIUS_PILL))
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(t.surface_elevated)
+            .shadow_md()
+            .text_xs()
+            .text_color(t.text_primary)
+            .cursor_pointer()
+            .active(|s| s.opacity(0.78))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toast = None;
+                cx.notify();
+            }))
+            .child(div().size_2().flex_none().rounded_full().bg(t.status_ok))
+            .child(div().flex_1().min_w_0().child(msg.to_string()))
+            .child(div().flex_none().text_color(t.text_secondary).child("닫기"))
+            .with_spring(SharedString::from(format!("toast-spring-{seq}")), motion::spring_toast(), |el, v| {
+                let op = v.clamp(0.0, 1.0);
+                el.opacity(op).mb(px(-10.0 * (1.0 - op)))
+            })
     }
 
     fn read_only_owner_hint(&self) -> impl IntoElement {
@@ -1464,6 +1615,9 @@ impl ChatApp {
             .child(div().text_xs().text_color(t.text_muted).mt_2().child("세션 목록"))
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .px_3()
                     .py_1()
                     .rounded(px(RADIUS_PILL))
@@ -1473,7 +1627,28 @@ impl ChatApp {
                     .text_sm()
                     .text_color(t.text_primary)
                     .overflow_hidden()
-                    .child(self.session_search_input.clone()),
+                    .child(div().flex_1().min_w_0().child(self.session_search_input.clone()))
+                    .when(!self.session_search_input.read(cx).text().is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("session-search-clear")
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(compact, |el| el.w(px(32.)).h(px(32.)))
+                                .when(!compact, |el| el.p_1())
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.surface_elevated))
+                                .active(|s| s.opacity(0.72))
+                                .child(lucide_icon(LucideIcon::X, 14.0, t.text_secondary))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.session_search_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1548,14 +1723,17 @@ impl ChatApp {
                                             .truncate()
                                             .cursor_pointer()
                                             .child(format!("[{}] {name}{badge}", agent_short_label(s.agent)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 let _ = this.facade.dispatch(AppIntent::SelectSession(id));
                                                 this.view = View::Chat;
                                                 this.open_select = None;
                                                 let _ =
                                                     this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                                                 this.show_sessions = false;
+                                                this.auto_follow_bottom = true;
                                                 this.scroll.scroll_to_bottom();
+                                                #[cfg(not(target_os = "ios"))]
+                                                window.focus(&this.composer.read(cx).focus_handle(cx), cx);
                                                 cx.notify();
                                             })),
                                     )
@@ -1564,10 +1742,15 @@ impl ChatApp {
                                             div()
                                                 .id(SharedString::from(format!("rename-btn-{id}")))
                                                 .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .when(compact, |el| el.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_2())
+                                                .when(!compact, |el| el.px_1())
                                                 .text_xs()
-                                                .text_color(t.text_muted)
+                                                .text_color(t.text_secondary)
                                                 .cursor_pointer()
-                                                .hover(move |st| st.text_color(t.accent_primary))
+                                                .hover(move |st| st.text_color(t.text_accent))
+                                                .active(|s| s.opacity(0.72))
                                                 .child("이름")
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.renaming_session = Some(id);
@@ -1627,13 +1810,16 @@ impl ChatApp {
                     this.open_admin(tab, cx)
                 },
             ))
-            .child(self.btn_danger_outline(
+            .child(self.confirm_danger_btn(
                 compact,
                 "stop",
                 "긴급 중지 (모든 작업 취소)",
+                "정말 전체 중지",
+                ConfirmAction::EmergencyStop,
                 cx,
-                |this, _, _| {
+                |this, _, cx| {
                     let _ = this.facade.dispatch(AppIntent::EmergencyStop);
+                    this.show_toast("모든 작업에 긴급 중지를 요청했습니다", cx);
                 },
             ))
     }
@@ -1664,6 +1850,7 @@ impl ChatApp {
         match item {
             Item::User(text) => {
                 let text_copy = text.clone();
+                let text_resend = text.clone();
                 let selectable = selectable_text(
                     SharedString::from(format!("sel-user-{session_id}-{i}")),
                     text.clone(),
@@ -1693,16 +1880,58 @@ impl ChatApp {
                                     .py_2()
                                     .rounded(px(RADIUS_CARD_LG))
                                     .bg(t.surface_user_bubble)
+                                    .line_height(relative(1.5))
                                     .text_color(t.text_primary)
                                     .child(selectable),
                             )
-                            .child(self.copy_button(format!("copy-user-{session_id}-{i}"), text_copy, cx)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(self.copy_button(
+                                        compact,
+                                        format!("copy-user-{session_id}-{i}"),
+                                        text_copy,
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("resend-user-{session_id}-{i}")))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3())
+                                            .when(!compact, |d| d.px_2().py_1())
+                                            .rounded(px(RADIUS_PILL))
+                                            .border_1()
+                                            .border_color(t.border_subtle)
+                                            .bg(t.surface_elevated)
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.border_color(t.border_focus).text_color(t.text_accent))
+                                            .active(|s| s.opacity(0.72))
+                                            .child("재전송")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.send_prompt_text(text_resend.clone(), cx);
+                                            })),
+                                    ),
+                            ),
                     )
                     .into_any_element()
             }
             Item::Assistant(text) => {
                 let text_copy = text.clone();
-                let blocks = markdown::render_selectable(&format!("sel-asst-{session_id}-{i}"), text, &md, window, cx);
+                let blocks = markdown::render_selectable_compact(
+                    &format!("sel-asst-{session_id}-{i}"),
+                    text,
+                    &md,
+                    compact,
+                    window,
+                    cx,
+                );
+                let retry_prompt = self.last_sent_prompt.clone();
                 div()
                     .w_full()
                     .min_w_0()
@@ -1710,12 +1939,39 @@ impl ChatApp {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .line_height(relative(1.5))
                     .children(blocks)
-                    .child(div().flex().items_center().gap_2().child(self.copy_button(
-                        format!("copy-assistant-{session_id}-{i}"),
-                        text_copy,
-                        cx,
-                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.copy_button(compact, format!("copy-assistant-{session_id}-{i}"), text_copy, cx))
+                            .when_some(retry_prompt, |d, prompt| {
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("regen-assistant-{session_id}-{i}")))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .when(compact, |el| el.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3())
+                                        .when(!compact, |el| el.px_2().py_1())
+                                        .rounded(px(RADIUS_PILL))
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .bg(t.surface_elevated)
+                                        .text_xs()
+                                        .text_color(t.text_secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.border_color(t.border_focus).text_color(t.text_accent))
+                                        .active(|s| s.opacity(0.72))
+                                        .child("다시 생성")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.send_prompt_text(prompt.clone(), cx);
+                                        })),
+                                )
+                            }),
+                    )
                     .into_any_element()
             }
             Item::Notice(text) => {
@@ -1727,7 +1983,18 @@ impl ChatApp {
                     window,
                     cx,
                 );
-                div().w_full().min_w_0().text_sm().text_color(t.text_secondary).child(selectable).into_any_element()
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pl_3()
+                    .py_1()
+                    .border_l_2()
+                    .border_color(t.border_strong)
+                    .line_height(relative(1.5))
+                    .text_sm()
+                    .text_color(t.text_secondary)
+                    .child(selectable)
+                    .into_any_element()
             }
             Item::Tool { call_id, name, input, result } => {
                 let (mark, color) = match result {
@@ -1832,7 +2099,7 @@ impl ChatApp {
                                         },
                                     ))
                                 })
-                                .child(self.copy_button(format!("copy-tool-out-{i}"), copy_full, cx)),
+                                .child(self.copy_button(compact, format!("copy-tool-out-{i}"), copy_full, cx)),
                         )
                     })
                     .into_any_element()
@@ -2050,8 +2317,8 @@ impl ChatApp {
             .flex()
             .flex_col()
             .gap_2()
-            .px_4()
-            .py_2()
+            .when(compact, |d| d.px_3().py_2())
+            .when(!compact, |d| d.px_4().py_2())
             .border_b_1()
             .border_color(t.border_subtle)
             .bg(t.surface_canvas)
@@ -2067,13 +2334,19 @@ impl ChatApp {
                         div()
                             .id("toggle-aside")
                             .flex_none()
-                            .p_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(compact, |d| d.w(px(TOUCH_TARGET_MIN_COMPACT)).h(px(TOUCH_TARGET_MIN_COMPACT)))
+                            .when(!compact, |d| d.p_1())
                             .rounded(px(RADIUS_INPUT_MD))
                             .cursor_pointer()
                             .hover(|s| s.bg(t.surface_strong))
+                            .active(|s| s.opacity(0.72))
                             .child(lucide_icon(LucideIcon::Menu, 18.0, t.text_primary))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.aside_open = !this.aside_open;
+                                this.open_select = None;
                                 cx.notify();
                             })),
                     )
@@ -2090,6 +2363,7 @@ impl ChatApp {
                             cx,
                             |this, _, cx| {
                                 this.show_sessions = true;
+                                this.open_select = None;
                                 cx.notify();
                             },
                         ))
@@ -2098,9 +2372,7 @@ impl ChatApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis_start()
+                            .truncate()
                             .text_color(t.text_primary)
                             .font_weight(FontWeight::MEDIUM)
                             .child(title),
@@ -2115,7 +2387,7 @@ impl ChatApp {
                             |this, _, cx| this.open_approvals(cx),
                         ))
                     })
-                    .when(!settings, |d| {
+                    .when(!settings && !compact, |d| {
                         d.child(self.chip(compact, "header-settings", "내 설정", false, cx, |this, _, cx| {
                             this.open_settings(cx)
                         }))
@@ -2125,7 +2397,7 @@ impl ChatApp {
                             this.close_settings(cx)
                         }))
                     })
-                    .when(running && in_session_view, |d| {
+                    .when(running && in_session_view && !compact, |d| {
                         d.child(self.btn_danger_outline(compact, "cancel", "생성 중지", cx, move |this, _, cx| {
                             this.stop_active_generation(cx);
                         }))
@@ -2141,7 +2413,7 @@ impl ChatApp {
                     model_display_label(session_model),
                     if self.show_model_picker { "▴" } else { "▾" }
                 );
-                let show_picker = self.show_model_picker;
+                let show_picker = self.show_model_picker && !compact;
                 d.child(
                     div()
                         .flex()
@@ -2163,25 +2435,29 @@ impl ChatApp {
                             cx,
                             |this, _, cx| this.open_artifacts(cx),
                         ))
-                        .child(self.chip(
-                            compact,
-                            "toggle-model-picker",
-                            &model_pill,
-                            self.show_model_picker,
-                            cx,
-                            |this, _, cx| {
-                                this.show_model_picker = !this.show_model_picker;
-                                if !this.show_model_picker {
-                                    this.open_select = None;
-                                }
-                                cx.notify();
-                            },
-                        ))
+                        .when(!compact, |row| {
+                            row.child(self.chip(
+                                compact,
+                                "toggle-model-picker",
+                                &model_pill,
+                                self.show_model_picker,
+                                cx,
+                                |this, _, cx| {
+                                    this.show_model_picker = !this.show_model_picker;
+                                    if !this.show_model_picker {
+                                        this.open_select = None;
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                        })
                         .child(div().flex_1().min_w_0())
-                        .child(self.btn_secondary(
+                        .child(self.confirm_danger_btn(
                             compact,
                             "close-session",
                             "세션 종료",
+                            "정말 종료",
+                            ConfirmAction::CloseSession(sid),
                             cx,
                             move |this, _, cx| {
                                 let _ = this.facade.dispatch(AppIntent::CloseSession(sid));
@@ -2305,7 +2581,14 @@ impl ChatApp {
         let streaming_blocks: Vec<AnyElement> = session
             .filter(|s| !s.streaming.is_empty())
             .map(|s| {
-                markdown::render_selectable(&format!("sel-streaming-{}", s.summary.id), &s.streaming, &md, window, cx)
+                markdown::render_selectable_compact(
+                    &format!("sel-streaming-{}", s.summary.id),
+                    &s.streaming,
+                    &md,
+                    compact,
+                    window,
+                    cx,
+                )
             })
             .unwrap_or_default();
         let running = session.is_some_and(|s| s.summary.busy);
@@ -2399,43 +2682,61 @@ impl ChatApp {
                                 .children(streaming_blocks),
                         )
                     })
-                    .when(running && session.is_some_and(|s| s.streaming.is_empty()), |d| {
+                    .when(running, |d| {
+                        let status_text = if session.is_some_and(|s| s.streaming.is_empty()) {
+                            format!("{agent_name} 응답 생성 중… (Esc 또는 하단 '중지'로 멈춤)")
+                        } else {
+                            format!("{agent_name} 계속 생성 중…")
+                        };
                         d.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
                                 .text_sm()
-                                .text_color(t.text_muted)
-                                .child(div().size_2().flex_none().rounded_full().bg(t.status_info))
-                                .child(format!("{agent_name} 응답 생성 중… (Esc 또는 하단 '중지'로 멈춤)")),
+                                .text_color(t.text_secondary)
+                                .child(
+                                    div().size_2().flex_none().rounded_full().bg(t.status_info).with_animation(
+                                        "thinking-dot-pulse",
+                                        motion::thinking_pulse(),
+                                        |el, opacity| el.opacity(opacity),
+                                    ),
+                                )
+                                .child(status_text),
                         )
                     }),
             )
             .when(scrolled_up, |d| {
+                let fab_size = if compact { TOUCH_TARGET_MIN_COMPACT } else { 36.0 };
                 d.child(
                     div()
                         .id("scroll-to-bottom")
                         .absolute()
                         .right_4()
                         .bottom_3()
-                        .w(px(36.))
-                        .h(px(36.))
+                        .w(px(fab_size))
+                        .h(px(fab_size))
                         .rounded_full()
                         .bg(t.surface_elevated)
                         .border_1()
                         .border_color(t.border_strong)
+                        .shadow_sm()
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
                         .hover(|s| s.bg(t.surface_strong))
+                        .active(|s| s.opacity(0.75))
                         .child(lucide_icon(LucideIcon::ArrowDown, 16.0, t.text_primary))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.auto_follow_bottom = true;
                             this.scroll.scroll_to_bottom();
                             cx.notify();
-                        })),
+                        }))
+                        .with_spring("scroll-fab-spring", motion::spring_subtle(), |el, v| {
+                            let op = v.clamp(0.0, 1.0);
+                            el.opacity(op).mb(px(-8.0 * (1.0 - op)))
+                        }),
                 )
             })
     }
@@ -2520,7 +2821,7 @@ impl ChatApp {
                         .gap_2()
                         .min_w_0()
                         .child(
-                            div().flex_1().min_w(px(160.)).child(
+                            div().flex_1().when(compact, |d| d.w_full()).when(!compact, |d| d.min_w(px(160.))).child(
                                 self.select_dropdown(
                                     compact,
                                     "composer-agent",
@@ -2629,20 +2930,22 @@ impl ChatApp {
                 .flex_none()
                 .flex()
                 .items_center()
+                .justify_center()
                 .gap_1p5()
                 .px_4()
-                .when(compact, |d| d.py_2())
+                .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
                 .when(!compact, |d| d.py_1())
                 .rounded(px(RADIUS_PILL))
                 .border_1()
-                .border_color(t.status_danger)
+                .border_color(t.text_danger)
                 .bg(t.surface_elevated)
-                .text_color(t.status_danger)
+                .text_color(t.text_danger)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_sm()
                 .cursor_pointer()
                 .hover(|s| s.bg(t.surface_strong))
-                .child(lucide_icon(LucideIcon::StopSquare, 13.0, t.status_danger))
+                .active(|s| s.opacity(0.75))
+                .child(lucide_icon(LucideIcon::StopSquare, 13.0, t.text_danger))
                 .child("중지")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.stop_active_generation(cx);
@@ -2661,17 +2964,22 @@ impl ChatApp {
                 .items_center()
                 .gap_1()
                 .px_3()
-                .py_1p5()
+                .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2().text_sm())
+                .when(!compact, |d| d.py_1p5().text_xs())
                 .rounded(px(RADIUS_INPUT_MD))
                 .border_1()
                 .border_color(if self.show_composer_model_menu { t.border_focus } else { t.border_strong })
                 .bg(t.surface_panel)
-                .text_xs()
                 .text_color(t.text_primary)
                 .cursor_pointer()
                 .hover(|s| s.bg(t.surface_strong))
+                .active(|s| s.opacity(0.75))
                 .child(selector_badge_label.clone())
-                .child(lucide_icon(LucideIcon::ChevronDown, 12.0, t.text_secondary))
+                .child(lucide_icon(
+                    if self.show_composer_model_menu { LucideIcon::ChevronUp } else { LucideIcon::ChevronDown },
+                    12.0,
+                    t.text_secondary,
+                ))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.show_composer_model_menu = !this.show_composer_model_menu;
                     if !this.show_composer_model_menu {
@@ -3602,7 +3910,8 @@ impl ChatApp {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .p_4()
+                .when(compact, |d| d.p_3())
+                .when(!compact, |d| d.p_4())
                 .rounded(px(RADIUS_CARD_LG))
                 .border_1()
                 .border_color(t.border_strong)
@@ -3616,7 +3925,7 @@ impl ChatApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("새 세션 만들기 ({})", agent_display_label(self.draft_agent))),
             )
-            .child(div().text_xs().text_color(t.text_muted).child("워크스페이스 경로"))
+            .child(div().text_xs().text_color(t.text_secondary).child("워크스페이스 경로"))
             .child(self.field(&self.workspace))
             .child(
                 self.select_dropdown(
@@ -3632,7 +3941,7 @@ impl ChatApp {
                     |this, agent, window, cx| {
                         this.draft_agent = agent;
                         this.draft_model = None;
-                        this.draft_model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+                        this.new_session_model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
                         cx.notify();
                     },
                 ),
@@ -3650,12 +3959,13 @@ impl ChatApp {
                     cx,
                     |this, m, window, cx| {
                         this.draft_model = m.map(String::from);
-                        this.draft_model_input.update(cx, |inp, cx| inp.set_text(m.unwrap_or(""), window, cx));
+                        this.new_session_model_input.update(cx, |inp, cx| inp.set_text(m.unwrap_or(""), window, cx));
                         cx.notify();
                     },
                 ),
             )
-            .child(self.field(&self.draft_model_input))
+            .child(div().text_xs().text_color(t.text_secondary).child("새 세션 커스텀 모델 ID (선택)"))
+            .child(self.field(&self.new_session_model_input))
             .child(self.btn_primary(
                 compact,
                 "settings-create-session",
@@ -3770,17 +4080,19 @@ impl ChatApp {
                     },
                 ),
             )
+            .child(div().text_xs().text_color(t.text_secondary).child("기본 커스텀 모델 ID"))
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .when(compact, |d| d.flex_col().items_stretch())
+                    .when(!compact, |d| d.items_center())
                     .gap_2()
                     .min_w_0()
                     .child(div().flex_1().min_w_0().child(self.field(&self.draft_model_input)))
                     .child(self.btn_primary(
                         compact,
                         "pref-save-custom-model",
-                        "커스텀 모델 저장",
+                        if compact { "저장" } else { "커스텀 모델 저장" },
                         cx,
                         |this, _, cx| this.apply_custom_draft_model(cx),
                     )),
@@ -3813,7 +4125,7 @@ impl ChatApp {
                 )
             })
             .when_some(self.favorite_error.clone(), |d, err| {
-                d.child(div().text_xs().text_color(t.status_danger).child(err))
+                d.child(div().text_xs().text_color(t.text_danger).child(err))
             })
             .child(
                 div()
@@ -3904,17 +4216,24 @@ impl ChatApp {
                                         div()
                                             .id(format!("fav-pin-{}", fav.id))
                                             .flex_none()
-                                            .p_1()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(compact, |d| {
+                                                d.w(px(TOUCH_TARGET_MIN_COMPACT)).h(px(TOUCH_TARGET_MIN_COMPACT))
+                                            })
+                                            .when(!compact, |d| d.p_1())
                                             .rounded(px(RADIUS_PILL))
                                             .border_1()
                                             .border_color(if fav.pinned { t.accent_primary } else { t.border_strong })
                                             .bg(if fav.pinned { t.surface_strong } else { t.surface_panel })
                                             .cursor_pointer()
                                             .hover(|s| s.bg(t.surface_strong))
+                                            .active(|s| s.opacity(0.72))
                                             .child(lucide_icon(
                                                 if fav.pinned { LucideIcon::Pin } else { LucideIcon::PinOff },
                                                 14.0,
-                                                if fav.pinned { t.accent_primary } else { t.text_secondary },
+                                                if fav.pinned { t.text_accent } else { t.text_secondary },
                                             ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let intent = AppIntent::TogglePromptFavoritePin { id: id_pin.clone() };
@@ -3922,10 +4241,12 @@ impl ChatApp {
                                                 cx.notify();
                                             })),
                                     )
-                                    .child(self.btn_danger_outline(
+                                    .child(self.confirm_danger_btn(
                                         compact,
                                         format!("fav-del-{}", fav.id),
                                         "삭제",
+                                        "정말 삭제",
+                                        ConfirmAction::DeleteFavorite(fav.id.clone()),
                                         cx,
                                         move |this, _, cx| {
                                             let intent = AppIntent::DeletePromptFavorite { id: id_del.clone() };
@@ -4147,12 +4468,12 @@ impl ChatApp {
                                         d.child(
                                             div()
                                                 .text_xs()
-                                                .text_color(t.status_warn)
+                                                .text_color(t.text_warn)
                                                 .child("앞부분만 표시합니다 (256KB)"),
                                         )
                                     })
                                     .child(div().flex_1().min_w_0())
-                                    .child(self.copy_button("copy-artifact-text", copy_text, cx)),
+                                    .child(self.copy_button(compact, "copy-artifact-text", copy_text, cx)),
                             )
                             .child(
                                 div()
@@ -4166,12 +4487,11 @@ impl ChatApp {
                             )
                             .into_any_element()
                     }
-                    Some(c) if c.truncated => div()
-                        .text_color(t.status_warn)
-                        .child("이미지가 너무 커서 미리 볼 수 없습니다")
-                        .into_any_element(),
+                    Some(c) if c.truncated => {
+                        div().text_color(t.text_warn).child("이미지가 너무 커서 미리 볼 수 없습니다").into_any_element()
+                    }
                     _ => match self.facade.admin_panel().error {
-                        Some(e) => div().text_color(t.status_danger).child(e.clone()).into_any_element(),
+                        Some(e) => div().text_color(t.text_danger).child(e.clone()).into_any_element(),
                         None => div().text_color(t.text_muted).child("불러오는 중…").into_any_element(),
                     },
                 },
@@ -4185,6 +4505,7 @@ impl ChatApp {
             let (del, ask) = (p.clone(), p.clone());
             let row = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .px_2()
@@ -4198,9 +4519,10 @@ impl ChatApp {
                         .flex_1()
                         .min_w_0()
                         .flex()
-                        .gap_2()
+                        .when(compact, |d| d.flex_col().gap_0p5())
+                        .when(!compact, |d| d.gap_2())
                         .cursor_pointer()
-                        .child(div().flex_none().child(file_name(p)))
+                        .child(div().min_w_0().truncate().child(file_name(p)))
                         .child(
                             div()
                                 .flex_1()
@@ -4396,10 +4718,11 @@ impl ChatApp {
                         ))
                 }))
                 .into_any_element(),
-            AdminTab::Stats => self.stats_view(),
+            AdminTab::Stats => self.stats_view(compact),
             AdminTab::Audit => div()
                 .flex()
                 .flex_col()
+                .gap_1()
                 .text_sm()
                 .font_family(MONO)
                 .min_w_0()
@@ -4407,16 +4730,17 @@ impl ChatApp {
                     let secs = (e.at / 1000) % 86_400;
                     div()
                         .flex()
-                        .gap_3()
+                        .when(compact, |d| d.flex_col().gap_0p5().py_1().border_b_1().border_color(t.border_subtle))
+                        .when(!compact, |d| d.gap_3())
                         .min_w_0()
-                        .child(div().flex_none().text_color(t.text_muted).child(format!(
+                        .child(div().flex_none().text_xs().text_color(t.text_secondary).child(format!(
                             "#{:<5} {:02}:{:02}:{:02}Z",
                             e.seq,
                             secs / 3600,
                             secs / 60 % 60,
                             secs % 60
                         )))
-                        .child(div().flex_1().min_w_0().truncate().child(event_label(&e.body)))
+                        .child(div().flex_1().min_w_0().when(!compact, |d| d.truncate()).child(event_label(&e.body)))
                 }))
                 .into_any_element(),
         };
@@ -4430,7 +4754,7 @@ impl ChatApp {
             .flex()
             .flex_col()
             .gap_3()
-            .when_some(a.error.clone(), |d, e| d.child(div().text_sm().text_color(t.status_danger).child(e)))
+            .when_some(a.error.clone(), |d, e| d.child(div().text_sm().text_color(t.text_danger).child(e)))
             .child(body)
             .into_any_element()
     }
@@ -4469,7 +4793,7 @@ impl ChatApp {
                             .border_color(t.border_strong)
                             .bg(t.surface_elevated)
                             .min_w_0()
-                            .child(qr(&json))
+                            .child(qr(&json, compact))
                             .child(div().text_sm().text_color(t.text_secondary).child(
                                 "iPhone 앱 첫 화면에서 '붙여넣기로 연결'을 누르세요. 5분 안에, 한 번만 쓸 수 있습니다.",
                             ))
@@ -4498,13 +4822,16 @@ impl ChatApp {
                     .min_w_0()
                     .child(div().flex_1().min_w_0().child(format!("{} ({})", d.name, d.id)))
                     .when(!IS_REMOTE_IOS, |row| {
-                        row.child(self.btn_danger_outline(
+                        row.child(self.confirm_danger_btn(
                             compact,
                             format!("revoke-{}", d.id),
                             "폐기",
+                            "정말 폐기",
+                            ConfirmAction::RevokeDevice(d.id.clone()),
                             cx,
-                            move |this, _, _| {
+                            move |this, _, cx| {
                                 let _ = this.facade.dispatch(AppIntent::RevokeDevice(id.clone()));
+                                this.show_toast("기기 신뢰를 폐기했습니다", cx);
                             },
                         ))
                     })
@@ -4654,18 +4981,25 @@ impl ChatApp {
                         };
                         div()
                             .flex()
-                            .flex_wrap()
-                            .gap_2()
+                            .when(compact, |d| d.flex_col().gap_0p5())
+                            .when(!compact, |d| d.flex_wrap().gap_2())
                             .text_sm()
                             .min_w_0()
-                            .child(div().w(px(120.)).flex_none().font_family(MONO).child(id.clone()))
+                            .child(
+                                div()
+                                    .when(!compact, |d| d.w(px(120.)).flex_none())
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(MONO)
+                                    .child(id.clone()),
+                            )
                             .child(div().flex_1().min_w_0().text_color(color).child(label))
                     }))
             }))
             .into_any_element()
     }
 
-    fn stats_view(&self) -> AnyElement {
+    fn stats_view(&self, compact: bool) -> AnyElement {
         let t = self.theme;
         let Some(s) = self.facade.admin_panel().stats else {
             return div().text_color(t.text_muted).child("불러오는 중…").into_any_element();
@@ -4673,11 +5007,18 @@ impl ChatApp {
         let row = |left: &str, right: String| {
             div()
                 .flex()
-                .gap_3()
+                .when(compact, |d| d.flex_col().gap_0p5())
+                .when(!compact, |d| d.gap_3())
                 .py_1()
                 .border_b_1()
                 .border_color(t.border_subtle)
-                .child(div().flex_none().w(px(120.)).text_color(t.text_muted).child(left.to_string()))
+                .child(
+                    div()
+                        .when(!compact, |d| d.flex_none().w(px(120.)))
+                        .text_xs()
+                        .text_color(t.text_secondary)
+                        .child(left.to_string()),
+                )
                 .child(div().flex_1().min_w_0().font_family(MONO).child(right))
         };
         let ended = s.completed + s.failed + s.cancelled;
@@ -4798,13 +5139,16 @@ impl ChatApp {
                                 cx.notify();
                             },
                         ))
-                        .child(self.btn_danger_outline(
+                        .child(self.confirm_danger_btn(
                             compact,
                             format!("acc-del-{}", acc.id),
                             "삭제",
+                            "정말 삭제",
+                            ConfirmAction::DeleteAccount(acc.id.clone()),
                             cx,
-                            move |this, _, _| {
+                            move |this, _, cx| {
                                 let _ = this.facade.dispatch(AppIntent::DeleteAccount(del.clone()));
+                                this.show_toast("계정을 삭제했습니다", cx);
                             },
                         ))
                     })
@@ -4816,33 +5160,40 @@ impl ChatApp {
 
     fn onboarding(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        div().flex_1().min_w_0().flex().flex_col().justify_center().p_6().child(
-            div()
-                .w_full()
-                .min_w_0()
-                .max_w(px(560.))
-                .flex()
-                .flex_col()
-                .gap_4()
-                .p_6()
-                .rounded(px(RADIUS_CARD_XL))
-                .border_1()
-                .border_color(t.border_strong)
-                .bg(t.surface_elevated)
-                .child(div().text_size(px(28.)).font_weight(FontWeight::NORMAL).child("Personal Agent OS 연결"))
-                .child(
-                    div().text_sm().text_color(t.text_secondary).child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .when(compact, |d| d.p_4())
+            .when(!compact, |d| d.p_6())
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .max_w(px(560.))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .when(compact, |d| d.p_4())
+                    .when(!compact, |d| d.p_6())
+                    .rounded(px(RADIUS_CARD_XL))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .bg(t.surface_elevated)
+                    .child(div().text_size(px(28.)).font_weight(FontWeight::NORMAL).child("Personal Agent OS 연결"))
+                    .child(div().text_sm().text_color(t.text_secondary).child(
                         "이 앱은 명령과 승인만 전송하며, 계정 비밀번호는 Mac Host 금고에만 안전하게 보관됩니다.",
-                    ),
-                )
-                .child(div().child("1. Mac의 Agent OS에서 관리 → 기기 → '기기 추가'를 누릅니다."))
-                .child(div().child("2. '초대 복사'를 누르면 같은 Apple 계정의 iPhone 클립보드로 넘어옵니다."))
-                .child(div().child("3. 아래 버튼을 누르세요. 연결은 Noise IK 종단간 암호화됩니다."))
-                .child(self.btn_primary(compact, "paste-invite", "붙여넣기로 연결", cx, |this, _, cx| {
-                    this.connect_from_clipboard(cx)
-                }))
-                .when_some(self.onboarding_error.clone(), |d, e| d.child(div().text_color(t.status_danger).child(e))),
-        )
+                    ))
+                    .child(div().child("1. Mac의 Agent OS에서 관리 → 기기 → '기기 추가'를 누릅니다."))
+                    .child(div().child("2. '초대 복사'를 누르면 같은 Apple 계정의 iPhone 클립보드로 넘어옵니다."))
+                    .child(div().child("3. 아래 버튼을 누르세요. 연결은 Noise IK 종단간 암호화됩니다."))
+                    .child(self.btn_primary(compact, "paste-invite", "붙여넣기로 연결", cx, |this, _, cx| {
+                        this.connect_from_clipboard(cx)
+                    }))
+                    .when_some(self.onboarding_error.clone(), |d, e| d.child(div().text_color(t.text_danger).child(e))),
+            )
     }
 }
 
@@ -4860,13 +5211,14 @@ fn sized_img((im, ratio): (Arc<Image>, Option<f32>), max: gpui::Pixels) -> impl 
 
 /// High-contrast static QR box: always white (`0xffffff`) surface + ink (`0x0a0b0d`) modules,
 /// even when Dark mode (`0x0a0b0d` canvas) is active (ADR-023).
-fn qr(text: &str) -> AnyElement {
+fn qr(text: &str, compact: bool) -> AnyElement {
     let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else {
         return div().child("QR을 만들 수 없습니다").into_any_element();
     };
     let w = code.width();
     let colors = code.to_colors();
-    let cell = px(4.);
+    let cell_px = if compact { (260.0 / w.max(1) as f32).floor().clamp(2.0, 4.0) } else { 4.0 };
+    let cell = px(cell_px);
     div()
         .p_3()
         .rounded(px(RADIUS_INPUT_MD))
@@ -4915,8 +5267,15 @@ fn event_label(b: &EventBody) -> String {
 }
 
 impl ChatApp {
-    fn aside_nav(&self, compact: bool, inbox_badge: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn aside_nav(
+        &self,
+        compact: bool,
+        inbox_badge: usize,
+        safe_insets: Option<(gpui::Pixels, gpui::Pixels, gpui::Pixels)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = self.theme;
+        let drawer_w = if compact { 268.0 } else { 220.0 };
         let items: [(View, &str, LucideIcon, Option<usize>); 7] = [
             (View::Home, "홈", LucideIcon::Home, None),
             (View::Chat, "대화", LucideIcon::MessageSquare, None),
@@ -4928,13 +5287,16 @@ impl ChatApp {
         ];
         div()
             .id("aside-nav")
-            .w(px(210.))
+            .w(px(drawer_w))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
             .gap_1()
-            .p_3()
+            .when_some(safe_insets, |d, (top, bottom, left)| {
+                d.pt(top + px(12.)).pb(bottom + px(12.)).pl(left + px(12.)).pr_3()
+            })
+            .when(safe_insets.is_none(), |d| d.p_3())
             .bg(t.surface_panel)
             .border_r_1()
             .border_color(t.border_subtle)
@@ -4960,11 +5322,12 @@ impl ChatApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap_1()
                             .px_1()
-                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.text_muted).child(
+                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.text_secondary).child(
                                 format!(
                                     "{} · {}",
                                     agent_short_label(self.draft_agent),
@@ -4986,11 +5349,17 @@ impl ChatApp {
                     ),
             )
             .child(
-                div().px_2().py_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child("탐색"),
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_secondary)
+                    .child("탐색"),
             )
             .children(items.into_iter().enumerate().map(|(idx, (target, label, icon, badge))| {
                 let active = self.view == target;
-                let icon_color = if active { t.accent_primary } else { t.text_secondary };
+                let icon_color = if active { t.text_accent } else { t.text_secondary };
                 div()
                     .id(format!("aside-item-{idx}"))
                     .w_full()
@@ -4998,24 +5367,33 @@ impl ChatApp {
                     .items_center()
                     .gap_2()
                     .px_3()
-                    .py_2()
+                    .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
+                    .when(!compact, |d| d.py_2())
                     .rounded(px(RADIUS_INPUT_MD))
                     .bg(if active { t.surface_strong } else { t.surface_panel })
                     .text_color(if active { t.text_primary } else { t.text_secondary })
                     .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                     .cursor_pointer()
                     .hover(|s| s.bg(t.surface_strong))
+                    .active(|s| s.opacity(0.75))
                     .child(lucide_icon(icon, 16.0, icon_color))
                     .child(div().flex_1().min_w_0().child(label))
                     .when_some(badge, |d, n| {
                         d.child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .px_2()
                                 .py_0p5()
                                 .rounded(px(RADIUS_PILL))
-                                .bg(t.status_warn)
+                                .border_1()
+                                .border_color(t.border_strong)
+                                .bg(t.surface_strong)
                                 .text_xs()
-                                .text_color(t.text_inverse)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_warn)
+                                .child(div().size_1p5().flex_none().rounded_full().bg(t.status_warn))
                                 .child(n.to_string()),
                         )
                     })
@@ -5079,11 +5457,39 @@ impl Render for ChatApp {
             .pr(insets.safe_area.right)
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
                 this.handle_escape(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                if this.view == View::Settings {
+                    this.close_settings(cx);
+                } else {
+                    this.open_settings(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewSession, _, cx| {
+                this.create_session(cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.show_sessions = true;
+                window.focus(&this.session_search_input.read(cx).focus_handle(cx), cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAside, _, cx| {
+                this.aside_open = !this.aside_open;
+                this.open_select = None;
+                cx.notify();
             }));
         if !self.facade.has_transport() {
             return root.child(self.onboarding(compact, cx));
         }
         let mut snap = self.facade.snapshot();
+        // Sync auto_follow_bottom when user scrolls back to the bottom (`UX-A06`).
+        if self.view == View::Chat && !self.auto_follow_bottom {
+            let offset = self.scroll.offset();
+            let max_offset = self.scroll.max_offset();
+            if max_offset.y <= px(0.) || (max_offset.y + offset.y) <= px(24.) {
+                self.auto_follow_bottom = true;
+            }
+        }
         // Auto-load older messages when the user scrolls near the top of a paginated chat (`UX-05`).
         if self.view == View::Chat
             && let Some(s) = &snap.active_session
@@ -5133,7 +5539,9 @@ impl Render for ChatApp {
         let header_el = self.header(compact, keyboard_open, snap.active_session.as_ref(), cx);
         let last_error = snap.last_error;
         let toast_msg = self.toast.clone();
+        let retry_prompt = self.last_sent_prompt.clone();
         let main = div()
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -5144,34 +5552,101 @@ impl Render for ChatApp {
             .when(!connected, |d| d.child(self.offline_banner()))
             .child(header_el)
             .child(body)
-            .when_some(toast_msg, |d, msg| d.child(self.toast_banner(&msg, cx)))
             .when_some(last_error, |d, e| {
-                d.child(div().flex_none().px_4().py_1().text_sm().text_color(t.status_danger).child(e))
+                let err_sel = selectable_text(SharedString::from("sel-last-error"), e, vec![], sel_bg, window, cx);
+                d.child(
+                    div()
+                        .flex_none()
+                        .mx_3()
+                        .mb_1()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(RADIUS_INPUT_MD))
+                        .border_1()
+                        .border_color(t.text_danger)
+                        .bg(t.surface_elevated)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(t.text_danger)
+                        .child(div().flex_1().min_w_0().child(err_sel))
+                        .when_some(retry_prompt.clone(), |row, prompt| {
+                            row.child(self.btn_secondary(
+                                compact,
+                                "retry-last-error",
+                                "재시도",
+                                cx,
+                                move |this, _, cx| {
+                                    this.send_prompt_text(prompt.clone(), cx);
+                                },
+                            ))
+                        })
+                        .child(
+                            div()
+                                .id("dismiss-last-error")
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(compact, |el| el.w(px(36.)).h(px(36.)))
+                                .when(!compact, |el| el.p_1())
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.surface_strong))
+                                .active(|s| s.opacity(0.72))
+                                .child(lucide_icon(LucideIcon::X, 14.0, t.text_danger))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.facade.set_last_error(None);
+                                    cx.notify();
+                                })),
+                        ),
+                )
             })
-            .when(self.view == View::Chat, |d| {
-                d.child(self.composer(compact, keyboard_open, session_busy, window, cx))
+            .when(self.view == View::Chat, |d| d.child(self.composer(compact, keyboard_open, session_busy, window, cx)))
+            .when_some(toast_msg, |d, msg| {
+                d.child(deferred(div().absolute().bottom(px(84.)).right_4().child(self.toast_banner(&msg, cx))))
             });
         if !compact {
-            root.when(self.aside_open, |d| d.child(self.aside_nav(false, inbox_badge, cx)))
+            root.when(self.aside_open, |d| d.child(self.aside_nav(false, inbox_badge, None, cx)))
                 .child(self.sidebar(false, cx))
                 .child(main)
         } else {
             let content =
                 if self.show_sessions { self.sidebar(true, cx).into_any_element() } else { main.into_any_element() };
+            let drawer_insets = Some((insets.safe_area.top, insets.safe_area.bottom, insets.safe_area.left));
             root.child(content).when(self.aside_open, |d| {
                 d.child(
                     div()
                         .id("aside-overlay")
                         .absolute()
                         .inset_0()
+                        .overflow_hidden()
                         .flex()
-                        .child(self.aside_nav(true, inbox_badge, cx))
-                        .child(div().id("aside-backdrop").flex_1().h_full().bg(hsla(0., 0., 0., 0.35)).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.aside_open = false;
-                                cx.notify();
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .h_full()
+                                .flex_none()
+                                .child(self.aside_nav(true, inbox_badge, drawer_insets, cx))
+                                .with_spring("aside-drawer-spring", motion::spring_drawer(), |el, v| {
+                                    el.ml(px(-268.0 * (1.0 - v)))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("aside-backdrop")
+                                .flex_1()
+                                .h_full()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.aside_open = false;
+                                    this.open_select = None;
+                                    cx.notify();
+                                }))
+                                .with_spring("aside-backdrop-spring", motion::spring_drawer(), |el, v| {
+                                    el.bg(hsla(0., 0., 0., 0.36 * v.clamp(0.0, 1.0)))
+                                }),
+                        ),
                 )
             })
         }
@@ -5188,7 +5663,15 @@ pub fn open(
     default_workspace: String,
 ) -> WindowHandle<ChatApp> {
     input::bind_keys(cx);
-    cx.bind_keys([KeyBinding::new("escape", StopGeneration, None)]);
+    cx.bind_keys([
+        KeyBinding::new("escape", StopGeneration, None),
+        KeyBinding::new("cmd-.", StopGeneration, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-n", NewSession, None),
+        KeyBinding::new("cmd-k", FocusSearch, None),
+        KeyBinding::new("cmd-f", FocusSearch, None),
+        KeyBinding::new("cmd-\\", ToggleAside, None),
+    ]);
     cx.open_window(options, |window, cx| {
         cx.new(|cx| ChatApp::new(connection, connector, default_workspace, window, cx))
     })
