@@ -46,6 +46,12 @@ pub struct DesignTokenHex {
     pub text_muted: u32,
     pub text_disabled: u32,
     pub text_inverse: u32,
+    /// WCAG AA (>= 4.5:1) warning text color (distinct from decorative `status_warn`).
+    pub text_warn: u32,
+    /// WCAG AA (>= 4.5:1) accent/link text color (distinct from filled `accent_primary`).
+    pub text_accent: u32,
+    /// WCAG AA (>= 4.5:1) danger/error text color (distinct from decorative `status_danger`).
+    pub text_danger: u32,
     pub accent_primary: u32,
     pub accent_active: u32,
     pub accent_disabled: u32,
@@ -75,6 +81,9 @@ impl DesignTokenHex {
             text_muted: 0x7c828a,
             text_disabled: 0xa8acb3,
             text_inverse: 0xffffff,
+            text_warn: 0x9a6700,
+            text_accent: 0x0052ff,
+            text_danger: 0xcf202f,
             accent_primary: 0x0052ff,
             accent_active: 0x003ecc,
             accent_disabled: 0xa8b8cc,
@@ -104,6 +113,9 @@ impl DesignTokenHex {
             text_muted: 0x7c828a,
             text_disabled: 0xa8acb3,
             text_inverse: 0xffffff,
+            text_warn: 0xf5b727,
+            text_accent: 0x5c94ff,
+            text_danger: 0xff6b74,
             accent_primary: 0x0052ff,
             accent_active: 0x003ecc,
             accent_disabled: 0xa8b8cc,
@@ -136,6 +148,12 @@ pub struct DesignTokens {
     pub text_muted: Hsla,
     pub text_disabled: Hsla,
     pub text_inverse: Hsla,
+    /// WCAG AA (>= 4.5:1) warning text color.
+    pub text_warn: Hsla,
+    /// WCAG AA (>= 4.5:1) accent/link text color.
+    pub text_accent: Hsla,
+    /// WCAG AA (>= 4.5:1) danger/error text color.
+    pub text_danger: Hsla,
     pub accent_primary: Hsla,
     pub accent_active: Hsla,
     pub accent_disabled: Hsla,
@@ -166,6 +184,9 @@ impl DesignTokens {
             text_muted: rgb(hex.text_muted).into(),
             text_disabled: rgb(hex.text_disabled).into(),
             text_inverse: rgb(hex.text_inverse).into(),
+            text_warn: rgb(hex.text_warn).into(),
+            text_accent: rgb(hex.text_accent).into(),
+            text_danger: rgb(hex.text_danger).into(),
             accent_primary: rgb(hex.accent_primary).into(),
             accent_active: rgb(hex.accent_active).into(),
             accent_disabled: rgb(hex.accent_disabled).into(),
@@ -213,3 +234,70 @@ impl DesignTokens {
 
 /// Compatibility alias for legacy callers referencing `Theme`.
 pub type Theme = DesignTokens;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linearize_srgb(channel: u8) -> f64 {
+        let c = f64::from(channel) / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+
+    fn relative_luminance(hex: u32) -> f64 {
+        let r = linearize_srgb(((hex >> 16) & 0xff) as u8);
+        let g = linearize_srgb(((hex >> 8) & 0xff) as u8);
+        let b = linearize_srgb((hex & 0xff) as u8);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast_ratio(fg: u32, bg: u32) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    #[test]
+    fn wcag_aa_text_tokens_meet_4_5_contrast() {
+        let light = DesignTokenHex::coinbase_light();
+        assert_eq!(light.text_warn, 0x9a6700);
+        assert_eq!(light.text_accent, 0x0052ff);
+        assert_eq!(light.text_danger, 0xcf202f);
+
+        for (label, fg) in [
+            ("light.text_primary", light.text_primary),
+            ("light.text_secondary", light.text_secondary),
+            ("light.text_warn", light.text_warn),
+            ("light.text_accent", light.text_accent),
+            ("light.text_danger", light.text_danger),
+        ] {
+            for (bg_label, bg) in [("surface_canvas", light.surface_canvas), ("surface_panel", light.surface_panel)] {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(ratio >= 4.5, "{label} (#{fg:06x}) on {bg_label} (#{bg:06x}) contrast {ratio:.2}:1 < 4.5:1");
+            }
+        }
+
+        let dark = DesignTokenHex::coinbase_dark();
+        assert_eq!(dark.text_warn, 0xf5b727);
+        assert_eq!(dark.text_accent, 0x5c94ff);
+        assert_eq!(dark.text_danger, 0xff6b74);
+
+        for (label, fg) in [
+            ("dark.text_primary", dark.text_primary),
+            ("dark.text_secondary", dark.text_secondary),
+            ("dark.text_warn", dark.text_warn),
+            ("dark.text_accent", dark.text_accent),
+            ("dark.text_danger", dark.text_danger),
+        ] {
+            for (bg_label, bg) in [
+                ("surface_canvas", dark.surface_canvas),
+                ("surface_panel", dark.surface_panel),
+                ("surface_strong", dark.surface_strong),
+            ] {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(ratio >= 4.5, "{label} (#{fg:06x}) on {bg_label} (#{bg:06x}) contrast {ratio:.2}:1 < 4.5:1");
+            }
+        }
+    }
+}
