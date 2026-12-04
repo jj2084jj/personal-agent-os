@@ -189,6 +189,7 @@ pub struct ChatApp {
     fav_body_input: Entity<TextInput>,
     favorite_error: Option<String>,
     draft_agent: AgentKind,
+    draft_profile_id: Option<String>,
     draft_model: Option<String>,
     scroll: ScrollHandle,
     composer_scroll: ScrollHandle,
@@ -509,6 +510,24 @@ fn format_pao_usage_line(quota: &ProviderQuotaStatusWire) -> String {
     if quota.pao_cost_micros > 0 { format!("{base} · 비용 ${:.4}", quota.pao_cost_usd()) } else { base }
 }
 
+/// Converts remaining quota percentage into `(used_pct, remaining_pct, used_ratio)` for a gauge bar.
+fn quota_bucket_gauge(remaining_percent: Option<u8>) -> Option<(u8, u8, f32)> {
+    let remaining = remaining_percent?.min(100);
+    let used = 100 - remaining;
+    Some((used, remaining, f32::from(used) / 100.0))
+}
+
+/// Computes `(total_tokens, output_pct, output_ratio)` for the PAO cumulative output-vs-total gauge bar.
+fn pao_token_output_gauge(input_tokens: u64, output_tokens: u64) -> Option<(u64, u8, f32)> {
+    let total = input_tokens.saturating_add(output_tokens);
+    if total == 0 {
+        return None;
+    }
+    let ratio = (output_tokens as f64 / total as f64).clamp(0.0, 1.0);
+    let out_pct = (ratio * 100.0).round().clamp(0.0, 100.0) as u8;
+    Some((total, out_pct, ratio as f32))
+}
+
 /// Toggles inclusion of `profile_id` in the cross-platform fallback priority list (`ORCH-09`).
 fn toggle_fallback_priority(priority: &[String], profile_id: &str) -> Vec<String> {
     let mut next = priority.to_vec();
@@ -751,6 +770,7 @@ impl ChatApp {
             fav_body_input,
             favorite_error: None,
             draft_agent: initial_agent,
+            draft_profile_id: None,
             draft_model: None,
             scroll: ScrollHandle::new(),
             composer_scroll: ScrollHandle::new(),
@@ -1037,9 +1057,8 @@ impl ChatApp {
         self.create_session_with_mode(SessionMode::Orchestration, cx);
     }
 
-    fn create_session_with_mode(&mut self, mode: SessionMode, cx: &mut Context<Self>) {
+    fn resolve_draft_session_config(&self, cx: &Context<Self>) -> (AgentKind, Option<String>, Option<String>, PathBuf) {
         let workspace = PathBuf::from(self.workspace.read(cx).text().trim());
-        self.facade.set_last_error(None);
         let typed_new = self.new_session_model_input.read(cx).text().trim().to_string();
         let typed_draft = self.draft_model_input.read(cx).text().trim().to_string();
         let model = if !typed_new.is_empty() {
@@ -1049,7 +1068,12 @@ impl ChatApp {
         } else {
             self.draft_model.clone().or_else(|| self.facade.user_preferences().default_model.clone())
         };
-        let agent = self.draft_agent;
+        (self.draft_agent, self.draft_profile_id.clone(), model, workspace)
+    }
+
+    fn create_session_with_mode(&mut self, mode: SessionMode, cx: &mut Context<Self>) {
+        self.facade.set_last_error(None);
+        let (agent, _profile_id, model, workspace) = self.resolve_draft_session_config(cx);
         let _ = self.facade.create_session_with_mode(agent, model, workspace, mode);
         self.view = View::Chat;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
@@ -1226,40 +1250,73 @@ impl ChatApp {
     }
 
     fn send_prompt_text(&mut self, text: String, cx: &mut Context<Self>) {
-        let Some(sid) = self.facade.selected_session() else {
-            self.facade.set_last_error(Some("먼저 세션을 만드세요".into()));
-            return cx.notify();
-        };
         if text.trim().is_empty() {
             return;
         }
         self.show_favorites_tray = false;
         self.open_select = None;
-        // Internally auto-assign whether this turn is a task or general conversation; never block sending.
-        let active_mode = self.facade.session_mode(sid);
-        if active_mode == SessionMode::Orchestration {
-            let assigned = auto_assign_session_mode(&text);
-            let _ = self.facade.dispatch(AppIntent::SetSessionMode { session_id: sid, mode: assigned });
-        }
-        self.last_sent_prompt = Some(text.clone());
-        self.facade.set_last_error(None);
         self.auto_follow_bottom = true;
-        let _ = self.facade.dispatch(AppIntent::SendMessage { text });
+        if let Some(sid) = self.facade.selected_session() {
+            // Internally auto-assign whether this turn is a task or general conversation; never block sending.
+            let active_mode = self.facade.session_mode(sid);
+            if active_mode == SessionMode::Orchestration {
+                let assigned = auto_assign_session_mode(&text);
+                let _ = self.facade.dispatch(AppIntent::SetSessionMode { session_id: sid, mode: assigned });
+            }
+            self.last_sent_prompt = Some(text.clone());
+            self.facade.set_last_error(None);
+            let _ = self.facade.dispatch(AppIntent::SendMessage { text });
+        } else {
+            let (agent, profile_id, model, workspace) = self.resolve_draft_session_config(cx);
+            let assigned = auto_assign_session_mode(&text);
+            match self.facade.dispatch(AppIntent::CreateSessionAndSend {
+                agent,
+                profile_id,
+                model,
+                workspace,
+                mode: assigned,
+                text: text.clone(),
+            }) {
+                Ok(_) => {
+                    self.last_sent_prompt = Some(text);
+                    self.facade.set_last_error(None);
+                    self.view = View::Chat;
+                    let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                    if self.was_compact {
+                        self.aside_open = false;
+                    }
+                }
+                Err(FacadeError::SessionCreationPending) => {
+                    self.show_toast("새 세션을 생성하는 중입니다...", cx);
+                    return;
+                }
+                Err(e) => {
+                    self.facade.set_last_error(Some(localize_error_message(&e.to_string())));
+                    return cx.notify();
+                }
+            }
+        }
         self.scroll.scroll_to_bottom();
         cx.notify();
     }
 
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.facade.selected_session().is_none() {
-            self.facade.set_last_error(Some("먼저 세션을 만드세요".into()));
-            return cx.notify();
-        }
         #[cfg(target_os = "ios")]
         let draft = native_ios_input::get_text();
         #[cfg(not(target_os = "ios"))]
         let draft = self.composer.read(cx).text().to_string();
         if draft.trim().is_empty() {
             return;
+        }
+        if self.facade.selected_session().is_none() {
+            if !self.facade.snapshot().connected {
+                self.facade.set_last_error(Some("호스트에 연결되지 않았습니다".into()));
+                return cx.notify();
+            }
+            if self.facade.is_creating_session() {
+                self.show_toast("새 세션을 생성하는 중입니다...", cx);
+                return;
+            }
         }
         #[cfg(target_os = "ios")]
         let text = {
@@ -2653,8 +2710,8 @@ impl ChatApp {
                 s.summary.model.as_ref().map(|m| format!(" ({})", model_display_label(Some(m)))).unwrap_or_default(),
                 s.summary.cost_usd
             ),
-            (_, None) if compact => "세션을 선택하거나 만드세요".into(),
-            (_, None) => "세션이 없습니다. 왼쪽에서 런타임·작업 폴더·모드를 고르고 새 세션을 만드세요.".into(),
+            (_, None) if compact => "메시지 전송 시 선택한 AI로 자동 시작".into(),
+            (_, None) => "세션이 없습니다. 메시지를 보내면 채팅에서 선택한 AI로 새 세션이 자동 생성됩니다.".into(),
         };
         let running = session.is_some_and(|s| s.summary.busy);
         let overview = self.facade.overview();
@@ -2875,6 +2932,7 @@ impl ChatApp {
                                 move |this, (profile_id, agent, model_id, label), window, cx| {
                                     let opt_model = (!model_id.is_empty()).then_some(model_id.clone());
                                     this.draft_agent = agent;
+                                    this.draft_profile_id = Some(profile_id.clone());
                                     this.draft_model = opt_model.clone();
                                     let mut prefs = this.facade.user_preferences().clone();
                                     prefs.default_agent = agent;
@@ -2883,12 +2941,14 @@ impl ChatApp {
                                     this.model_input.update(cx, |input, cx| {
                                         input.set_text(opt_model.as_deref().unwrap_or(""), window, cx);
                                     });
-                                    if cur_pid_for_cb == profile_id {
-                                        let _ = this.facade.dispatch(AppIntent::SetModel { model: opt_model });
-                                    } else {
-                                        let _ = this
-                                            .facade
-                                            .dispatch(AppIntent::SwitchProvider { profile_id, model: opt_model });
+                                    if this.facade.selected_session().is_some() {
+                                        if cur_pid_for_cb == profile_id {
+                                            let _ = this.facade.dispatch(AppIntent::SetModel { model: opt_model });
+                                        } else {
+                                            let _ = this
+                                                .facade
+                                                .dispatch(AppIntent::SwitchProvider { profile_id, model: opt_model });
+                                        }
                                     }
                                     this.show_toast(format!("모델 변경: {label}"), cx);
                                 },
@@ -3210,14 +3270,17 @@ impl ChatApp {
         let selected_sid = self.facade.selected_session();
         let active_session = self.facade.active_session();
         let active_agent = active_session.map(|s| s.agent).unwrap_or(self.draft_agent);
-        let active_profile_id = active_session.and_then(|s| s.profile_id.clone()).unwrap_or_else(|| {
-            match active_agent {
-                AgentKind::Claude | AgentKind::Mock => "claude-cli",
-                AgentKind::Agy => "agy-cli",
-                AgentKind::Codex => "codex-cli",
-            }
-            .to_string()
-        });
+        let active_profile_id = active_session
+            .and_then(|s| s.profile_id.clone())
+            .or_else(|| self.draft_profile_id.clone())
+            .unwrap_or_else(|| {
+                match active_agent {
+                    AgentKind::Claude | AgentKind::Mock => "claude-cli",
+                    AgentKind::Agy => "agy-cli",
+                    AgentKind::Codex => "codex-cli",
+                }
+                .to_string()
+            });
         let active_model = match active_session {
             Some(s) => s.model.as_deref(),
             None => self.draft_model.as_deref().or_else(|| self.facade.user_preferences().default_model.as_deref()),
@@ -3382,6 +3445,7 @@ impl ChatApp {
                                                 model_label.clone()
                                             };
                                             this.draft_agent = mapped_agent;
+                                            this.draft_profile_id = Some(profile_id.clone());
                                             this.draft_model = opt_model.clone();
                                             let mut prefs = this.facade.user_preferences().clone();
                                             prefs.default_agent = mapped_agent;
@@ -3459,6 +3523,7 @@ impl ChatApp {
                                     cx,
                                     move |this, window, cx| {
                                         this.draft_agent = agent;
+                                        this.draft_profile_id = None;
                                         this.draft_model = val.map(str::to_string);
                                         let mut prefs = this.facade.user_preferences().clone();
                                         prefs.default_agent = agent;
@@ -4631,6 +4696,7 @@ impl ChatApp {
                     cx,
                     |this, agent, window, cx| {
                         this.draft_agent = agent;
+                        this.draft_profile_id = None;
                         this.draft_model = None;
                         this.new_session_model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
                         cx.notify();
@@ -4743,6 +4809,7 @@ impl ChatApp {
                         next.default_agent = agent;
                         next.default_model = None;
                         this.draft_agent = agent;
+                        this.draft_profile_id = None;
                         this.draft_model = None;
                         this.draft_model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
                         let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next));
@@ -5860,15 +5927,17 @@ impl ChatApp {
                                             .text_color(t.text_primary)
                                             .child(summary),
                                     )
-                                    .children(q.buckets.iter().map(|b| {
-                                        let pct_text = b
-                                            .remaining_percent
-                                            .map(|pct| format!("잔여 {pct}%"))
+                                    .children(q.buckets.iter().enumerate().map(|(b_idx, b)| {
+                                        let gauge = quota_bucket_gauge(b.remaining_percent);
+                                        let pct_text = gauge
+                                            .map(|(used, remaining, _)| {
+                                                format!("사용 {used}% / 100% · 잔여 {remaining}%")
+                                            })
                                             .unwrap_or_else(|| "잔여량 확인 불가".to_string());
-                                        let pct_color = match b.remaining_percent {
-                                            Some(pct) if pct <= 15 => t.text_danger,
-                                            Some(pct) if pct <= 35 => t.text_warn,
-                                            _ => t.text_primary,
+                                        let (pct_color, fill_color) = match gauge {
+                                            Some((used, _, _)) if used >= 85 => (t.text_danger, t.status_danger),
+                                            Some((used, _, _)) if used >= 65 => (t.text_warn, t.status_warn),
+                                            _ => (t.text_primary, t.accent_primary),
                                         };
                                         let reset_text = b
                                             .reset_at
@@ -5880,34 +5949,60 @@ impl ChatApp {
                                             .w_full()
                                             .min_w_0()
                                             .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .justify_between()
+                                            .flex_col()
                                             .gap_1()
-                                            .text_xs()
                                             .child(
                                                 div()
+                                                    .w_full()
                                                     .min_w_0()
-                                                    .text_color(t.text_secondary)
-                                                    .child(format!("{} ({})", b.label, b.window)),
-                                            )
-                                            .child(
-                                                div()
                                                     .flex()
                                                     .flex_wrap()
                                                     .items_center()
-                                                    .gap_1p5()
-                                                    .min_w_0()
+                                                    .justify_between()
+                                                    .gap_1()
+                                                    .text_xs()
                                                     .child(
                                                         div()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(pct_color)
-                                                            .child(pct_text),
+                                                            .min_w_0()
+                                                            .text_color(t.text_secondary)
+                                                            .child(format!("{} ({})", b.label, b.window)),
                                                     )
-                                                    .when_some(reset_text, |row, r| {
-                                                        row.child(div().text_color(t.text_muted).child(r))
-                                                    }),
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(pct_color)
+                                                                    .child(pct_text),
+                                                            )
+                                                            .when_some(reset_text, |row, r| {
+                                                                row.child(div().text_color(t.text_muted).child(r))
+                                                            }),
+                                                    ),
                                             )
+                                            .when_some(gauge, |col, (_, _, ratio)| {
+                                                col.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("quota-gauge-{p_idx}-{b_idx}")))
+                                                        .w_full()
+                                                        .h(px(7.))
+                                                        .rounded_full()
+                                                        .bg(t.surface_strong)
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(relative(ratio))
+                                                                .rounded_full()
+                                                                .bg(fill_color),
+                                                        ),
+                                                )
+                                            })
                                     }))
                             })
                             .when(!q.supported, |box_el| {
@@ -5925,6 +6020,58 @@ impl ChatApp {
                                 box_el.child(div().w_full().min_w_0().text_xs().text_color(t.text_muted).child(note))
                             })
                             .child(div().w_full().min_w_0().text_xs().text_color(t.text_muted).child(usage_line))
+                            .when_some(
+                                pao_token_output_gauge(q.pao_input_tokens, q.pao_output_tokens),
+                                |box_el, (total_tokens, out_pct, out_ratio)| {
+                                    box_el.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .pt_0p5()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .child(div().text_color(t.text_secondary).child("총량 대비 출력"))
+                                                    .child(
+                                                        div()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(t.text_primary)
+                                                            .child(format!(
+                                                                "출력 {} / 총 {} ({out_pct}%)",
+                                                                format_count_with_commas(q.pao_output_tokens),
+                                                                format_count_with_commas(total_tokens),
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("pao-output-gauge-{p_idx}")))
+                                                    .w_full()
+                                                    .h(px(6.))
+                                                    .rounded_full()
+                                                    .bg(t.surface_strong)
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(out_ratio))
+                                                            .rounded_full()
+                                                            .bg(t.accent_primary),
+                                                    ),
+                                            ),
+                                    )
+                                },
+                            )
                             .into_any_element()
                     } else {
                         div()
@@ -7716,6 +7863,47 @@ mod tests {
                 !is_forbidden_ui_emoji_codepoint(cp),
                 "forbidden emoji/pictogram U+{cp:04X} found in crates/ui/src/lib.rs"
             );
+        }
+    }
+
+    #[test]
+    fn sending_without_active_session_auto_creates_session_instead_of_blocking() {
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        assert!(
+            !lib_src.contains("먼저 세션을 만드세요"),
+            "composer send must auto-create a session instead of blocking with '먼저 세션을 만드세요'"
+        );
+        assert!(
+            lib_src.contains("AppIntent::CreateSessionAndSend"),
+            "composer send without an active session must dispatch AppIntent::CreateSessionAndSend"
+        );
+    }
+
+    #[test]
+    fn quota_gauge_bar_calculates_used_and_output_ratios_and_renders_bars() {
+        // Bucket gauge: remaining 78% => used 22% out of 100%.
+        let (used, rem, ratio) = quota_bucket_gauge(Some(78)).expect("some remaining pct");
+        assert_eq!(used, 22);
+        assert_eq!(rem, 78);
+        assert!((ratio - 0.22).abs() < 1e-5);
+
+        // Clamps out-of-range values safely and omits bar when unknown.
+        assert_eq!(quota_bucket_gauge(Some(120)), Some((0, 100, 0.0)));
+        assert_eq!(quota_bucket_gauge(Some(0)), Some((100, 0, 1.0)));
+        assert_eq!(quota_bucket_gauge(None), None);
+
+        // PAO cumulative output-vs-total token gauge.
+        assert_eq!(pao_token_output_gauge(0, 0), None);
+        let (total, out_pct, out_ratio) = pao_token_output_gauge(750, 250).expect("non-zero tokens");
+        assert_eq!(total, 1000);
+        assert_eq!(out_pct, 25);
+        assert!((out_ratio - 0.25).abs() < 1e-5);
+
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        for required in ["quota-gauge-", "pao-output-gauge-", "총량 대비 출력", "사용 {used}% / 100%"] {
+            assert!(lib_src.contains(required), "missing quota gauge UI token `{required}`");
         }
     }
 }
