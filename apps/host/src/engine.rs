@@ -270,6 +270,20 @@ struct Session {
     allowed: HashSet<String>,
     /// Tools allowed by the skill active in the current turn.
     skill_tools: Option<Vec<String>>,
+    /// Exact skill ID activated in the current turn (`ORCH-11`, `ADR-030`).
+    active_skill_id: Option<String>,
+    /// Skill required by the active turn's prompt, if detected (`ORCH-11`, `ADR-030`).
+    required_skill_for_turn: Option<String>,
+    /// True once the owner explicitly approved bypassing the required skill for this turn.
+    bypass_skill_confirmed: bool,
+    /// Number of high-cost visual tool calls observed in the current turn (`HIGH_COST_REPEAT_LIMIT`).
+    high_cost_tool_count_in_turn: u32,
+    /// Stream-only (`ToolStarted`) high-cost visual call counter for runtimes without permission hooks.
+    high_cost_stream_only_count_in_turn: u32,
+    /// True once a high-cost call in this turn passed through `PermissionRequest`, preventing double-count.
+    permission_guarded_high_cost_in_turn: bool,
+    /// `call_id`s already counted in `ToolStarted` during the current turn.
+    counted_high_cost_calls: HashSet<String>,
     /// True after a cross-provider switch so the next spawn receives prior conversation context (`ADR-028`).
     pending_handoff: bool,
     /// Ordered remaining fallback candidates for the active Auto turn (`ORCH-09`).
@@ -281,8 +295,28 @@ struct Session {
     closed: bool,
 }
 
+impl Session {
+    fn reset_turn_safety_state(&mut self) {
+        self.active_skill_id = None;
+        self.required_skill_for_turn = None;
+        self.bypass_skill_confirmed = false;
+        self.high_cost_tool_count_in_turn = 0;
+        self.high_cost_stream_only_count_in_turn = 0;
+        self.permission_guarded_high_cost_in_turn = false;
+        self.counted_high_cost_calls.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalGuard {
+    SkillNotLoaded,
+    HighCostCircuitBreaker,
+}
+
 struct Pending {
     req: ApprovalRequest,
+    original_input: Value,
+    guard: Option<ApprovalGuard>,
     session_id: SessionId,
     native_id: String,
 }
@@ -467,6 +501,13 @@ impl Engine {
                         current_task: None,
                         allowed: HashSet::new(),
                         skill_tools: None,
+                        active_skill_id: None,
+                        required_skill_for_turn: None,
+                        bypass_skill_confirmed: false,
+                        high_cost_tool_count_in_turn: 0,
+                        high_cost_stream_only_count_in_turn: 0,
+                        permission_guarded_high_cost_in_turn: false,
+                        counted_high_cost_calls: HashSet::new(),
                         pending_handoff: false,
                         active_fallback_queue: Vec::new(),
                         active_prompt_text: None,
@@ -521,6 +562,7 @@ impl Engine {
                     s.resume_token = None;
                     s.allowed.clear();
                     s.skill_tools = None;
+                    s.reset_turn_safety_state();
                     s.pending_handoff = *handoff_messages > 0;
                 }
             }
@@ -658,7 +700,7 @@ impl Engine {
                     self.pending.get(&approval_id).ok_or_else(|| err(ErrorCode::NotFound, "no pending approval"))?;
                 if !matches!(scope, OwnershipScope::Owner)
                     && !matches!(response, ApprovalResponse::Reject { .. })
-                    && is_owner_only_approval_tool(&p.req.tool)
+                    && (is_owner_only_approval_tool(&p.req.tool) || p.guard.is_some())
                 {
                     let msg = format!("only the Mac owner can approve {}", p.req.tool);
                     return Err(err(ErrorCode::Unauthorized, msg));
@@ -679,8 +721,11 @@ impl Engine {
                         format!("{} requires one-time approval and cannot be approved for session", p.req.tool),
                     ));
                 }
+                let forbid_session_allow =
+                    p.guard.is_some() || is_high_cost_visual_tool(&p.req.tool, &p.original_input);
                 let (allow, resolution) = match response {
                     ApprovalResponse::ApproveOnce => (true, Resolution::Approved),
+                    ApprovalResponse::ApproveForSession if forbid_session_allow => (true, Resolution::Approved),
                     ApprovalResponse::ApproveForSession => (true, Resolution::ApprovedForSession),
                     ApprovalResponse::Reject { reason } => (false, Resolution::Rejected { reason }),
                 };
@@ -713,6 +758,7 @@ impl Engine {
                 // the browser task space this session opened.
                 if let Some(s) = self.sessions.get_mut(&session_id) {
                     s.agent_handle = None;
+                    s.reset_turn_safety_state();
                     s.active_fallback_queue.clear();
                     s.active_prompt_text = None;
                     s.active_route = None;
@@ -798,6 +844,7 @@ impl Engine {
                     s.resume_token = None;
                     s.allowed.clear();
                     s.skill_tools = None;
+                    s.reset_turn_safety_state();
                     s.pending_handoff = handoff_count > 0;
                     s.active_fallback_queue.clear();
                     s.active_prompt_text = None;
@@ -845,6 +892,7 @@ impl Engine {
                 }
                 for s in self.sessions.values_mut() {
                     s.agent_handle = None;
+                    s.reset_turn_safety_state();
                     s.active_fallback_queue.clear();
                     s.active_prompt_text = None;
                     s.active_route = None;
@@ -1133,6 +1181,15 @@ impl Engine {
             cross_fallback_from: switched_cross.then_some(profile_id),
         };
         self.emit(session_id, Some(task_id), EventBody::RouteAssigned { attribution }).map_err(db)?;
+
+        if self.init_turn_safety_and_check_mcp_gate(session_id, task_id, &text).map_err(db)? {
+            if let Some(s) = self.sessions.get_mut(&session_id) {
+                s.active_fallback_queue.clear();
+                s.active_prompt_text = None;
+                s.active_route = None;
+            }
+            return Ok(Outcome::Ok { session_id: Some(session_id), task_id: Some(task_id) });
+        }
 
         if let Err(e) = self.ensure_agent(session_id) {
             if let Some(s) = self.sessions.get_mut(&session_id) {
@@ -1467,6 +1524,52 @@ impl Engine {
         pao_core::parse_fast_classifier_response(&stdout)
     }
 
+    /// Initializes Layer 1 safety state for the turn and returns `Ok(true)` when the turn
+    /// was stopped before spawning because a required skill cannot load on this runtime (`ORCH-11`, `ADR-030`).
+    fn init_turn_safety_and_check_mcp_gate(
+        &mut self,
+        session_id: SessionId,
+        task_id: TaskId,
+        text: &str,
+    ) -> pao_store::Result<bool> {
+        if let Ok(r) = pao_skills::Registry::load(&self.cfg.data_dir) {
+            self.skills = r;
+        }
+        let required_skill = detect_required_skill_for_prompt(text, &self.skills);
+        let is_owner = matches!(self.owner_of(session_id), OwnershipScope::Owner);
+        let bypass_confirmed = is_owner && prompt_explicitly_allows_skill_bypass(text);
+        let (agent, profile_id) = {
+            let s = self.sessions.get_mut(&session_id).expect("checked by caller");
+            s.reset_turn_safety_state();
+            s.required_skill_for_turn = required_skill.clone();
+            s.bypass_skill_confirmed = bypass_confirmed;
+            (s.agent, s.profile_id.clone())
+        };
+        if let Some(skill_id) = required_skill
+            && !bypass_confirmed
+            && agent != AgentKind::Mock
+            && (!pao_agents::supports_inline_mcp(agent) || self.cfg.mcp.is_none())
+        {
+            self.set_state(task_id, TaskState::Running)?;
+            self.emit(
+                session_id,
+                Some(task_id),
+                EventBody::AgentMessage {
+                    text: format!(
+                        "`{skill_id}` 스킬이 필요하지만 현재 런타임(`{profile_id}`)에 `mcp__pao__skill_load` 도구가 연결되지 않았습니다. \
+                         Claude/Codex로 전환할지, 스킬 검증 없이 우회 진행(`[우회 승인]`)할지, 중단할지 알려 주세요."
+                    ),
+                },
+            )?;
+            if let Some(s) = self.sessions.get_mut(&session_id) {
+                s.reset_turn_safety_state();
+            }
+            self.set_state(task_id, TaskState::Completed)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn start_task_with_id(
         &mut self,
         session_id: SessionId,
@@ -1479,6 +1582,9 @@ impl Engine {
         self.emit(session_id, Some(task_id), EventBody::TaskCreated { text: text.clone() }).map_err(db)?;
         if let Some(attribution) = route {
             self.emit(session_id, Some(task_id), EventBody::RouteAssigned { attribution }).map_err(db)?;
+        }
+        if self.init_turn_safety_and_check_mcp_gate(session_id, task_id, &text).map_err(db)? {
+            return Ok(Outcome::Ok { session_id: Some(session_id), task_id: Some(task_id) });
         }
         if let Err(e) = self.ensure_agent(session_id) {
             self.set_state(task_id, TaskState::Failed { reason: e.clone() }).map_err(db)?;
@@ -1494,6 +1600,7 @@ impl Engine {
         if let Some(s) = self.sessions.get_mut(&session_id) {
             s.agent_handle = None;
             s.skill_tools = None;
+            s.reset_turn_safety_state();
             s.active_fallback_queue.clear();
             s.active_prompt_text = None;
             s.active_route = None;
@@ -1519,17 +1626,34 @@ impl Engine {
     fn resolve(&mut self, approval_id: ApprovalId, allow: bool, resolution: Resolution) -> pao_store::Result<()> {
         let Some(p) = self.pending.remove(&approval_id) else { return Ok(()) };
         let (task_id, session_id) = (p.req.task_id, p.session_id);
+        let forbid_session_allow = p.guard.is_some() || is_high_cost_visual_tool(&p.req.tool, &p.original_input);
         if resolution == Resolution::ApprovedForSession
+            && !forbid_session_allow
             && let Some(s) = self.sessions.get_mut(&session_id)
         {
             s.allowed.insert(p.req.tool.clone());
+        }
+        if allow
+            && let Some(guard) = p.guard
+            && let Some(s) = self.sessions.get_mut(&session_id)
+        {
+            match guard {
+                ApprovalGuard::SkillNotLoaded => {
+                    s.bypass_skill_confirmed = true;
+                }
+                ApprovalGuard::HighCostCircuitBreaker => {
+                    s.high_cost_tool_count_in_turn = 0;
+                    s.high_cost_stream_only_count_in_turn = 0;
+                    s.counted_high_cost_calls.clear();
+                }
+            }
         }
         self.to_agent(
             session_id,
             AgentControl::Respond {
                 native_id: p.native_id,
                 allow,
-                input: p.req.input.clone(),
+                input: p.original_input.clone(),
                 reason: if allow { String::new() } else { "The user did not approve this action.".into() },
             },
         );
@@ -1537,7 +1661,7 @@ impl Engine {
         // An approved workflow proposal runs on the host, not in the agent.
         if allow
             && p.req.tool == "mcp__pao__workflow_run"
-            && let Ok(spec) = self.workflow_from_input(session_id, &p.req.input)
+            && let Ok(spec) = self.workflow_from_input(session_id, &p.original_input)
             && let Err(e) = self.start_workflow_for(spec, self.owner_of(session_id))
         {
             tracing::warn!("approved workflow did not start: {e:?}");
@@ -1573,11 +1697,6 @@ impl Engine {
             Ok(r) => self.skills = r,
             Err(e) => tracing::warn!("skills: {e}"),
         }
-        let skill_index = format!(
-            "The host provides skills. Before a task that matches one, call mcp__pao__skill_load with its id \
-             and follow it; while a skill is active the host only permits its allowed tools.\n{}",
-            self.skills.index()
-        );
         let mcp = self.cfg.mcp.clone().map(|(bin, ego)| pao_agents::McpServer {
             command: bin,
             args: vec!["mcp".into(), "--session".into(), session_id.to_string()],
@@ -1591,19 +1710,30 @@ impl Engine {
         }
         let workspace = self.sessions[&session_id].workspace.clone();
         let profile_id = self.sessions[&session_id].profile_id.clone();
+        let agent = self.sessions[&session_id].agent;
         let needs_handoff = self.sessions[&session_id].pending_handoff;
         let api = self.resolve_direct_api_config(&profile_id);
         let handoff_messages =
             if needs_handoff || api.is_some() { self.build_handoff_messages(session_id) } else { vec![] };
         let deny_read = self.session_deny_read(&workspace);
         let mut system_parts = Vec::new();
-        if self.cfg.mcp.is_some() {
-            system_parts.push(skill_index);
+        if !pao_agents::supports_inline_mcp(agent) {
+            system_parts.push(
+                "Note: This runtime does not support inline mcp__pao__* skill tools. Do not silently bypass skill-bound tasks; stop and ask the owner."
+                    .to_string(),
+            );
+        } else if self.cfg.mcp.is_some() {
+            system_parts.push(format!(
+                "The host provides skills. Before a task that matches one, call mcp__pao__skill_load with its id \
+                 and follow it; while a skill is active the host only permits its allowed tools.\n{}",
+                self.skills.index()
+            ));
         }
+        system_parts.push(RUNTIME_NO_SILENT_ABANDON_INVARIANT.to_string());
         if needs_handoff && api.is_none() && !handoff_messages.is_empty() {
             system_parts.push(format_handoff_prompt(&handoff_messages));
         }
-        let append_system_prompt = (!system_parts.is_empty()).then(|| system_parts.join("\n\n"));
+        let append_system_prompt = Some(system_parts.join("\n\n"));
         let s = self.sessions.get_mut(&session_id).expect("checked by caller");
         s.pending_handoff = false;
         s.generation += 1;
@@ -1704,7 +1834,69 @@ impl Engine {
             }
             AgentEvent::Message(text) => self.emit(session_id, task, EventBody::AgentMessage { text })?,
             AgentEvent::ToolStarted { call_id, name, input } => {
-                self.emit(session_id, task, EventBody::ToolStarted { call_id, name, input })?
+                // Track skill loads on runtimes without a pre-execution permission hook (e.g. Codex).
+                if name == "mcp__pao__skill_load"
+                    && let Some(loaded_id) = input.get("id").and_then(Value::as_str)
+                    && self.skills.skills.contains_key(loaded_id)
+                    && let Some(s) = self.sessions.get_mut(&session_id)
+                {
+                    s.active_skill_id = Some(loaded_id.to_string());
+                }
+
+                // Stream-only guards apply ONLY to runtimes without a pre-execution permission hook
+                // (`Codex`, `Agy`) so Claude's `ToolStarted` + `ApprovalRequested` pair is never double-counted.
+                let stream_interrupt_reason: Option<String> = if task.is_some()
+                    && let Some(s) = self.sessions.get_mut(&session_id)
+                    && !supports_permission_hook(s.agent)
+                {
+                    if let Some(req_skill) = s.required_skill_for_turn.as_deref()
+                        && s.active_skill_id.as_deref() != Some(req_skill)
+                        && !s.bypass_skill_confirmed
+                        && is_skill_bypass_tool(&name)
+                    {
+                        Some(format!(
+                            "필수 스킬 미로드 차단: `{req_skill}` 스킬이 로드되지 않은 상태에서 우회 도구(`{name}`) 호출을 감지해 자동 중단했습니다. 스킬 로드 후 재시도할지, `[우회 승인]`으로 진행할지, 중단할지 알려 주세요."
+                        ))
+                    } else if is_high_cost_visual_tool(&name, &input) {
+                        let should_count = call_id.is_empty() || s.counted_high_cost_calls.insert(call_id.clone());
+                        if should_count {
+                            s.high_cost_stream_only_count_in_turn += 1;
+                            s.high_cost_tool_count_in_turn = s.high_cost_stream_only_count_in_turn;
+                        }
+                        if s.high_cost_stream_only_count_in_turn > HIGH_COST_REPEAT_LIMIT {
+                            Some(
+                                "고비용 회로차단기 발동: 한 턴에서 스크린샷/이미지 읽기가 5회를 초과해 자동 중단했습니다. HTML/DOM(subtree/CDP pierce) 등 다른 방식으로 재시도할지, 계속할지, 포기할지 알려 주세요."
+                                    .into(),
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                self.emit(session_id, task, EventBody::ToolStarted { call_id, name, input })?;
+                if let Some(message) = stream_interrupt_reason {
+                    if let Some(s) = self.sessions.get_mut(&session_id) {
+                        s.agent_handle = None;
+                        s.generation += 1;
+                        s.allowed.clear();
+                        s.skill_tools = None;
+                        s.reset_turn_safety_state();
+                        s.active_fallback_queue.clear();
+                        s.active_prompt_text = None;
+                        s.active_route = None;
+                    }
+                    if let Some(t) = task {
+                        self.abandon_pending(t)?;
+                    }
+                    self.emit(session_id, task, EventBody::AgentMessage { text: message })?;
+                    if let Some(t) = task {
+                        self.set_state(t, TaskState::Interrupted)?;
+                    }
+                }
             }
             AgentEvent::ToolFinished { call_id, ok, output } => {
                 self.emit(session_id, task, EventBody::ToolFinished { call_id, ok, output })?
@@ -1756,6 +1948,7 @@ impl Engine {
                         return Ok(());
                     }
                     if let Some(s) = self.sessions.get_mut(&session_id) {
+                        s.reset_turn_safety_state();
                         s.active_fallback_queue.clear();
                         s.active_prompt_text = None;
                         s.active_route = None;
@@ -1773,6 +1966,7 @@ impl Engine {
                     return Ok(());
                 }
                 if let Some(s) = self.sessions.get_mut(&session_id) {
+                    s.reset_turn_safety_state();
                     s.active_fallback_queue.clear();
                     s.active_prompt_text = None;
                     s.active_route = None;
@@ -1788,6 +1982,7 @@ impl Engine {
                 if let Some(s) = self.sessions.get_mut(&session_id) {
                     s.agent_handle = None;
                     s.skill_tools = None;
+                    s.reset_turn_safety_state();
                     s.active_fallback_queue.clear();
                     s.active_prompt_text = None;
                     s.active_route = None;
@@ -1851,6 +2046,18 @@ impl Engine {
             {
                 continue;
             }
+            let (saved_required_skill, saved_bypass_confirmed) = self
+                .sessions
+                .get(&session_id)
+                .map(|s| (s.required_skill_for_turn.clone(), s.bypass_skill_confirmed))
+                .unwrap_or((None, false));
+            if saved_required_skill.is_some()
+                && !saved_bypass_confirmed
+                && cand.agent != AgentKind::Mock
+                && (!pao_agents::supports_inline_mcp(cand.agent) || self.cfg.mcp.is_none())
+            {
+                continue;
+            }
             apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
             let req = self.cross_fallback_selection_request(
                 prev_profile_id,
@@ -1879,6 +2086,8 @@ impl Engine {
             if let Some(s) = self.sessions.get_mut(&session_id) {
                 s.requested_model = Some(AUTO_MODEL_ID.to_string());
                 s.pending_handoff = handoff_count > 0;
+                s.required_skill_for_turn = saved_required_skill;
+                s.bypass_skill_confirmed = saved_bypass_confirmed;
             }
             let attribution = RouteAttributionWire {
                 role_id: cand.role_id,
@@ -1938,26 +2147,64 @@ impl Engine {
                 },
             )
         };
+        if !matches!(decision, Decision::Deny(_)) {
+            let high_cost_tripped = if is_high_cost_visual_tool(&tool, &input) {
+                let s = self.sessions.get_mut(&session_id).expect("checked");
+                s.permission_guarded_high_cost_in_turn = true;
+                s.high_cost_tool_count_in_turn += 1;
+                s.high_cost_tool_count_in_turn > HIGH_COST_REPEAT_LIMIT
+            } else {
+                false
+            };
+            let skill_guard_id = {
+                let s = &self.sessions[&session_id];
+                if !s.bypass_skill_confirmed
+                    && is_skill_bypass_tool(&tool)
+                    && let Some(req_skill) = s.required_skill_for_turn.as_deref()
+                    && s.active_skill_id.as_deref() != Some(req_skill)
+                {
+                    Some(req_skill.to_string())
+                } else {
+                    None
+                }
+            };
+            let forced_guard = if let Some(skill_id) = skill_guard_id {
+                Some((
+                    ApprovalGuard::SkillNotLoaded,
+                    "skill_not_loaded",
+                    format!(
+                        "필수 스킬({skill_id})이 로드되지 않은 상태에서 우회 도구를 호출했습니다. 우회 진행할까요, 거절 후 스킬을 로드할까요?"
+                    ),
+                ))
+            } else if high_cost_tripped {
+                Some((
+                    ApprovalGuard::HighCostCircuitBreaker,
+                    "high_cost_circuit_breaker",
+                    "한 턴에서 스크린샷/이미지 읽기가 5회를 초과했습니다. 계속 진행할까요, HTML/DOM 등 다른 방식으로 재시도할까요, 중단할까요?"
+                        .to_string(),
+                ))
+            } else {
+                None
+            };
+            if let Some((guard, guard_key, guard_reason)) = forced_guard {
+                let guarded_input = with_guard_metadata(&input, guard_key, &guard_reason);
+                return self.enqueue_approval(
+                    session_id,
+                    task_id,
+                    native_id,
+                    tool,
+                    guarded_input,
+                    input,
+                    Risk::High,
+                    Some(guard),
+                );
+            }
+        }
         let (allowed, reason) = match decision {
             Decision::Allow(r) => (true, r),
             Decision::Deny(r) => (false, r),
             Decision::Ask(risk) => {
-                let approval_id = Uuid::now_v7();
-                let req = ApprovalRequest {
-                    approval_id,
-                    task_id,
-                    action_hash: pao_core::action_hash(approval_id, task_id, &tool, &input),
-                    tool,
-                    input,
-                    risk,
-                    expires_at: now_ms() + self.cfg.approval_ttl_ms,
-                };
-                self.pending.insert(approval_id, Pending { req: req.clone(), session_id, native_id });
-                self.emit(session_id, Some(task_id), EventBody::ApprovalRequested(req))?;
-                if self.tasks[&task_id].1 == TaskState::Running {
-                    self.set_state(task_id, TaskState::WaitingForApproval { approval_id })?;
-                }
-                return Ok(());
+                return self.enqueue_approval(session_id, task_id, native_id, tool, input.clone(), input, risk, None);
             }
         };
         let skill = (allowed && tool == "mcp__pao__skill_load")
@@ -1980,8 +2227,39 @@ impl Engine {
         if let Some((skill_id, version, allowed_tools)) = skill {
             if let Some(s) = self.sessions.get_mut(&session_id) {
                 s.skill_tools = Some(allowed_tools.clone());
+                s.active_skill_id = Some(skill_id.clone());
             }
             self.emit(session_id, Some(task_id), EventBody::SkillActivated { skill_id, version, allowed_tools })?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_approval(
+        &mut self,
+        session_id: SessionId,
+        task_id: TaskId,
+        native_id: String,
+        tool: String,
+        display_input: Value,
+        original_input: Value,
+        risk: Risk,
+        guard: Option<ApprovalGuard>,
+    ) -> pao_store::Result<()> {
+        let approval_id = Uuid::now_v7();
+        let req = ApprovalRequest {
+            approval_id,
+            task_id,
+            action_hash: pao_core::action_hash(approval_id, task_id, &tool, &display_input),
+            tool,
+            input: display_input,
+            risk,
+            expires_at: now_ms() + self.cfg.approval_ttl_ms,
+        };
+        self.pending.insert(approval_id, Pending { req: req.clone(), original_input, guard, session_id, native_id });
+        self.emit(session_id, Some(task_id), EventBody::ApprovalRequested(req))?;
+        if self.tasks[&task_id].1 == TaskState::Running {
+            self.set_state(task_id, TaskState::WaitingForApproval { approval_id })?;
         }
         Ok(())
     }
@@ -2077,6 +2355,132 @@ fn format_handoff_prompt(messages: &[ChatMessage]) -> String {
 
 pub const PROVIDER_APPROVALS_FILE: &str = "provider_approvals.json";
 pub const ROUTING_PREFS_FILE: &str = "routing_preferences.json";
+
+/// Layer 3 runtime invariant injected into every agent's system prompt (`ORCH-11`, `ADR-030`).
+pub const RUNTIME_NO_SILENT_ABANDON_INVARIANT: &str = "\
+[PAO Runtime Invariant — No Silent Abandonment or Unapproved Fallback]\n\
+- When a required skill or tool (`mcp__pao__skill_load`, etc.) is missing, disconnected, or fails, \
+or when the primary structural method (HTML/DOM `subtree` snapshot, `DOM.getDocument(pierce:true)`, etc.) is blocked, \
+DO NOT silently abandon, skip verification, or unilaterally switch to an unverified bypass or high-cost fallback \
+(such as repeatedly reading multiple screenshots).\n\
+- You MUST stop, report the root cause, methods already attempted, and untried alternatives, \
+and ask the owner to choose one of: 재시도 / 우회 진행 / 중단(포기).";
+
+/// Maximum number of high-cost visual tool calls (screenshots / image reads) allowed per turn before
+/// the Layer 1-B circuit breaker pauses or interrupts execution (`ORCH-11`, `ADR-030`).
+pub const HIGH_COST_REPEAT_LIMIT: u32 = 5;
+
+/// Detects whether `prompt` requires a registered skill (`ORCH-11`, `ADR-030`).
+pub fn detect_required_skill_for_prompt(prompt: &str, skills: &pao_skills::Registry) -> Option<String> {
+    let lower = prompt.to_lowercase();
+    for id in skills.skills.keys() {
+        let id_lower = id.to_ascii_lowercase();
+        if contains_skill_id_token(&lower, &id_lower) {
+            return Some(id.clone());
+        }
+    }
+    if skills.skills.contains_key("naver-blog")
+        && ["네이버 블로그", "스마트에디터", "블로그 발행", "블로그 글", "naver blog"]
+            .iter()
+            .any(|kw| lower.contains(kw))
+    {
+        return Some("naver-blog".to_string());
+    }
+    None
+}
+
+/// Returns `true` when the owner explicitly authorized bypassing skill loading via a leading marker.
+/// Prefix-only matching prevents untrusted pasted content or workflow outputs from injecting a bypass.
+pub fn prompt_explicitly_allows_skill_bypass(prompt: &str) -> bool {
+    let lower = prompt.trim_start().to_lowercase();
+    ["[우회 승인]", "스킬 없이 우회", "스킬 검증 없이 우회", "[bypass-skill]"].iter().any(|m| lower.starts_with(m))
+}
+
+fn supports_permission_hook(agent: AgentKind) -> bool {
+    matches!(agent, AgentKind::Claude | AgentKind::Mock)
+}
+
+/// Returns `true` for high-cost visual tools subject to the per-turn circuit breaker (`HIGH_COST_REPEAT_LIMIT`).
+pub fn is_high_cost_visual_tool(tool: &str, input: &Value) -> bool {
+    let tool_lower = tool.to_ascii_lowercase();
+    if tool == "mcp__pao__browser_screenshot"
+        || tool_lower.contains("screenshot")
+        || tool_lower.contains("screencapture")
+    {
+        return true;
+    }
+    if tool == "Read" {
+        let reads_image = ["file_path", "path"].iter().filter_map(|k| input.get(*k).and_then(Value::as_str)).any(|p| {
+            let lower = p.trim().to_ascii_lowercase();
+            [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic"]
+                .iter()
+                .any(|ext| lower.ends_with(ext))
+        });
+        if reads_image {
+            return true;
+        }
+    }
+    matches!(tool, "Bash" | "command_execution")
+        && input.get("command").and_then(Value::as_str).is_some_and(|cmd| {
+            let cmd_lower = cmd.to_ascii_lowercase();
+            cmd_lower.contains("screenshot") || cmd_lower.contains("screencapture")
+        })
+}
+
+fn is_skill_bypass_tool(tool: &str) -> bool {
+    if matches!(tool, "mcp__pao__skill_load" | "mcp__pao__skill_list") {
+        return false;
+    }
+    matches!(
+        tool,
+        "Bash"
+            | "command_execution"
+            | "Write"
+            | "Edit"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "WebFetch"
+            | "WebSearch"
+            | "Task"
+            | "Agent"
+    ) || tool.starts_with("mcp__")
+}
+
+fn with_guard_metadata(input: &Value, guard: &str, reason: &str) -> Value {
+    let mut out = match input {
+        Value::Object(map) => Value::Object(map.clone()),
+        other => serde_json::json!({ "original_input": other }),
+    };
+    if let Some(map) = out.as_object_mut() {
+        map.insert("pao_guard".to_string(), Value::String(guard.to_string()));
+        map.insert("pao_guard_reason".to_string(), Value::String(reason.to_string()));
+    }
+    out
+}
+
+fn contains_skill_id_token(haystack_lower: &str, id_lower: &str) -> bool {
+    if id_lower.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack_lower[offset..].find(id_lower) {
+        let start = offset + pos;
+        let end = start + id_lower.len();
+        let before_ok = start == 0 || !is_slug_boundary_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_slug_boundary_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = haystack_lower[start..].chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+    false
+}
+
+fn is_slug_boundary_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
 
 /// Returns `true` when an agent turn failure message indicates rate-limit, quota, credit, or capacity exhaustion (`ORCH-09`).
 pub fn is_quota_exhausted_error(msg: &str) -> bool {

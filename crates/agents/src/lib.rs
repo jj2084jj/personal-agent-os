@@ -114,6 +114,15 @@ pub struct AgentHandle {
     pub control: UnboundedSender<AgentControl>,
 }
 
+/// Returns whether the runtime adapter supports isolated per-session inline MCP server
+/// injection without mutating global CLI configuration.
+///
+/// `AgentKind::Agy` returns `false` because `agy --settings` rejects `mcpServers` and
+/// only exposes global `agy mcp add`.
+pub fn supports_inline_mcp(kind: AgentKind) -> bool {
+    matches!(kind, AgentKind::Claude | AgentKind::Codex | AgentKind::Mock)
+}
+
 /// Must be called inside a Tokio runtime.
 pub fn start(spec: StartSpec, events: UnboundedSender<AgentEvent>) -> std::io::Result<AgentHandle> {
     let (tx, rx) = unbounded_channel();
@@ -128,4 +137,17 @@ pub fn start(spec: StartSpec, events: UnboundedSender<AgentEvent>) -> std::io::R
         }
     }
     Ok(AgentHandle { control: tx })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supports_inline_mcp_matches_runtime_capabilities() {
+        assert!(supports_inline_mcp(AgentKind::Claude));
+        assert!(supports_inline_mcp(AgentKind::Codex));
+        assert!(supports_inline_mcp(AgentKind::Mock));
+        assert!(!supports_inline_mcp(AgentKind::Agy));
+    }
 }

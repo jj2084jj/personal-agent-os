@@ -4,6 +4,7 @@ pub mod coordinator;
 pub mod holdout;
 pub mod orchestration;
 
+pub use coordinator::DecisionGateReason;
 pub use orchestration::{
     FastRouteCategory, LocalTaskClassification, ModelTier, PlannedAutoStep, TaskComplexity, build_auto_workflow_plan,
     classify_task_locally, parse_fast_classifier_response, route_from_fast_category,

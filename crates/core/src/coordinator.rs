@@ -19,12 +19,30 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
+/// Classification of why a worker opened a blocking `DecisionGate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DecisionGateReason {
+    #[default]
+    Ambiguity,
+    SkillUnavailable,
+    FallbackDowngrade,
+    AbandonOrSkip,
+}
+
+impl DecisionGateReason {
+    /// Non-ambiguity reasons mechanically enforce explicit owner approval.
+    pub fn requires_owner_approval(self) -> bool {
+        !matches!(self, Self::Ambiguity)
+    }
+}
+
 /// Coordinator-owned blocking question raised by a worker instead of guessing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionGate {
     pub gate_id: String,
     pub task_id: String,
     pub requester_agent_id: String,
+    pub reason: DecisionGateReason,
     pub question: String,
     pub requires_owner_approval: bool,
     pub resolved_answer: Option<String>,
@@ -87,6 +105,9 @@ pub struct RunTask {
     pub strategy: ExecutionStrategy,
     pub status: RunTaskStatus,
     pub gate_rounds_used: u8,
+    pub approved_abandon_or_skip: bool,
+    pub approved_fallback_downgrade: bool,
+    pub approved_skill_bypass: bool,
 }
 
 /// Errors returned by the pure coordinator state machine.
@@ -232,7 +253,18 @@ impl CoordinatorRun {
         let initial = if depends_on.is_empty() { RunTaskStatus::Ready } else { RunTaskStatus::Pending };
         self.tasks.insert(
             id.clone(),
-            RunTask { id, agent_id, depends_on, isolate_worktree, strategy, status: initial, gate_rounds_used: 0 },
+            RunTask {
+                id,
+                agent_id,
+                depends_on,
+                isolate_worktree,
+                strategy,
+                status: initial,
+                gate_rounds_used: 0,
+                approved_abandon_or_skip: false,
+                approved_fallback_downgrade: false,
+                approved_skill_bypass: false,
+            },
         );
         Ok(())
     }
@@ -318,6 +350,20 @@ impl CoordinatorRun {
         question: impl Into<String>,
         requires_owner_approval: bool,
     ) -> Result<(), CoordinatorError> {
+        self.block_with_reason(task_id, gate_id, DecisionGateReason::Ambiguity, question, requires_owner_approval)
+    }
+
+    /// Worker raises a typed blocking `DecisionGate`. Non-ambiguity reasons
+    /// (`SkillUnavailable`, `FallbackDowngrade`, `AbandonOrSkip`) mechanically enforce
+    /// `requires_owner_approval = true` even when the caller passes `false`.
+    pub fn block_with_reason(
+        &mut self,
+        task_id: &str,
+        gate_id: impl Into<String>,
+        reason: DecisionGateReason,
+        question: impl Into<String>,
+        requires_owner_approval: bool,
+    ) -> Result<(), CoordinatorError> {
         let max_rounds = self.max_gate_rounds;
         let task = self.tasks.get_mut(task_id).ok_or_else(|| CoordinatorError::UnknownTask(task_id.into()))?;
         if task.status != RunTaskStatus::Dispatched {
@@ -329,25 +375,44 @@ impl CoordinatorRun {
         if task.gate_rounds_used >= max_rounds {
             return Err(CoordinatorError::GateLimitExceeded { task_id: task_id.into(), max_rounds });
         }
+        let enforced_owner = requires_owner_approval || reason.requires_owner_approval();
         task.gate_rounds_used += 1;
         task.status = RunTaskStatus::Blocked(DecisionGate {
             gate_id: gate_id.into(),
             task_id: task.id.clone(),
             requester_agent_id: task.agent_id.clone(),
+            reason,
             question: question.into(),
-            requires_owner_approval,
+            requires_owner_approval: enforced_owner,
             resolved_answer: None,
         });
         Ok(())
     }
 
     /// Coordinator (and Owner when required) answers the `DecisionGate`, returning the task to `Dispatched`.
+    /// When `owner_approved` is `true`, this approves the requested gate action. Use
+    /// [`Self::resolve_gate_with_decision`] when the owner declines an abandon/downgrade/bypass and instructs retry.
     pub fn resolve_gate(
         &mut self,
         task_id: &str,
         gate_id: &str,
         answer: impl Into<String>,
         owner_approved: bool,
+    ) -> Result<DecisionGate, CoordinatorError> {
+        self.resolve_gate_with_decision(task_id, gate_id, answer, owner_approved, owner_approved)
+    }
+
+    /// Resolves a `DecisionGate` separating owner authority (`owner_responded`) from whether the
+    /// owner actually approved the requested abandon/downgrade/bypass (`allow_requested_action`).
+    /// If the owner responds with `allow_requested_action = false` (e.g., "do not abandon; retry"),
+    /// the task returns to `Dispatched` without unlocking abandon/downgrade/bypass transitions.
+    pub fn resolve_gate_with_decision(
+        &mut self,
+        task_id: &str,
+        gate_id: &str,
+        answer: impl Into<String>,
+        owner_responded: bool,
+        allow_requested_action: bool,
     ) -> Result<DecisionGate, CoordinatorError> {
         let task = self.tasks.get_mut(task_id).ok_or_else(|| CoordinatorError::UnknownTask(task_id.into()))?;
         let mut gate = match &task.status {
@@ -362,8 +427,16 @@ impl CoordinatorRun {
         if gate.gate_id != gate_id {
             return Err(CoordinatorError::GateMismatch { expected: gate.gate_id, actual: gate_id.into() });
         }
-        if gate.requires_owner_approval && !owner_approved {
+        if gate.requires_owner_approval && !owner_responded {
             return Err(CoordinatorError::OwnerApprovalRequired(gate.gate_id));
+        }
+        if owner_responded && allow_requested_action {
+            match gate.reason {
+                DecisionGateReason::AbandonOrSkip => task.approved_abandon_or_skip = true,
+                DecisionGateReason::FallbackDowngrade => task.approved_fallback_downgrade = true,
+                DecisionGateReason::SkillUnavailable => task.approved_skill_bypass = true,
+                DecisionGateReason::Ambiguity => {}
+            }
         }
         gate.resolved_answer = Some(answer.into());
         task.status = RunTaskStatus::Dispatched;
@@ -429,32 +502,105 @@ impl CoordinatorRun {
                     reason: "task is already terminal".into(),
                 });
             }
-            task.status = RunTaskStatus::Failed { reason: reason.clone() };
+            task.status = RunTaskStatus::Failed { reason };
         }
         let reserved = self.reserved_usd.remove(task_id).unwrap_or(0.0);
         self.spent_usd += actual_usd.unwrap_or(reserved);
+        Ok(self.skip_dependents_transitively(task_id))
+    }
+
+    /// Fails/abandons a task only when an `AbandonOrSkip` `DecisionGate` has been
+    /// explicitly approved by the owner.
+    pub fn fail_with_owner_gate(
+        &mut self,
+        task_id: &str,
+        reason: impl Into<String>,
+        actual_usd: Option<f64>,
+    ) -> Result<Vec<String>, CoordinatorError> {
+        let task = self.tasks.get(task_id).ok_or_else(|| CoordinatorError::UnknownTask(task_id.into()))?;
+        if !task.approved_abandon_or_skip {
+            return Err(CoordinatorError::OwnerApprovalRequired(format!(
+                "abandon/fail task `{task_id}` requires resolved AbandonOrSkip owner gate"
+            )));
+        }
+        self.fail_and_skip_dependents_with_cost(task_id, reason, actual_usd)
+    }
+
+    /// Skips a task only when an `AbandonOrSkip` `DecisionGate` has been explicitly
+    /// approved by the owner, conservatively settling any reserved budget (`POL-BUDGET-01`)
+    /// and transitively skipping downstream dependents.
+    pub fn skip_with_owner_gate(
+        &mut self,
+        task_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<Vec<String>, CoordinatorError> {
+        let reason = reason.into();
+        {
+            let task = self.tasks.get_mut(task_id).ok_or_else(|| CoordinatorError::UnknownTask(task_id.into()))?;
+            if !task.approved_abandon_or_skip {
+                return Err(CoordinatorError::OwnerApprovalRequired(format!(
+                    "skip task `{task_id}` requires resolved AbandonOrSkip owner gate"
+                )));
+            }
+            if task.status != RunTaskStatus::Dispatched {
+                return Err(CoordinatorError::InvalidTransition {
+                    task_id: task_id.into(),
+                    reason: "only a Dispatched task can be skipped with owner gate".into(),
+                });
+            }
+            task.status = RunTaskStatus::Skipped { reason };
+        }
+        let reserved = self.reserved_usd.remove(task_id).unwrap_or(0.0);
+        self.spent_usd += reserved;
+        Ok(self.skip_dependents_transitively(task_id))
+    }
+
+    /// Verifies that an owner-approved `FallbackDowngrade` `DecisionGate` has been resolved.
+    pub fn confirm_fallback_downgrade(&self, task_id: &str) -> Result<(), CoordinatorError> {
+        let task = self.tasks.get(task_id).ok_or_else(|| CoordinatorError::UnknownTask(task_id.into()))?;
+        if !task.approved_fallback_downgrade {
+            return Err(CoordinatorError::OwnerApprovalRequired(format!(
+                "fallback/downgrade for task `{task_id}` requires resolved fallback owner gate"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Verifies that an owner-approved `SkillUnavailable` `DecisionGate` has been resolved.
+    pub fn confirm_skill_bypass(&self, task_id: &str) -> Result<(), CoordinatorError> {
+        let task = self.tasks.get(task_id).ok_or_else(|| CoordinatorError::UnknownTask(task_id.into()))?;
+        if !task.approved_skill_bypass {
+            return Err(CoordinatorError::OwnerApprovalRequired(format!(
+                "skill bypass for task `{task_id}` requires resolved SkillUnavailable owner gate"
+            )));
+        }
+        Ok(())
+    }
+
+    fn skip_dependents_transitively(&mut self, root_task_id: &str) -> Vec<String> {
         let mut skipped = Vec::new();
-        let mut frontier = vec![task_id.to_string()];
-        let mut seen: HashSet<String> = HashSet::from([task_id.to_string()]);
-        while let Some(failed_id) = frontier.pop() {
+        let mut frontier = vec![root_task_id.to_string()];
+        let mut seen: HashSet<String> = HashSet::from([root_task_id.to_string()]);
+        while let Some(upstream_id) = frontier.pop() {
             let dependents: Vec<String> = self
                 .tasks
                 .values()
-                .filter(|t| !t.status.is_terminal() && t.depends_on.iter().any(|d| d == &failed_id))
+                .filter(|t| !t.status.is_terminal() && t.depends_on.iter().any(|d| d == &upstream_id))
                 .map(|t| t.id.clone())
                 .collect();
             for dep_id in dependents {
                 if seen.insert(dep_id.clone()) {
                     if let Some(t) = self.tasks.get_mut(&dep_id) {
-                        t.status =
-                            RunTaskStatus::Skipped { reason: format!("upstream task `{failed_id}` did not complete") };
+                        t.status = RunTaskStatus::Skipped {
+                            reason: format!("upstream task `{upstream_id}` did not complete"),
+                        };
                     }
                     skipped.push(dep_id.clone());
                     frontier.push(dep_id);
                 }
             }
         }
-        Ok(skipped)
+        skipped
     }
 
     pub fn is_finished(&self) -> bool {
@@ -1446,5 +1592,186 @@ mod tests {
         edited_after_eval.body_markdown.push_str("\n재봉인된 수정 문장");
         edited_after_eval.seal_content_sha256();
         assert!(!pass_report.allows_channel_handoff(&edited_after_eval));
+    }
+
+    #[test]
+    fn abandon_skip_and_fallback_downgrade_require_owner_approved_gate() {
+        assert_eq!(DecisionGateReason::default(), DecisionGateReason::Ambiguity);
+        assert!(!DecisionGateReason::Ambiguity.requires_owner_approval());
+        assert!(DecisionGateReason::SkillUnavailable.requires_owner_approval());
+        assert!(DecisionGateReason::FallbackDowngrade.requires_owner_approval());
+        assert!(DecisionGateReason::AbandonOrSkip.requires_owner_approval());
+
+        let reg = AgentRegistry::with_defaults();
+        let mut run = CoordinatorRun::new("run-owner-gates", 4, 2, 5.0).unwrap();
+        run.add_task(&reg, "task-skill", "developer", vec![], true, ExecutionStrategy::Single).unwrap();
+        run.add_task(&reg, "task-fallback", "developer", vec![], true, ExecutionStrategy::Single).unwrap();
+        run.add_task(&reg, "task-abandon", "developer", vec![], true, ExecutionStrategy::Single).unwrap();
+        run.add_task(&reg, "dep-abandon", "verifier", vec!["task-abandon".into()], true, ExecutionStrategy::Single)
+            .unwrap();
+        run.add_task(&reg, "task-skip", "developer", vec![], true, ExecutionStrategy::Single).unwrap();
+        run.add_task(&reg, "dep-skip", "verifier", vec!["task-skip".into()], true, ExecutionStrategy::Single).unwrap();
+
+        run.dispatch("task-skill", 0.5).unwrap();
+        run.dispatch("task-fallback", 0.5).unwrap();
+        run.dispatch("task-abandon", 0.5).unwrap();
+        run.dispatch("task-skip", 0.5).unwrap();
+
+        // All gated transitions are blocked before owner approval.
+        assert!(matches!(
+            run.confirm_fallback_downgrade("task-skill"),
+            Err(CoordinatorError::OwnerApprovalRequired(_))
+        ));
+        assert!(matches!(
+            run.confirm_fallback_downgrade("task-fallback"),
+            Err(CoordinatorError::OwnerApprovalRequired(_))
+        ));
+        assert!(matches!(
+            run.fail_with_owner_gate("task-abandon", "cannot finish", Some(0.1)),
+            Err(CoordinatorError::OwnerApprovalRequired(_))
+        ));
+        assert!(matches!(
+            run.skip_with_owner_gate("task-skip", "optional"),
+            Err(CoordinatorError::OwnerApprovalRequired(_))
+        ));
+
+        // 1. SkillUnavailable forces requires_owner_approval = true even when caller passes false.
+        run.block_with_reason(
+            "task-skill",
+            "g-skill",
+            DecisionGateReason::SkillUnavailable,
+            "Skill unavailable; allow fallback?",
+            false,
+        )
+        .unwrap();
+        match &run.task("task-skill").unwrap().status {
+            RunTaskStatus::Blocked(gate) => {
+                assert_eq!(gate.reason, DecisionGateReason::SkillUnavailable);
+                assert!(gate.requires_owner_approval);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        assert_eq!(
+            run.resolve_gate("task-skill", "g-skill", "auto fallback", false),
+            Err(CoordinatorError::OwnerApprovalRequired("g-skill".into()))
+        );
+        assert!(matches!(
+            run.confirm_fallback_downgrade("task-skill"),
+            Err(CoordinatorError::OwnerApprovalRequired(_))
+        ));
+        // Owner declining skill bypass (retry) must NOT unlock bypass or fallback downgrade.
+        let declined = run.resolve_gate_with_decision("task-skill", "g-skill", "retry with MCP", true, false).unwrap();
+        assert_eq!(declined.reason, DecisionGateReason::SkillUnavailable);
+        assert!(!run.task("task-skill").unwrap().approved_skill_bypass);
+        assert!(matches!(run.confirm_skill_bypass("task-skill"), Err(CoordinatorError::OwnerApprovalRequired(_))));
+
+        run.block_with_reason(
+            "task-skill",
+            "g-skill-2",
+            DecisionGateReason::SkillUnavailable,
+            "Skill still unavailable; allow bypass?",
+            false,
+        )
+        .unwrap();
+        let resolved_skill = run.resolve_gate("task-skill", "g-skill-2", "approved bypass", true).unwrap();
+        assert_eq!(resolved_skill.reason, DecisionGateReason::SkillUnavailable);
+        assert!(run.task("task-skill").unwrap().approved_skill_bypass);
+        assert!(!run.task("task-skill").unwrap().approved_fallback_downgrade);
+        assert!(!run.task("task-skill").unwrap().approved_abandon_or_skip);
+        assert_eq!(run.confirm_skill_bypass("task-skill"), Ok(()));
+        assert!(matches!(
+            run.confirm_fallback_downgrade("task-skill"),
+            Err(CoordinatorError::OwnerApprovalRequired(_))
+        ));
+        assert!(matches!(
+            run.fail_with_owner_gate("task-skill", "abandon", None),
+            Err(CoordinatorError::OwnerApprovalRequired(_))
+        ));
+
+        // 2. FallbackDowngrade forces requires_owner_approval = true even when caller passes false.
+        run.block_with_reason(
+            "task-fallback",
+            "g-fb",
+            DecisionGateReason::FallbackDowngrade,
+            "Downgrade model tier?",
+            false,
+        )
+        .unwrap();
+        match &run.task("task-fallback").unwrap().status {
+            RunTaskStatus::Blocked(gate) => {
+                assert_eq!(gate.reason, DecisionGateReason::FallbackDowngrade);
+                assert!(gate.requires_owner_approval);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        assert_eq!(
+            run.resolve_gate("task-fallback", "g-fb", "downgrade", false),
+            Err(CoordinatorError::OwnerApprovalRequired("g-fb".into()))
+        );
+        run.resolve_gate("task-fallback", "g-fb", "downgrade approved", true).unwrap();
+        assert_eq!(run.confirm_fallback_downgrade("task-fallback"), Ok(()));
+
+        // 3. AbandonOrSkip -> fail_with_owner_gate requires owner-approved resolution.
+        run.block_with_reason("task-abandon", "g-abandon", DecisionGateReason::AbandonOrSkip, "Abandon task?", false)
+            .unwrap();
+        match &run.task("task-abandon").unwrap().status {
+            RunTaskStatus::Blocked(gate) => {
+                assert_eq!(gate.reason, DecisionGateReason::AbandonOrSkip);
+                assert!(gate.requires_owner_approval);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        assert_eq!(
+            run.resolve_gate("task-abandon", "g-abandon", "abandon", false),
+            Err(CoordinatorError::OwnerApprovalRequired("g-abandon".into()))
+        );
+        assert!(matches!(
+            run.fail_with_owner_gate("task-abandon", "owner approved abandon", Some(0.2)),
+            Err(CoordinatorError::OwnerApprovalRequired(_))
+        ));
+        run.resolve_gate("task-abandon", "g-abandon", "abandon approved", true).unwrap();
+        assert!(run.task("task-abandon").unwrap().approved_abandon_or_skip);
+        assert!(!run.task("task-abandon").unwrap().approved_fallback_downgrade);
+        assert!(matches!(
+            run.confirm_fallback_downgrade("task-abandon"),
+            Err(CoordinatorError::OwnerApprovalRequired(_))
+        ));
+        let abandon_skipped = run.fail_with_owner_gate("task-abandon", "owner approved abandon", Some(0.2)).unwrap();
+        assert_eq!(abandon_skipped, vec!["dep-abandon"]);
+        assert_eq!(
+            run.task("task-abandon").unwrap().status,
+            RunTaskStatus::Failed { reason: "owner approved abandon".into() }
+        );
+        assert!(matches!(run.task("dep-abandon").unwrap().status, RunTaskStatus::Skipped { .. }));
+
+        // 4. AbandonOrSkip -> skip_with_owner_gate requires owner-approved resolution & releases reservation.
+        run.block_with_reason("task-skip", "g-skip", DecisionGateReason::AbandonOrSkip, "Skip task?", false).unwrap();
+        match &run.task("task-skip").unwrap().status {
+            RunTaskStatus::Blocked(gate) => {
+                assert_eq!(gate.reason, DecisionGateReason::AbandonOrSkip);
+                assert!(gate.requires_owner_approval);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        assert_eq!(
+            run.resolve_gate("task-skip", "g-skip", "skip", false),
+            Err(CoordinatorError::OwnerApprovalRequired("g-skip".into()))
+        );
+        assert!(matches!(
+            run.skip_with_owner_gate("task-skip", "owner approved skip"),
+            Err(CoordinatorError::OwnerApprovalRequired(_))
+        ));
+        run.resolve_gate("task-skip", "g-skip", "skip approved", true).unwrap();
+        let reserved_before = run.total_reserved_usd();
+        let spent_before = run.spent_usd;
+        let skip_dependents = run.skip_with_owner_gate("task-skip", "owner approved skip").unwrap();
+        assert_eq!(skip_dependents, vec!["dep-skip"]);
+        assert_eq!(
+            run.task("task-skip").unwrap().status,
+            RunTaskStatus::Skipped { reason: "owner approved skip".into() }
+        );
+        assert!(matches!(run.task("dep-skip").unwrap().status, RunTaskStatus::Skipped { .. }));
+        assert!((run.total_reserved_usd() - (reserved_before - 0.5)).abs() < 1e-9);
+        assert!((run.spent_usd - (spent_before + 0.5)).abs() < 1e-9);
     }
 }
