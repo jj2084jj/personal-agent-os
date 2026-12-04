@@ -6290,6 +6290,8 @@ mod tests {
             ("tokens.rs", include_str!("tokens.rs")),
             ("input.rs", include_str!("input.rs")),
             ("markdown.rs", include_str!("markdown.rs")),
+            ("motion.rs", include_str!("motion.rs")),
+            ("native_ios_input.rs", include_str!("native_ios_input.rs")),
         ];
         for (file, src) in ui_sources {
             for (line_no, line) in src.lines().enumerate() {
