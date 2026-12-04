@@ -32,6 +32,41 @@ fn sanitize_invite(raw: &str) -> &str {
     }
 }
 
+/// Extracts a top-level string field from flat invite JSON without adding extra crates to `pao-mobile`.
+#[cfg(any(target_os = "ios", test))]
+fn extract_json_string_field<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let start = raw.find(&needle)? + needle.len();
+    let rest = raw[start..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let val = &rest[..end];
+    (!val.is_empty()).then_some(val)
+}
+
+/// Returns true when a build-time `PAO_INVITE` targets a different relay/room/host than the
+/// Keychain-saved invite (or the saved invite is malformed), so reinstalling with a fresh invite
+/// immediately updates stale LAN IPs instead of getting stuck on the old Keychain entry.
+#[cfg(any(target_os = "ios", test))]
+fn should_prefer_baked_invite(saved_raw: &str, baked_raw: &str) -> bool {
+    let baked = sanitize_invite(baked_raw);
+    let (Some(b_relay), Some(b_room), Some(b_pub)) = (
+        extract_json_string_field(baked, "relay"),
+        extract_json_string_field(baked, "room"),
+        extract_json_string_field(baked, "host_public"),
+    ) else {
+        return false;
+    };
+    let saved = sanitize_invite(saved_raw);
+    let (Some(s_relay), Some(s_room), Some(s_pub)) = (
+        extract_json_string_field(saved, "relay"),
+        extract_json_string_field(saved, "room"),
+        extract_json_string_field(saved, "host_public"),
+    ) else {
+        return true;
+    };
+    s_relay != b_relay || s_room != b_room || s_pub != b_pub
+}
+
 #[cfg(target_os = "ios")]
 fn main() {
     use gpui::WindowOptions;
@@ -60,18 +95,26 @@ fn main() {
 
     let initial = match store.get(INVITE_SERVICE, "default") {
         Ok(Some(mut saved)) if !sanitize_invite(&saved).is_empty() => {
-            let res = connect(&saved);
-            pao_vault::zeroize_string(&mut saved);
-            match res {
-                Ok(conn) => Some(conn),
-                Err(err) => {
-                    eprintln!("saved invite failed ({err}); falling back to onboarding");
-                    // Clear corrupted invite JSON so future launches don't retry it,
-                    // while preserving the entry on transient Keychain access errors.
-                    if err.starts_with("invite") {
-                        let _ = store.set(INVITE_SERVICE, "default", "");
+            if let Some(baked) = BAKED_INVITE
+                && should_prefer_baked_invite(&saved, baked)
+                && let Ok(conn) = connect(baked)
+            {
+                pao_vault::zeroize_string(&mut saved);
+                Some(conn)
+            } else {
+                let res = connect(&saved);
+                pao_vault::zeroize_string(&mut saved);
+                match res {
+                    Ok(conn) => Some(conn),
+                    Err(err) => {
+                        eprintln!("saved invite failed ({err}); falling back to onboarding");
+                        // Clear corrupted invite JSON so future launches don't retry it,
+                        // while preserving the entry on transient Keychain access errors.
+                        if err.starts_with("invite") {
+                            let _ = store.set(INVITE_SERVICE, "default", "");
+                        }
+                        BAKED_INVITE.and_then(|i| connect(i).ok())
                     }
-                    BAKED_INVITE.and_then(|i| connect(i).ok())
                 }
             }
         }
@@ -106,7 +149,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_device_workspace, sanitize_invite};
+    use super::{default_device_workspace, sanitize_invite, should_prefer_baked_invite};
 
     #[test]
     fn default_device_workspace_avoids_forbidden_absolute_paths() {
@@ -129,5 +172,19 @@ mod tests {
         assert_eq!(sanitize_invite(&format!("`{raw}`")), raw);
         assert_eq!(sanitize_invite("   \n\t  "), "");
         assert_eq!(sanitize_invite("\"\""), "");
+    }
+
+    #[test]
+    fn should_prefer_baked_invite_overrides_stale_relay_or_host() {
+        let saved = r#"{"relay":"ws://192.168.0.10:8787","room":"aa","host_public":"bb","code":""}"#;
+        let same = r#"{"relay":"ws://192.168.0.10:8787","room":"aa","host_public":"bb","code":"newcode"}"#;
+        let new_ip = r#"{"relay":"ws://192.168.0.36:8787","room":"aa","host_public":"bb","code":"newcode"}"#;
+        let new_host = r#"{"relay":"ws://192.168.0.10:8787","room":"cc","host_public":"dd","code":"newcode"}"#;
+
+        assert!(!should_prefer_baked_invite(saved, same));
+        assert!(should_prefer_baked_invite(saved, new_ip));
+        assert!(should_prefer_baked_invite(saved, new_host));
+        assert!(should_prefer_baked_invite("corrupted-json", new_ip));
+        assert!(!should_prefer_baked_invite(saved, "not-json"));
     }
 }
