@@ -10,7 +10,7 @@
 //! - Port / Adapter (`CommandTransport`): abstracts `Connection` for zero-IO tests.
 //! - Headless ViewModel (`AppSnapshot` + `AppIntent`): unidirectional, UI-agnostic state.
 
-use crate::{ClientEvent, Connection, Item, Session, State, WorkflowView};
+use crate::{ClientEvent, Connection, Item, Session, State, TurnMetrics, WorkflowView};
 use pao_protocol::*;
 use std::collections::HashMap;
 use std::fmt;
@@ -262,7 +262,7 @@ pub struct PromptFavoriteVm {
     pub pinned: bool,
 }
 
-/// Device-local non-sensitive user preferences (`Personal Settings`).
+/// Device-local non-sensitive user preferences (`Personal Settings`, `ORCH-09`, `ORCH-10`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserPreferencesVm {
     pub appearance: AppearanceMode,
@@ -271,6 +271,12 @@ pub struct UserPreferencesVm {
     pub default_model: Option<String>,
     pub cellular_preview_fallback: bool,
     pub notifications_enabled: bool,
+    /// When `true` (default), complex multi-step Auto tasks propose a plan card for confirmation (`ORCH-10`).
+    pub complex_plan_confirm: bool,
+    /// Opt-in cross-platform auto fallback when a platform exhausts all tiers (`ORCH-09`). Default `false`.
+    pub cross_platform_fallback: bool,
+    /// Explicit priority list of approved profile IDs allowed for cross-platform fallback (`ORCH-09`).
+    pub cross_platform_priority: Vec<String>,
 }
 
 impl Default for UserPreferencesVm {
@@ -282,7 +288,28 @@ impl Default for UserPreferencesVm {
             default_model: None,
             cellular_preview_fallback: true,
             notifications_enabled: true,
+            complex_plan_confirm: true,
+            cross_platform_fallback: false,
+            cross_platform_priority: Vec::new(),
         }
+    }
+}
+
+impl UserPreferencesVm {
+    /// Extracts the host-synced runtime auto-routing preferences slice (`ORCH-09`, `ORCH-10`).
+    pub fn routing_preferences(&self) -> RoutingPreferencesWire {
+        RoutingPreferencesWire {
+            complex_plan_confirm: self.complex_plan_confirm,
+            cross_platform_fallback: self.cross_platform_fallback,
+            cross_platform_priority: self.cross_platform_priority.clone(),
+        }
+    }
+
+    /// Synchronizes host-provided runtime auto-routing preferences into this view model.
+    pub fn apply_routing_preferences(&mut self, prefs: &RoutingPreferencesWire) {
+        self.complex_plan_confirm = prefs.complex_plan_confirm;
+        self.cross_platform_fallback = prefs.cross_platform_fallback;
+        self.cross_platform_priority = prefs.cross_platform_priority.clone();
     }
 }
 
@@ -371,37 +398,101 @@ pub fn default_prompt_favorites() -> Vec<PromptFavoriteVm> {
 pub enum AppIntent {
     SelectSection(AppSection),
     SelectSession(SessionId),
-    CreateSession { agent: AgentKind, model: Option<String>, workspace: PathBuf },
+    CreateSession {
+        agent: AgentKind,
+        model: Option<String>,
+        workspace: PathBuf,
+    },
     CloseSession(SessionId),
-    SendMessage { text: String },
-    SetModel { model: Option<String> },
-    SwitchProvider { profile_id: String, model: Option<String> },
-    RespondApproval { approval_id: ApprovalId, action_hash: String, response: ApprovalResponse },
+    SendMessage {
+        text: String,
+    },
+    SetModel {
+        model: Option<String>,
+    },
+    SwitchProvider {
+        profile_id: String,
+        model: Option<String>,
+    },
+    RespondApproval {
+        approval_id: ApprovalId,
+        action_hash: String,
+        response: ApprovalResponse,
+    },
     CancelActiveTask,
     EmergencyStop,
     RunWorkflow(WorkflowSpec),
     CancelWorkflow(WorkflowId),
     RefreshAdmin(AdminResource),
-    ReadArtifact { session_id: SessionId, path: PathBuf },
-    DeleteArtifact { session_id: SessionId, path: PathBuf },
+    /// On-demand provider quota refresh (`UX-06`, never background-polled).
+    RefreshProviderQuotas,
+    /// Approves or cancels a proposed multi-step Auto workflow plan (`ORCH-10`).
+    RespondWorkflowPlan {
+        plan_id: String,
+        approve: bool,
+    },
+    /// Updates runtime auto-routing preferences and syncs to Host (`ORCH-09`, `ORCH-10`).
+    UpdateRoutingPreferences {
+        preferences: RoutingPreferencesWire,
+    },
+    ReadArtifact {
+        session_id: SessionId,
+        path: PathBuf,
+    },
+    DeleteArtifact {
+        session_id: SessionId,
+        path: PathBuf,
+    },
     CreateInvite,
     RevokeDevice(String),
-    SaveAccount { account: AccountInfo, username: String, password: Option<String> },
+    SaveAccount {
+        account: AccountInfo,
+        username: String,
+        password: Option<String>,
+    },
     DeleteAccount(String),
     InstallSkill(PathBuf),
-    SetSkillEnabled { id: String, enabled: bool },
+    SetSkillEnabled {
+        id: String,
+        enabled: bool,
+    },
     UpdateUserPreferences(UserPreferencesVm),
     SetAppearance(AppearanceMode),
-    SetSessionMode { session_id: SessionId, mode: SessionMode },
-    RenameSession { session_id: SessionId, title: Option<String> },
-    SetSessionFilter { query: String, mode_filter: Option<SessionMode>, busy_only: bool },
-    SavePromptFavorite { id: Option<String>, label: String, body: String, mode: SessionMode, pinned: bool },
-    TogglePromptFavoritePin { id: String },
-    DeletePromptFavorite { id: String },
+    SetSessionMode {
+        session_id: SessionId,
+        mode: SessionMode,
+    },
+    RenameSession {
+        session_id: SessionId,
+        title: Option<String>,
+    },
+    SetSessionFilter {
+        query: String,
+        mode_filter: Option<SessionMode>,
+        busy_only: bool,
+    },
+    SavePromptFavorite {
+        id: Option<String>,
+        label: String,
+        body: String,
+        mode: SessionMode,
+        pinned: bool,
+    },
+    TogglePromptFavoritePin {
+        id: String,
+    },
+    DeletePromptFavorite {
+        id: String,
+    },
     SwitchToPreviewFallback,
-    RequestOwnerHostAuthHelp { reason: String },
+    RequestOwnerHostAuthHelp {
+        reason: String,
+    },
     CompleteOwnerHostAuthHelp,
-    LoadOlderMessages { session_id: SessionId, step: usize },
+    LoadOlderMessages {
+        session_id: SessionId,
+        step: usize,
+    },
 }
 
 /// Admin data slices refreshed through the facade.
@@ -413,6 +504,7 @@ pub enum AdminResource {
     Stats,
     PromptFavorites,
     Providers,
+    RoutingPreferences,
     UncertainPublishes,
 }
 
@@ -499,6 +591,14 @@ pub struct ActiveSessionVm {
     pub streaming: String,
     pub task: Option<(TaskId, TaskState)>,
     pub artifacts: Vec<PathBuf>,
+    /// Currently assigned role/model attribution while a turn is running (`ORCH-07`).
+    pub active_route: Option<RouteAttributionWire>,
+    /// Human-readable status of what the active agent is doing right now while busy.
+    pub active_activity: Option<String>,
+    /// Per-message route attribution indexed by absolute `items` index.
+    pub assistant_routes: HashMap<usize, RouteAttributionWire>,
+    /// Per-message latency and token metrics indexed by absolute `items` index.
+    pub assistant_metrics: HashMap<usize, TurnMetrics>,
 }
 
 /// Approval inbox entry decoupled from session internals.
@@ -626,6 +726,7 @@ pub struct AdminPanelVm<'a> {
     pub invite: &'a Option<String>,
     pub artifact: &'a Option<ArtifactContent>,
     pub providers: &'a Option<Vec<ProviderStatusWire>>,
+    pub providers_loading: bool,
     pub error: &'a Option<String>,
     /// Most recent events, newest last.
     pub audit: &'a std::collections::VecDeque<Event>,
@@ -684,6 +785,11 @@ impl<T: CommandTransport> AppFacade<T> {
     /// Applies an incoming host/connection event and keeps selection consistent.
     pub fn on_event(&mut self, event: &ClientEvent) {
         match event {
+            ClientEvent::Connected => {
+                if self.transport.is_some() {
+                    let _ = self.send_query(Query::RoutingPreferences);
+                }
+            }
             ClientEvent::Host(HostMsg::CommandResult {
                 cmd_id,
                 outcome: Outcome::Ok { session_id: Some(sid), .. },
@@ -740,6 +846,11 @@ impl<T: CommandTransport> AppFacade<T> {
                         pinned: f.pinned,
                     })
                     .collect();
+            }
+            ClientEvent::Host(HostMsg::QueryResult {
+                result: QueryResult::RoutingPreferences { preferences }, ..
+            }) => {
+                self.user_preferences.apply_routing_preferences(preferences);
             }
             ClientEvent::Host(HostMsg::QueryResult {
                 result: QueryResult::UncertainPublishes { publishes }, ..
@@ -878,9 +989,36 @@ impl<T: CommandTransport> AppFacade<T> {
                     AdminResource::Stats => Query::Stats,
                     AdminResource::PromptFavorites => Query::PromptFavorites,
                     AdminResource::Providers => Query::Providers,
+                    AdminResource::RoutingPreferences => Query::RoutingPreferences,
                     AdminResource::UncertainPublishes => Query::UncertainPublishes,
                 };
-                Ok(DispatchAck::QuerySent(self.send_query(q)?))
+                let qid = self.send_query(q)?;
+                if resource == AdminResource::Providers {
+                    self.state.providers_loading = true;
+                }
+                Ok(DispatchAck::QuerySent(qid))
+            }
+            AppIntent::RefreshProviderQuotas => {
+                let qid = self.send_query(Query::RefreshProviderQuotas)?;
+                self.state.providers_loading = true;
+                Ok(DispatchAck::QuerySent(qid))
+            }
+            AppIntent::RespondWorkflowPlan { plan_id, approve } => {
+                if !self.state.connected {
+                    return Err(FacadeError::OfflineApprovalForbidden);
+                }
+                let session_id = self.selected_session.ok_or(FacadeError::NoActiveSession)?;
+                let id = self.send_cmd(Command::RespondWorkflowPlan { session_id, plan_id, approve })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::UpdateRoutingPreferences { preferences } => {
+                self.user_preferences.apply_routing_preferences(&preferences);
+                self.state.routing_preferences = preferences.clone();
+                if self.transport.is_some() {
+                    let id = self.send_cmd(Command::UpdateRoutingPreferences { preferences })?;
+                    return Ok(DispatchAck::CommandSent(id));
+                }
+                Ok(DispatchAck::LocalStateChanged)
             }
             AppIntent::ReadArtifact { session_id, path } => {
                 Ok(DispatchAck::QuerySent(self.send_query(Query::ReadArtifact { session_id, path })?))
@@ -899,7 +1037,17 @@ impl<T: CommandTransport> AppFacade<T> {
                 Ok(DispatchAck::QuerySent(self.send_query(Query::SetSkillEnabled { id, enabled })?))
             }
             AppIntent::UpdateUserPreferences(prefs) => {
+                let prev_routing = self.user_preferences.routing_preferences();
+                let next_routing = prefs.routing_preferences();
+                let routing_changed = prev_routing != next_routing;
                 self.user_preferences = prefs;
+                if routing_changed {
+                    self.state.routing_preferences = next_routing.clone();
+                    if self.transport.is_some() {
+                        let id = self.send_cmd(Command::UpdateRoutingPreferences { preferences: next_routing })?;
+                        return Ok(DispatchAck::CommandSent(id));
+                    }
+                }
                 Ok(DispatchAck::LocalStateChanged)
             }
             AppIntent::SetAppearance(appearance) => {
@@ -1150,14 +1298,36 @@ impl<T: CommandTransport> AppFacade<T> {
             let total_items = s.items.len();
             let visible_limit = self.visible_item_limits.get(&s.id).copied().unwrap_or(DEFAULT_CHAT_PAGE_SIZE);
             let start = total_items.saturating_sub(visible_limit);
+            let summary = self.session_summary(s);
+            let active_activity = if summary.busy {
+                if let Some(tool) = s.active_tool.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                    Some(tool.to_string())
+                } else if matches!(s.task, Some((_, TaskState::WaitingForApproval { .. }))) {
+                    Some("승인 대기 중".to_string())
+                } else if let Some(act) =
+                    s.active_route.as_ref().and_then(|r| r.activity.as_deref()).map(str::trim).filter(|v| !v.is_empty())
+                {
+                    Some(act.to_string())
+                } else if !s.streaming.is_empty() {
+                    Some("응답 작성 중".to_string())
+                } else {
+                    Some("작업 처리 중".to_string())
+                }
+            } else {
+                None
+            };
             ActiveSessionVm {
-                summary: self.session_summary(s),
+                summary,
                 items: s.items[start..].to_vec(),
                 has_more_history: start > 0,
                 total_items,
                 streaming: s.streaming.clone(),
                 task: s.task.clone(),
                 artifacts: s.artifacts.clone(),
+                active_route: s.active_route.clone(),
+                active_activity,
+                assistant_routes: s.assistant_routes.clone(),
+                assistant_metrics: s.assistant_metrics.clone(),
             }
         });
 
@@ -1191,10 +1361,26 @@ impl<T: CommandTransport> AppFacade<T> {
             invite: &a.invite,
             artifact: &a.artifact,
             providers: &a.providers,
+            providers_loading: self.state.providers_loading,
             error: &a.error,
             audit: &self.state.audit,
             workflows: &self.state.workflows,
         }
+    }
+
+    /// Connected and gate-ready provider profiles eligible for runtime selection (`UX-06`).
+    pub fn connected_providers(&self) -> Vec<&ProviderStatusWire> {
+        self.state.admin.providers.as_deref().unwrap_or(&[]).iter().filter(|p| p.connected && p.gate_ready).collect()
+    }
+
+    /// Current host-synced runtime auto-routing preferences (`ORCH-09`, `ORCH-10`).
+    pub fn routing_preferences(&self) -> &RoutingPreferencesWire {
+        &self.state.routing_preferences
+    }
+
+    /// True while a provider list or on-demand quota refresh query is in flight (`UX-06`).
+    pub fn providers_loading(&self) -> bool {
+        self.state.providers_loading
     }
 
     /// True once a transport has been attached (e.g. after desktop launch or mobile onboarding).
@@ -1370,8 +1556,9 @@ mod tests {
             transport.commands.borrow()[1].1,
             Command::SendMessage { session_id: sid, text: "블로그 초안 써줘".into() }
         );
-        assert_eq!(transport.queries.borrow().len(), 1);
-        assert_eq!(transport.queries.borrow()[0].1, Query::Skills);
+        assert_eq!(transport.queries.borrow().len(), 2);
+        assert_eq!(transport.queries.borrow()[0].1, Query::RoutingPreferences);
+        assert_eq!(transport.queries.borrow()[1].1, Query::Skills);
     }
 
     #[test]
@@ -1549,6 +1736,10 @@ mod tests {
                 depends_on: vec![],
                 isolate: false,
                 timeout_secs: Some(60),
+                role_id: None,
+                profile_id: None,
+                model: None,
+                agent: None,
             }],
             max_parallel: 1,
             budget_usd: Some(1.0),
@@ -1568,7 +1759,7 @@ mod tests {
         ] {
             assert!(matches!(app.dispatch(intent), Ok(DispatchAck::QuerySent(_))));
         }
-        assert_eq!(app.transport.as_ref().unwrap().queries.borrow().len(), 6);
+        assert_eq!(app.transport.as_ref().unwrap().queries.borrow().len(), 7);
 
         for res in [
             QueryResult::Devices {
@@ -1738,6 +1929,9 @@ mod tests {
             default_model: Some("gemini-2.5-pro".into()),
             cellular_preview_fallback: false,
             notifications_enabled: false,
+            complex_plan_confirm: true,
+            cross_platform_fallback: false,
+            cross_platform_priority: Vec::new(),
         };
         assert_eq!(app.dispatch(AppIntent::UpdateUserPreferences(prefs.clone())), Ok(DispatchAck::LocalStateChanged));
         assert_eq!(app.snapshot().user_preferences, prefs);
@@ -1951,12 +2145,13 @@ mod tests {
         ));
 
         let sent = app.transport.as_ref().unwrap().queries.borrow();
-        assert_eq!(sent.len(), 5);
-        assert_eq!(sent[0].1, Query::PromptFavorites);
-        assert_eq!(sent[1].1, Query::Providers);
-        assert_eq!(sent[2].1, Query::UncertainPublishes);
+        assert_eq!(sent.len(), 6);
+        assert_eq!(sent[0].1, Query::RoutingPreferences);
+        assert_eq!(sent[1].1, Query::PromptFavorites);
+        assert_eq!(sent[2].1, Query::Providers);
+        assert_eq!(sent[3].1, Query::UncertainPublishes);
         assert_eq!(
-            sent[3].1,
+            sent[4].1,
             Query::SavePromptFavorite {
                 id: "sync-1".into(),
                 label: "Synced".into(),
@@ -1965,7 +2160,7 @@ mod tests {
                 pinned: true,
             }
         );
-        assert_eq!(sent[4].1, Query::DeletePromptFavorite { id: "sync-1".into() });
+        assert_eq!(sent[5].1, Query::DeletePromptFavorite { id: "sync-1".into() });
         drop(sent);
 
         // Incoming QueryResults project cleanly into snapshot and admin_panel.
@@ -2001,6 +2196,9 @@ mod tests {
                         verification: "verified".into(),
                         failure_reason: None,
                     }],
+                    connected: true,
+                    connection_reason: None,
+                    quota: None,
                 }],
             },
         }));
@@ -2213,5 +2411,283 @@ mod tests {
         assert_eq!(active.summary.agent, AgentKind::Codex);
         assert_eq!(active.summary.model.as_deref(), Some("gpt-4.1"));
         assert!(active.items.iter().any(|it| matches!(it, Item::Notice(t) if t.contains("openai-direct"))));
+    }
+
+    #[test]
+    fn route_attribution_activity_priority_and_turn_metrics_project_into_active_session() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+        let (sid, tid, aid) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let ev_at = |seq, at, task_id, body| {
+            ClientEvent::Host(HostMsg::Event(Event { seq, id: Uuid::now_v7(), at, session_id: sid, task_id, body }))
+        };
+
+        app.on_event(&ev_at(
+            1,
+            1_000,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: Some(AUTO_MODEL_ID.into()),
+                workspace: "/w".into(),
+            },
+        ));
+        assert!(app.snapshot().active_session.unwrap().active_activity.is_none());
+
+        // Busy fallback: "작업 처리 중"
+        app.on_event(&ev_at(2, 10_000, Some(tid), EventBody::TaskCreated { text: "리팩터링 해줘".into() }));
+        app.on_event(&ev_at(3, 10_010, Some(tid), EventBody::TaskStateChanged { state: TaskState::Running }));
+        assert_eq!(app.snapshot().active_session.unwrap().active_activity.as_deref(), Some("작업 처리 중"));
+
+        // Streaming overrides generic fallback: "응답 작성 중"
+        app.on_event(&ClientEvent::Host(HostMsg::Delta { session_id: sid, task_id: tid, text: "분석 중".into() }));
+        assert_eq!(app.snapshot().active_session.unwrap().active_activity.as_deref(), Some("응답 작성 중"));
+
+        // RouteAssigned.activity overrides streaming
+        let route = RouteAttributionWire {
+            role_id: "developer".into(),
+            role_label: "개발자".into(),
+            tier: "medium".into(),
+            profile_id: "claude-cli".into(),
+            model: "claude-sonnet-4-5".into(),
+            mode: "auto".into(),
+            activity: Some("코드 수정 중".into()),
+            downgraded_from: None,
+            cross_fallback_from: None,
+        };
+        app.on_event(&ev_at(4, 10_100, Some(tid), EventBody::RouteAssigned { attribution: route.clone() }));
+        let active = app.snapshot().active_session.unwrap();
+        assert_eq!(active.active_route.as_ref(), Some(&route));
+        assert_eq!(active.active_activity.as_deref(), Some("코드 수정 중"));
+
+        // WaitingForApproval overrides route.activity
+        app.on_event(&ev_at(
+            5,
+            10_200,
+            Some(tid),
+            EventBody::TaskStateChanged { state: TaskState::WaitingForApproval { approval_id: aid } },
+        ));
+        assert_eq!(app.snapshot().active_session.unwrap().active_activity.as_deref(), Some("승인 대기 중"));
+
+        // Active tool has highest priority
+        app.on_event(&ev_at(6, 10_300, Some(tid), EventBody::TaskStateChanged { state: TaskState::Running }));
+        app.on_event(&ev_at(
+            7,
+            10_350,
+            Some(tid),
+            EventBody::ToolStarted {
+                call_id: "t1".into(),
+                name: "Read".into(),
+                input: serde_json::json!({"file_path": "/w/src/main.rs"}),
+            },
+        ));
+        assert_eq!(app.snapshot().active_session.unwrap().active_activity.as_deref(), Some("Read 실행 중 (main.rs)"));
+
+        app.on_event(&ev_at(
+            8,
+            10_500,
+            Some(tid),
+            EventBody::ToolFinished { call_id: "t1".into(), ok: true, output: "done".into() },
+        ));
+        assert_eq!(app.snapshot().active_session.unwrap().active_activity.as_deref(), Some("코드 수정 중"));
+
+        // Usage before + after AgentMessage and Completed latency projection
+        app.on_event(&ev_at(
+            9,
+            10_900,
+            Some(tid),
+            EventBody::Usage { input_tokens: 320, output_tokens: 80, cost_usd: None },
+        ));
+        app.on_event(&ev_at(10, 11_400, Some(tid), EventBody::AgentMessage { text: "리팩터링 완료".into() }));
+        app.on_event(&ev_at(
+            11,
+            11_500,
+            Some(tid),
+            EventBody::Usage { input_tokens: 80, output_tokens: 45, cost_usd: Some(0.05) },
+        ));
+        app.on_event(&ev_at(12, 11_750, Some(tid), EventBody::TaskStateChanged { state: TaskState::Completed }));
+
+        let active = app.snapshot().active_session.unwrap();
+        assert!(active.active_route.is_none());
+        assert!(active.active_activity.is_none());
+        let assistant_idx = active.items.iter().position(|it| matches!(it, Item::Assistant(_))).unwrap();
+        assert_eq!(active.assistant_routes.get(&assistant_idx), Some(&route));
+        assert_eq!(
+            active.assistant_metrics.get(&assistant_idx),
+            Some(&TurnMetrics { elapsed_ms: Some(1_750), input_tokens: 400, output_tokens: 125 })
+        );
+    }
+
+    #[test]
+    fn workflow_plan_proposed_respond_and_resolved_roundtrip() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+        let sid = Uuid::now_v7();
+        app.on_event(&host_ev(
+            1,
+            sid,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: Some(AUTO_MODEL_ID.into()),
+                workspace: "/w".into(),
+            },
+        ));
+
+        let step = PlannedStepWire {
+            id: "step-1".into(),
+            role_id: "architect".into(),
+            role_label: "아키텍트".into(),
+            tier: "high".into(),
+            profile_id: "claude-cli".into(),
+            model: "opus".into(),
+            parallel_group: 0,
+            summary: "변경 범위 설계".into(),
+            depends_on: vec![],
+        };
+        app.on_event(&host_ev(
+            2,
+            sid,
+            None,
+            EventBody::WorkflowPlanProposed {
+                plan_id: "plan-42".into(),
+                title: "멀티 스텝 자동 실행".into(),
+                steps: vec![step.clone()],
+                requires_confirmation: true,
+            },
+        ));
+        assert!(app.snapshot().active_session.unwrap().items.contains(&Item::WorkflowPlan {
+            plan_id: "plan-42".into(),
+            title: "멀티 스텝 자동 실행".into(),
+            steps: vec![step.clone()],
+            requires_confirmation: true,
+            resolution: None,
+        }));
+
+        assert!(matches!(
+            app.dispatch(AppIntent::RespondWorkflowPlan { plan_id: "plan-42".into(), approve: true }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert_eq!(
+            app.transport.as_ref().unwrap().commands.borrow().last().map(|(_, c)| c.clone()),
+            Some(Command::RespondWorkflowPlan { session_id: sid, plan_id: "plan-42".into(), approve: true })
+        );
+
+        app.on_event(&host_ev(
+            3,
+            sid,
+            None,
+            EventBody::WorkflowPlanResolved { plan_id: "plan-42".into(), approved: true },
+        ));
+        assert!(app.snapshot().active_session.unwrap().items.contains(&Item::WorkflowPlan {
+            plan_id: "plan-42".into(),
+            title: "멀티 스텝 자동 실행".into(),
+            steps: vec![step],
+            requires_confirmation: true,
+            resolution: Some(true),
+        }));
+    }
+
+    #[test]
+    fn refresh_provider_quotas_and_connected_providers_filter() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+        assert!(!app.admin_panel().providers_loading);
+
+        assert!(matches!(app.dispatch(AppIntent::RefreshProviderQuotas), Ok(DispatchAck::QuerySent(_))));
+        assert!(app.admin_panel().providers_loading);
+        assert_eq!(
+            app.transport.as_ref().unwrap().queries.borrow().last().map(|(_, q)| q.clone()),
+            Some(Query::RefreshProviderQuotas)
+        );
+
+        let make_provider = |id: &str, connected: bool, gate_ready: bool| ProviderStatusWire {
+            id: id.into(),
+            provider: "anthropic".into(),
+            runtime: "claude_cli".into(),
+            billing: "unknown (CLI)".into(),
+            egress: "approved_cloud".into(),
+            gate_ready,
+            gate_reason: (!gate_ready).then(|| "gate blocked".into()),
+            display_name: id.into(),
+            default_model: "sonnet".into(),
+            models: vec![],
+            connected,
+            connection_reason: (!connected).then(|| "not logged in".into()),
+            quota: None,
+        };
+
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::Providers {
+                providers: vec![
+                    make_provider("claude-cli", true, true),
+                    make_provider("codex-cli", false, true),
+                    make_provider("agy-cli", true, false),
+                ],
+            },
+        }));
+
+        assert!(!app.admin_panel().providers_loading);
+        let connected = app.connected_providers();
+        assert_eq!(connected.len(), 1);
+        assert_eq!(connected[0].id, "claude-cli");
+    }
+
+    #[test]
+    fn routing_preferences_defaults_toggle_and_host_sync() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+
+        // Safe defaults (`ORCH-09`, `ORCH-10`)
+        assert!(app.user_preferences().complex_plan_confirm);
+        assert!(!app.user_preferences().cross_platform_fallback);
+        assert!(app.user_preferences().cross_platform_priority.is_empty());
+        assert_eq!(app.routing_preferences(), &RoutingPreferencesWire::default());
+
+        // Connecting queries host routing preferences and hydrates both state and user_preferences
+        app.on_event(&ClientEvent::Connected);
+        assert_eq!(app.transport.as_ref().unwrap().queries.borrow()[0].1, Query::RoutingPreferences);
+
+        let host_prefs = RoutingPreferencesWire {
+            complex_plan_confirm: false,
+            cross_platform_fallback: true,
+            cross_platform_priority: vec!["claude-cli".into(), "codex-cli".into()],
+        };
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::RoutingPreferences { preferences: host_prefs.clone() },
+        }));
+        assert_eq!(app.routing_preferences(), &host_prefs);
+        assert_eq!(app.user_preferences().routing_preferences(), host_prefs);
+
+        // Explicit UpdateRoutingPreferences updates local state and dispatches Command::UpdateRoutingPreferences
+        let toggled = RoutingPreferencesWire {
+            complex_plan_confirm: true,
+            cross_platform_fallback: false,
+            cross_platform_priority: vec!["claude-cli".into()],
+        };
+        assert!(matches!(
+            app.dispatch(AppIntent::UpdateRoutingPreferences { preferences: toggled.clone() }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert_eq!(app.routing_preferences(), &toggled);
+        assert_eq!(app.user_preferences().routing_preferences(), toggled);
+        assert_eq!(
+            app.transport.as_ref().unwrap().commands.borrow().last().map(|(_, c)| c.clone()),
+            Some(Command::UpdateRoutingPreferences { preferences: toggled })
+        );
+
+        // UpdateUserPreferences also syncs routing changes to Host
+        let mut next_vm = app.user_preferences().clone();
+        next_vm.cross_platform_fallback = true;
+        assert!(matches!(
+            app.dispatch(AppIntent::UpdateUserPreferences(next_vm.clone())),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert!(app.routing_preferences().cross_platform_fallback);
+        assert_eq!(
+            app.transport.as_ref().unwrap().commands.borrow().last().map(|(_, c)| c.clone()),
+            Some(Command::UpdateRoutingPreferences { preferences: next_vm.routing_preferences() })
+        );
     }
 }

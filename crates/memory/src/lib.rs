@@ -33,7 +33,7 @@ pub const ALL_MEMORY_LAYERS: [MemoryLayer; 5] = [
 /// Layers safe to expose to `blog-writer` (excludes `EvaluationRecord` to prevent reward hacking).
 pub const WRITER_ALLOWED_MEMORY_LAYERS: [MemoryLayer; 2] = [MemoryLayer::AuthorProfile, MemoryLayer::ProjectMemory];
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SECRET_PATTERNS_LOWER: &[(&str, &str)] = &[
     ("sk-ant-", "sk-ant-"),
@@ -348,7 +348,11 @@ pub struct PromptFavoriteRecord {
     pub sort_order: i32,
 }
 
-/// Per-author non-sensitive UI preferences (`Personal Settings`, `POL-UI-03`).
+fn default_true() -> bool {
+    true
+}
+
+/// Per-author non-sensitive UI preferences (`Personal Settings`, `POL-UI-03`, `ORCH-09`, `ORCH-10`).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct UserPreferencesRecord {
     pub author_id: String,
@@ -358,6 +362,15 @@ pub struct UserPreferencesRecord {
     pub default_model: Option<String>,
     pub cellular_preview_fallback: bool,
     pub notifications_enabled: bool,
+    /// When `true` (default), complex multi-step Auto tasks propose a plan card for confirmation (`ORCH-10`).
+    #[serde(default = "default_true")]
+    pub complex_plan_confirm: bool,
+    /// Opt-in cross-platform auto fallback when a platform exhausts all tiers (`ORCH-09`). Default `false`.
+    #[serde(default)]
+    pub cross_platform_fallback: bool,
+    /// Explicit priority list of approved profile IDs allowed for cross-platform fallback (`ORCH-09`).
+    #[serde(default)]
+    pub cross_platform_priority: Vec<String>,
 }
 
 impl UserPreferencesRecord {
@@ -369,6 +382,9 @@ impl UserPreferencesRecord {
             default_model: None,
             cellular_preview_fallback: true,
             notifications_enabled: true,
+            complex_plan_confirm: true,
+            cross_platform_fallback: false,
+            cross_platform_priority: Vec::new(),
         }
     }
 }
@@ -475,9 +491,24 @@ impl MemoryStore {
                 default_mode TEXT NOT NULL,
                 default_model TEXT,
                 cellular_preview_fallback INTEGER NOT NULL,
-                notifications_enabled INTEGER NOT NULL
+                notifications_enabled INTEGER NOT NULL,
+                complex_plan_confirm INTEGER NOT NULL DEFAULT 1,
+                cross_platform_fallback INTEGER NOT NULL DEFAULT 0,
+                cross_platform_priority_json TEXT NOT NULL DEFAULT '[]'
              );",
         )?;
+        for ddl in [
+            "ALTER TABLE user_preferences ADD COLUMN complex_plan_confirm INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE user_preferences ADD COLUMN cross_platform_fallback INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE user_preferences ADD COLUMN cross_platform_priority_json TEXT NOT NULL DEFAULT '[]'",
+        ] {
+            match conn.execute(ddl, []) {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(_, Some(msg)))
+                    if msg.to_ascii_lowercase().contains("duplicate column name") => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
     }
@@ -1194,6 +1225,19 @@ impl MemoryStore {
             }
         }
 
+        let mut cross_platform_priority = Vec::new();
+        let mut seen_priority = BTreeSet::new();
+        for raw in &prefs.cross_platform_priority {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            ensure_no_embedded_secret(trimmed)?;
+            if seen_priority.insert(trimmed.to_string()) {
+                cross_platform_priority.push(trimmed.to_string());
+            }
+        }
+
         let saved = UserPreferencesRecord {
             author_id,
             theme,
@@ -1201,18 +1245,26 @@ impl MemoryStore {
             default_model,
             cellular_preview_fallback: prefs.cellular_preview_fallback,
             notifications_enabled: prefs.notifications_enabled,
+            complex_plan_confirm: prefs.complex_plan_confirm,
+            cross_platform_fallback: prefs.cross_platform_fallback,
+            cross_platform_priority,
         };
+        let priority_json = serde_json::to_string(&saved.cross_platform_priority)?;
 
         self.conn.execute(
             "INSERT INTO user_preferences (
-                author_id, theme, default_mode, default_model, cellular_preview_fallback, notifications_enabled
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                author_id, theme, default_mode, default_model, cellular_preview_fallback, notifications_enabled,
+                complex_plan_confirm, cross_platform_fallback, cross_platform_priority_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(author_id) DO UPDATE SET
                 theme = excluded.theme,
                 default_mode = excluded.default_mode,
                 default_model = excluded.default_model,
                 cellular_preview_fallback = excluded.cellular_preview_fallback,
-                notifications_enabled = excluded.notifications_enabled",
+                notifications_enabled = excluded.notifications_enabled,
+                complex_plan_confirm = excluded.complex_plan_confirm,
+                cross_platform_fallback = excluded.cross_platform_fallback,
+                cross_platform_priority_json = excluded.cross_platform_priority_json",
             params![
                 &saved.author_id,
                 &saved.theme,
@@ -1220,6 +1272,9 @@ impl MemoryStore {
                 saved.default_model.as_deref(),
                 i64::from(saved.cellular_preview_fallback),
                 i64::from(saved.notifications_enabled),
+                i64::from(saved.complex_plan_confirm),
+                i64::from(saved.cross_platform_fallback),
+                &priority_json,
             ],
         )?;
         Ok(saved)
@@ -1231,7 +1286,9 @@ impl MemoryStore {
         let prefs = self
             .conn
             .query_row(
-                "SELECT author_id, theme, default_mode, default_model, cellular_preview_fallback, notifications_enabled
+                "SELECT author_id, theme, default_mode, default_model, cellular_preview_fallback,
+                        notifications_enabled, complex_plan_confirm, cross_platform_fallback,
+                        cross_platform_priority_json
                  FROM user_preferences
                  WHERE author_id = ?1",
                 [author_id],
@@ -1563,6 +1620,9 @@ fn row_to_user_preferences(r: &Row<'_>) -> rusqlite::Result<UserPreferencesRecor
     let mode_raw: String = r.get(2)?;
     let default_mode = SessionTaskMode::parse(&mode_raw)
         .ok_or_else(|| invalid_col(2, format!("unknown SessionTaskMode `{mode_raw}`")))?;
+    let priority_json: String = r.get(8)?;
+    let cross_platform_priority: Vec<String> = serde_json::from_str(&priority_json)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(8, Type::Text, Box::new(e)))?;
     Ok(UserPreferencesRecord {
         author_id: r.get(0)?,
         theme: r.get(1)?,
@@ -1570,6 +1630,9 @@ fn row_to_user_preferences(r: &Row<'_>) -> rusqlite::Result<UserPreferencesRecor
         default_model: r.get(3)?,
         cellular_preview_fallback: r.get::<_, i64>(4)? != 0,
         notifications_enabled: r.get::<_, i64>(5)? != 0,
+        complex_plan_confirm: r.get::<_, i64>(6)? != 0,
+        cross_platform_fallback: r.get::<_, i64>(7)? != 0,
+        cross_platform_priority,
     })
 }
 
@@ -1839,6 +1902,9 @@ mod tests {
                 default_model: Some("claude-sonnet-4-5".into()),
                 cellular_preview_fallback: true,
                 notifications_enabled: false,
+                complex_plan_confirm: true,
+                cross_platform_fallback: false,
+                cross_platform_priority: Vec::new(),
             })
             .unwrap();
         assert_eq!(store.get_user_preferences("author-a").unwrap().unwrap().theme, "dark");
@@ -2197,5 +2263,71 @@ mod tests {
             store.user_preferences_or_default("author-default").unwrap().default_mode,
             SessionTaskMode::Orchestration
         );
+    }
+
+    #[test]
+    fn user_preferences_routing_fields_are_serde_and_sqlite_v1_compatible() {
+        // Legacy JSON missing the 3 routing columns deserializes with safe ORCH-09 / ORCH-10 defaults.
+        let legacy_json = r#"{
+            "author_id": "owner",
+            "theme": "dark",
+            "default_mode": "orchestration",
+            "default_model": "auto",
+            "cellular_preview_fallback": true,
+            "notifications_enabled": true
+        }"#;
+        let parsed: UserPreferencesRecord = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.complex_plan_confirm);
+        assert!(!parsed.cross_platform_fallback);
+        assert!(parsed.cross_platform_priority.is_empty());
+
+        // Legacy v1 SQLite database file upgrades cleanly without data loss.
+        let dir = std::env::temp_dir().join(format!("pao-memory-migrate-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("memory.db");
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE user_preferences (
+                    author_id TEXT PRIMARY KEY,
+                    theme TEXT NOT NULL,
+                    default_mode TEXT NOT NULL,
+                    default_model TEXT,
+                    cellular_preview_fallback INTEGER NOT NULL,
+                    notifications_enabled INTEGER NOT NULL
+                 );
+                 INSERT INTO user_preferences VALUES ('owner', 'light', 'blog_post', 'sonnet', 0, 1);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let mut store = MemoryStore::open(&db_path).unwrap();
+        let migrated = store.get_user_preferences("owner").unwrap().expect("legacy row preserved");
+        assert_eq!(migrated.theme, "light");
+        assert_eq!(migrated.default_mode, SessionTaskMode::BlogPost);
+        assert_eq!(migrated.default_model.as_deref(), Some("sonnet"));
+        assert!(!migrated.cellular_preview_fallback);
+        assert!(migrated.notifications_enabled);
+        assert!(migrated.complex_plan_confirm);
+        assert!(!migrated.cross_platform_fallback);
+        assert!(migrated.cross_platform_priority.is_empty());
+
+        let updated = UserPreferencesRecord {
+            complex_plan_confirm: false,
+            cross_platform_fallback: true,
+            cross_platform_priority: vec!["claude-cli".into(), " codex-cli ".into(), "claude-cli".into(), "".into()],
+            ..migrated
+        };
+        let saved = store.save_user_preferences(&updated).unwrap();
+        assert!(!saved.complex_plan_confirm);
+        assert!(saved.cross_platform_fallback);
+        assert_eq!(saved.cross_platform_priority, vec!["claude-cli".to_string(), "codex-cli".to_string()]);
+        drop(store);
+
+        let reopened = MemoryStore::open(&db_path).unwrap();
+        let reloaded = reopened.get_user_preferences("owner").unwrap().unwrap();
+        assert_eq!(reloaded, saved);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

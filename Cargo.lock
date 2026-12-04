@@ -3791,6 +3791,7 @@ dependencies = [
 name = "pao-agents"
 version = "0.1.0"
 dependencies = [
+ "pao-core",
  "pao-protocol",
  "serde",
  "serde_json",

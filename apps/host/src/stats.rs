@@ -1,9 +1,61 @@
 //! Metrics from the event log (docs: Eval-driven improvement). Pure function over
 //! events so it can be tested and reused by evals.
 
-use pao_protocol::{Event, EventBody, Resolution, TaskState};
+use pao_protocol::{AgentKind, Event, EventBody, Resolution, SessionId, TaskState};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+
+/// Cumulative PAO-recorded token and micro-USD cost totals for a single provider profile (`UX-06`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProviderUsageTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_micros: u64,
+}
+
+fn default_profile_id_for_agent(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Claude => "claude-cli",
+        AgentKind::Agy => "agy-cli",
+        AgentKind::Codex => "codex-cli",
+        AgentKind::Mock => "mock",
+    }
+}
+
+/// Aggregates cumulative input/output tokens and micro-USD cost per provider profile from the event log.
+/// Maps `SessionCreated::agent` to its default profile ID, tracks mid-session switches via
+/// `EventBody::ProviderChanged`, and accumulates every `EventBody::Usage` event.
+pub fn compute_provider_usage(events: &[Event]) -> HashMap<String, ProviderUsageTotals> {
+    let mut session_profile: HashMap<SessionId, String> = HashMap::new();
+    let mut totals: HashMap<String, ProviderUsageTotals> = HashMap::new();
+    for ev in events {
+        match &ev.body {
+            EventBody::SessionCreated { agent, .. } => {
+                session_profile.insert(ev.session_id, default_profile_id_for_agent(*agent).to_string());
+            }
+            EventBody::ProviderChanged { profile_id, .. } => {
+                session_profile.insert(ev.session_id, profile_id.clone());
+            }
+            EventBody::Usage { input_tokens, output_tokens, cost_usd } => {
+                let Some(profile_id) = session_profile.get(&ev.session_id) else {
+                    continue;
+                };
+                let entry = totals.entry(profile_id.clone()).or_default();
+                entry.input_tokens = entry.input_tokens.saturating_add(*input_tokens);
+                entry.output_tokens = entry.output_tokens.saturating_add(*output_tokens);
+                if let Some(usd) = cost_usd
+                    && usd.is_finite()
+                    && *usd > 0.0
+                {
+                    let micros = (*usd * 1_000_000.0).round() as u64;
+                    entry.cost_micros = entry.cost_micros.saturating_add(micros);
+                }
+            }
+            _ => {}
+        }
+    }
+    totals
+}
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Stats {

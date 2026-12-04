@@ -722,6 +722,19 @@ impl TextInput {
         }
     }
 
+    fn on_mouse_down_out(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_handle.is_focused(window) {
+            self.is_selecting = false;
+            self.marked_range = None;
+            if self.read_only && !self.selected_range.is_empty() {
+                self.selected_range = self.selected_range.end..self.selected_range.end;
+            }
+            self.stop_caret_blink();
+            window.blur(cx);
+            cx.notify();
+        }
+    }
+
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
         self.is_selecting = false;
     }
@@ -1341,6 +1354,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::escape))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down_out(cx.listener(Self::on_mouse_down_out))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))

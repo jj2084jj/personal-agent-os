@@ -23,7 +23,7 @@ use pao_client::facade::{
     DEFAULT_CHAT_PAGE_SIZE, DispatchAck, FacadeError, MediaViewState, SessionMode, SessionSummaryVm,
     agent_display_label, agent_short_label, auto_assign_session_mode, is_always_ask_tool,
 };
-use pao_client::{ClientEvent, Connection, Item};
+use pao_client::{ClientEvent, Connection, Item, TurnMetrics};
 use pao_protocol::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -52,7 +52,10 @@ const UI_AGENTS: &[(AgentKind, &str, &str)] = &[
     (AgentKind::Codex, "Codex CLI", "Codex"),
 ];
 
+const AUTO_MODEL_OPTION_LABEL: &str = "Auto · 작업별 자동 배정";
+
 const CLAUDE_MODELS: &[(&str, Option<&str>)] = &[
+    (AUTO_MODEL_OPTION_LABEL, Some(AUTO_MODEL_ID)),
     ("기본", None),
     ("Sonnet", Some("sonnet")),
     ("Opus", Some("opus")),
@@ -62,14 +65,21 @@ const CLAUDE_MODELS: &[(&str, Option<&str>)] = &[
 ];
 
 const AGY_MODELS: &[(&str, Option<&str>)] = &[
+    (AUTO_MODEL_OPTION_LABEL, Some(AUTO_MODEL_ID)),
     ("기본", None),
+    ("Gemini 4 Neon (High)", Some("gemini-4-neon-high")),
+    ("Gemini 4 Neon (Medium)", Some("gemini-4-neon-medium")),
+    ("Gemini 4 Carbon (High)", Some("gemini-4-carbon-high")),
+    ("Gemini 4 Carbon (Medium)", Some("gemini-4-carbon-medium")),
+    ("Gemini 4 Carbon (Low)", Some("gemini-4-carbon-low")),
+    ("Claude Opus 5.5 (High)", Some("claude-opus-5-5-high")),
+    ("Claude Sonnet 5.5 (High)", Some("claude-sonnet-5-5-high")),
     ("Gemini 2.5 Pro", Some("gemini-2.5-pro")),
     ("Gemini 2.5 Flash", Some("gemini-2.5-flash")),
-    ("Sonnet 4.5", Some("claude-sonnet-4-5")),
-    ("Opus 4.1", Some("claude-opus-4-1")),
 ];
 
 const CODEX_MODELS: &[(&str, Option<&str>)] = &[
+    (AUTO_MODEL_OPTION_LABEL, Some(AUTO_MODEL_ID)),
     ("기본", None),
     ("GPT-5 Codex", Some("gpt-5-codex")),
     ("GPT-5.5", Some("gpt-5.5")),
@@ -183,12 +193,12 @@ pub struct ChatApp {
     scroll: ScrollHandle,
     composer_scroll: ScrollHandle,
     theme: DesignTokens,
-    /// Phone layout: the session list replaces the main area until a session is picked.
-    show_sessions: bool,
     /// Phone layout: model picker collapses into a compact header pill until tapped.
     show_model_picker: bool,
     /// Left navigation aside drawer open/closed state (`UX-03`).
     aside_open: bool,
+    /// Tracks viewport compact-mode transitions so resizing desktop -> mobile auto-closes the drawer.
+    was_compact: bool,
     /// Currently open floating select popover key (mutually exclusive across all selects).
     open_select: Option<&'static str>,
     /// Small tools button popover for saved prompt/skill favorites above the composer.
@@ -342,6 +352,7 @@ fn localize_error_message(raw: &str) -> String {
 fn model_display_label(model: Option<&str>) -> String {
     match model {
         None | Some("") => "기본".to_string(),
+        Some(m) if is_auto_model(m) => "Auto".to_string(),
         Some(m) => CLAUDE_MODELS
             .iter()
             .chain(AGY_MODELS.iter())
@@ -349,6 +360,178 @@ fn model_display_label(model: Option<&str>) -> String {
             .find_map(|(label, val)| (*val == Some(m)).then(|| (*label).to_string()))
             .unwrap_or_else(|| m.to_string()),
     }
+}
+
+fn provider_agent_kind(p: &ProviderStatusWire) -> AgentKind {
+    if p.id == "agy-cli" || p.provider == "antigravity" {
+        AgentKind::Agy
+    } else if p.id == "codex-cli" || p.provider == "openai" {
+        AgentKind::Codex
+    } else {
+        AgentKind::Claude
+    }
+}
+
+fn provider_display_name(p: &ProviderStatusWire) -> &str {
+    if p.display_name.is_empty() { p.id.as_str() } else { p.display_name.as_str() }
+}
+
+/// Filters host-reported providers down to connected & gate-ready platforms eligible for chat selection (`UX-06`).
+fn selectable_providers(providers: &[ProviderStatusWire]) -> Vec<&ProviderStatusWire> {
+    providers.iter().filter(|p| p.connected && p.gate_ready).collect()
+}
+
+/// Builds the model options for a connected platform, always prepending the per-platform `Auto` entry (`ORCH-07`).
+fn provider_model_options(provider: &ProviderStatusWire) -> Vec<ProviderModelWire> {
+    let mut out = Vec::with_capacity(provider.models.len() + 2);
+    out.push(ProviderModelWire {
+        model_id: AUTO_MODEL_ID.to_string(),
+        label: AUTO_MODEL_OPTION_LABEL.to_string(),
+        verification: "verified".to_string(),
+        failure_reason: None,
+    });
+    if provider.models.is_empty() {
+        out.push(ProviderModelWire {
+            model_id: provider.default_model.clone(),
+            label: if provider.default_model.is_empty() {
+                "기본".to_string()
+            } else {
+                provider.default_model.clone()
+            },
+            verification: "candidate".to_string(),
+            failure_reason: None,
+        });
+    } else {
+        for m in &provider.models {
+            if !is_auto_model(&m.model_id) {
+                out.push(m.clone());
+            }
+        }
+    }
+    out
+}
+
+fn format_count_with_commas(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn format_duration_compact(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let total_secs = ms / 1000;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs}s")
+    }
+}
+
+fn format_tokens_compact(input_tokens: u64, output_tokens: u64) -> Option<String> {
+    let total = input_tokens.saturating_add(output_tokens);
+    if total == 0 {
+        return None;
+    }
+    Some(format!(
+        "{} tok (in {} · out {})",
+        format_count_with_commas(total),
+        format_count_with_commas(input_tokens),
+        format_count_with_commas(output_tokens),
+    ))
+}
+
+/// Formats elapsed duration and token usage for the right side of an assistant reply footer.
+/// Returns `None` when no positive duration or token count is recorded.
+fn format_turn_metrics_compact(metrics: &TurnMetrics) -> Option<String> {
+    let dur = metrics.elapsed_ms.filter(|&ms| ms > 0).map(format_duration_compact);
+    let tok = format_tokens_compact(metrics.input_tokens, metrics.output_tokens);
+    match (dur, tok) {
+        (Some(d), Some(t)) => Some(format!("{d} · {t}")),
+        (Some(d), None) => Some(d),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    }
+}
+
+/// Formats per-message route attribution badge (`ORCH-07`).
+fn format_route_badge_label(route: &RouteAttributionWire) -> String {
+    let model = if route.model.is_empty() { "기본" } else { route.model.as_str() };
+    let mut parts = vec![route.role_label.clone(), route.tier.clone(), model.to_string()];
+    if let Some(from) = route.downgraded_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("하위 티어 폴백 ({from})"));
+    }
+    if let Some(from) = route.cross_fallback_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("교차 전환 ({from})"));
+    }
+    parts.join(" · ")
+}
+
+/// Formats the compact in-flight model + activity indicator rendered under streaming/thinking.
+fn format_active_work_status(session: &ActiveSessionVm) -> (String, String) {
+    let model_text = if let Some(route) = &session.active_route {
+        let model = if route.model.is_empty() { "기본" } else { route.model.as_str() };
+        format!("{} · {} ({} · {})", route.profile_id, model, route.role_label, route.tier)
+    } else {
+        let platform = session
+            .summary
+            .profile_id
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| agent_short_label(session.summary.agent));
+        let model_label = model_display_label(session.summary.model.as_deref());
+        format!("{platform} · {model_label}")
+    };
+    let activity_text = session
+        .active_activity
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("작업 처리 중")
+        .to_string();
+    (model_text, activity_text)
+}
+
+fn format_pao_usage_line(quota: &ProviderQuotaStatusWire) -> String {
+    let base = format!(
+        "PAO 누적 사용량: 입력 {} · 출력 {} 토큰",
+        format_count_with_commas(quota.pao_input_tokens),
+        format_count_with_commas(quota.pao_output_tokens),
+    );
+    if quota.pao_cost_micros > 0 { format!("{base} · 비용 ${:.4}", quota.pao_cost_usd()) } else { base }
+}
+
+/// Toggles inclusion of `profile_id` in the cross-platform fallback priority list (`ORCH-09`).
+fn toggle_fallback_priority(priority: &[String], profile_id: &str) -> Vec<String> {
+    let mut next = priority.to_vec();
+    if let Some(pos) = next.iter().position(|id| id == profile_id) {
+        next.remove(pos);
+    } else {
+        next.push(profile_id.to_string());
+    }
+    next
+}
+
+/// Moves `profile_id` one slot up (`move_up == true`) or down (`move_up == false`) in `priority` (`ORCH-09`).
+fn reorder_fallback_priority(priority: &[String], profile_id: &str, move_up: bool) -> Vec<String> {
+    let mut next = priority.to_vec();
+    let Some(pos) = next.iter().position(|id| id == profile_id) else {
+        return next;
+    };
+    if move_up && pos > 0 {
+        next.swap(pos, pos - 1);
+    } else if !move_up && pos + 1 < next.len() {
+        next.swap(pos, pos + 1);
+    }
+    next
 }
 
 /// Security UX invariant: credential login, handoff resume, and final blog publish
@@ -555,6 +738,7 @@ impl ChatApp {
         window.focus(&composer.read(cx).focus_handle(cx), cx);
         let facade = AppFacade::new(None);
         let initial_agent = facade.user_preferences().default_agent;
+        let initial_compact = window.viewport_size().width < px(720.);
         let mut this = Self {
             facade,
             connector,
@@ -571,9 +755,9 @@ impl ChatApp {
             scroll: ScrollHandle::new(),
             composer_scroll: ScrollHandle::new(),
             theme: DesignTokens::for_window_appearance(window.appearance()),
-            show_sessions: false,
             show_model_picker: false,
-            aside_open: false,
+            aside_open: !initial_compact,
+            was_compact: initial_compact,
             open_select: None,
             show_favorites_tray: false,
             auto_follow_bottom: true,
@@ -771,7 +955,6 @@ impl ChatApp {
 
     fn open_home(&mut self, cx: &mut Context<Self>) {
         self.view = View::Home;
-        self.show_sessions = false;
         self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Home));
         cx.notify();
@@ -779,7 +962,6 @@ impl ChatApp {
 
     fn open_approvals(&mut self, cx: &mut Context<Self>) {
         self.view = View::Approvals;
-        self.show_sessions = false;
         self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Approvals));
         let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::UncertainPublishes));
@@ -788,7 +970,6 @@ impl ChatApp {
 
     fn open_browser_view(&mut self, cx: &mut Context<Self>) {
         self.view = View::BrowserView;
-        self.show_sessions = false;
         self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::BrowserView));
         cx.notify();
@@ -796,7 +977,6 @@ impl ChatApp {
 
     fn open_artifacts(&mut self, cx: &mut Context<Self>) {
         self.view = View::Artifacts;
-        self.show_sessions = false;
         self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Artifacts));
         if let Some(s) = self.facade.snapshot().active_session
@@ -818,12 +998,12 @@ impl ChatApp {
             self.previous_view = self.view;
         }
         self.view = View::Settings;
-        self.show_sessions = false;
         self.open_select = None;
         self.favorite_error = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Settings));
         let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Accounts));
         let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Providers));
+        let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::RoutingPreferences));
         cx.notify();
     }
 
@@ -873,8 +1053,9 @@ impl ChatApp {
         let _ = self.facade.create_session_with_mode(agent, model, workspace, mode);
         self.view = View::Chat;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
-        self.show_sessions = false;
-        self.aside_open = false;
+        if self.was_compact {
+            self.aside_open = false;
+        }
         self.open_select = None;
         self.auto_follow_bottom = true;
         cx.notify();
@@ -931,7 +1112,7 @@ impl ChatApp {
         if self.open_select.take().is_some() {
             return cx.notify();
         }
-        if self.aside_open {
+        if self.was_compact && self.aside_open {
             self.aside_open = false;
             return cx.notify();
         }
@@ -1104,20 +1285,28 @@ impl ChatApp {
     fn open_admin(&mut self, tab: AdminTab, cx: &mut Context<Self>) {
         self.view = View::Admin;
         self.admin_tab = tab;
-        self.show_sessions = false;
         self.open_select = None;
         self.facade.set_admin_error(None);
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Admin));
-        let resource = match tab {
-            AdminTab::Devices => Some(AdminResource::Devices),
-            AdminTab::Providers => Some(AdminResource::Providers),
-            AdminTab::Accounts => Some(AdminResource::Accounts),
-            AdminTab::Skills => Some(AdminResource::Skills),
-            AdminTab::Stats => Some(AdminResource::Stats),
-            AdminTab::Workflows | AdminTab::Audit => None,
-        };
-        if let Some(res) = resource {
-            let _ = self.facade.dispatch(AppIntent::RefreshAdmin(res));
+        match tab {
+            AdminTab::Providers => {
+                if !self.facade.providers_loading() {
+                    let _ = self.facade.dispatch(AppIntent::RefreshProviderQuotas);
+                }
+            }
+            AdminTab::Devices => {
+                let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Devices));
+            }
+            AdminTab::Accounts => {
+                let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Accounts));
+            }
+            AdminTab::Skills => {
+                let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Skills));
+            }
+            AdminTab::Stats => {
+                let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Stats));
+            }
+            AdminTab::Workflows | AdminTab::Audit => {}
         }
         cx.notify();
     }
@@ -1721,7 +1910,6 @@ impl ChatApp {
             View::Home => this.open_home(cx),
             View::Chat => {
                 this.view = View::Chat;
-                this.show_sessions = false;
                 this.open_select = None;
                 let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                 cx.notify();
@@ -1736,276 +1924,6 @@ impl ChatApp {
             View::Settings => this.open_settings(cx),
         })
     }
-    fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let overview = self.facade.overview();
-        let status_color = if overview.connected { t.status_ok } else { t.status_warn };
-        let status = if overview.status.is_empty() { "연결 중…".to_string() } else { overview.status.clone() };
-        let pending_count = overview.pending_approvals.len();
-        let uncertain_count = self.facade.uncertain_publishes().len();
-        let inbox_badge = pending_count + uncertain_count;
-
-        let busy_only = self.facade.session_busy_only();
-        let filtered = self.facade.filtered_sessions();
-
-        div()
-            .when(compact, |d| d.w_full())
-            .when(!compact, |d| d.w(px(286.)).flex_none())
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_3()
-            .bg(t.surface_panel)
-            .border_r_1()
-            .border_color(t.border_subtle)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(t.text_secondary)
-                    .child(div().size_2().flex_none().rounded_full().bg(status_color))
-                    .child(div().flex_1().min_w_0().truncate().child(status))
-                    .when(compact, |d| {
-                        d.child(self.btn_secondary(compact, "close-list", "닫기", cx, |this, _, cx| {
-                            this.show_sessions = false;
-                            cx.notify();
-                        }))
-                    }),
-            )
-            .when(inbox_badge > 0, |d| {
-                let alert_text = if uncertain_count > 0 && pending_count > 0 {
-                    format!("결과 불명 {uncertain_count}건 · 승인 대기 {pending_count}건 →")
-                } else if uncertain_count > 0 {
-                    format!("결과 불명 발행 {uncertain_count}건 확인 →")
-                } else {
-                    format!("승인 대기 {pending_count}건 →")
-                };
-                d.child(self.btn_status_pill(
-                    compact,
-                    "inbox",
-                    if uncertain_count > 0 { t.status_danger } else { t.status_warn },
-                    &alert_text,
-                    cx,
-                    |this, _, cx| this.open_approvals(cx),
-                ))
-            })
-            .child(self.btn_primary(compact, "new", "+ 새 세션 만들기", cx, |this, _, cx| this.create_session(cx)))
-            .child(div().text_xs().text_color(t.text_muted).mt_2().child("세션 목록"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_1()
-                    .rounded(px(RADIUS_PILL))
-                    .border_1()
-                    .border_color(t.border_subtle)
-                    .bg(t.surface_strong)
-                    .text_sm()
-                    .text_color(t.text_primary)
-                    .overflow_hidden()
-                    .child(div().flex_1().min_w_0().child(self.session_search_input.clone()))
-                    .when(!self.session_search_input.read(cx).text().is_empty(), |d| {
-                        d.child(
-                            div()
-                                .id("session-search-clear")
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(compact, |el| el.w(px(32.)).h(px(32.)))
-                                .when(!compact, |el| el.p_1())
-                                .rounded_full()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.surface_elevated))
-                                .active(|s| s.opacity(0.72))
-                                .child(lucide_icon(LucideIcon::X, 14.0, t.text_secondary))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.session_search_input.update(cx, |inp, cx| inp.set_text("", window, cx));
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(self.chip(compact, "filter-all", "전체", !busy_only, cx, |this, _, cx| {
-                        let query = this.facade.session_query().to_string();
-                        let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
-                            query,
-                            mode_filter: None,
-                            busy_only: false,
-                        });
-                        cx.notify();
-                    }))
-                    .child(self.chip(compact, "filter-busy", "진행중", busy_only, cx, |this, _, cx| {
-                        let query = this.facade.session_query().to_string();
-                        let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
-                            query,
-                            mode_filter: None,
-                            busy_only: true,
-                        });
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("sessions")
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when(filtered.is_empty(), |d| {
-                        d.child(div().py_2().text_xs().text_color(t.text_muted).child("표시할 세션이 없습니다."))
-                    })
-                    .children(filtered.iter().rev().map(|s| {
-                        let id = s.id;
-                        let active = self.facade.selected_session() == Some(id)
-                            && matches!(self.view, View::Chat | View::Artifacts);
-                        let badge = if s.pending_approvals > 0 {
-                            " · 승인 대기"
-                        } else if s.busy {
-                            " · 실행 중"
-                        } else {
-                            ""
-                        };
-                        let name = session_display_name(s);
-                        let name_for_edit = s.title.clone().unwrap_or_default();
-                        let is_renaming = self.renaming_session == Some(id);
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(RADIUS_INPUT_MD))
-                            .when(active, |d| d.bg(t.surface_strong))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(id.to_string()))
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .truncate()
-                                            .cursor_pointer()
-                                            .child(format!("[{}] {name}{badge}", agent_short_label(s.agent)))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let _ = this.facade.dispatch(AppIntent::SelectSession(id));
-                                                this.view = View::Chat;
-                                                this.open_select = None;
-                                                let _ =
-                                                    this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
-                                                this.show_sessions = false;
-                                                this.auto_follow_bottom = true;
-                                                this.scroll.scroll_to_bottom();
-                                                #[cfg(target_os = "ios")]
-                                                let _ = window;
-                                                #[cfg(not(target_os = "ios"))]
-                                                window.focus(&this.composer.read(cx).focus_handle(cx), cx);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .when(active && !is_renaming, |d| {
-                                        d.child(
-                                            div()
-                                                .id(SharedString::from(format!("rename-btn-{id}")))
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .when(compact, |el| el.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_2())
-                                                .when(!compact, |el| el.px_1())
-                                                .text_xs()
-                                                .text_color(t.text_secondary)
-                                                .cursor_pointer()
-                                                .hover(move |st| st.text_color(t.text_accent))
-                                                .active(|s| s.opacity(0.72))
-                                                .child("이름")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.renaming_session = Some(id);
-                                                    this.rename_input
-                                                        .update(cx, |i, cx| i.set_text(&name_for_edit, window, cx));
-                                                    window.focus(&this.rename_input.read(cx).focus_handle(cx), cx);
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    }),
-                            )
-                            .when(is_renaming, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .min_w_0()
-                                        .child(div().flex_1().min_w_0().child(self.field(&self.rename_input)))
-                                        .child(self.chip(
-                                            compact,
-                                            format!("rename-ok-{id}"),
-                                            "확인",
-                                            true,
-                                            cx,
-                                            |this, _, cx| this.commit_rename_session(cx),
-                                        ))
-                                        .child(self.chip(
-                                            compact,
-                                            format!("rename-cancel-{id}"),
-                                            "취소",
-                                            false,
-                                            cx,
-                                            |this, _, cx| {
-                                                this.renaming_session = None;
-                                                cx.notify();
-                                            },
-                                        )),
-                                )
-                            })
-                    })),
-            )
-            .child(self.btn_secondary(
-                compact,
-                "sidebar-settings-bottom",
-                "내 설정 (화면·프롬프트·알림)",
-                cx,
-                |this, _, cx| this.open_settings(cx),
-            ))
-            .child(self.btn_secondary(
-                compact,
-                "admin",
-                "관리 (기기·계정·스킬·통계)",
-                cx,
-                |this, _, cx| {
-                    let tab = this.admin_tab;
-                    this.open_admin(tab, cx)
-                },
-            ))
-            .child(self.confirm_danger_btn(
-                compact,
-                "stop",
-                "긴급 중지 (모든 작업 취소)",
-                "정말 전체 중지",
-                ConfirmAction::EmergencyStop,
-                cx,
-                |this, _, cx| {
-                    let _ = this.facade.dispatch(AppIntent::EmergencyStop);
-                    this.show_toast("모든 작업에 긴급 중지를 요청했습니다", cx);
-                },
-            ))
-    }
 
     // ------------------------------------------------------------ chat
 
@@ -2017,6 +1935,8 @@ impl ChatApp {
         session_id: SessionId,
         i: usize,
         item: &Item,
+        route: Option<&RouteAttributionWire>,
+        metrics: Option<&TurnMetrics>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2118,6 +2038,8 @@ impl ChatApp {
                     cx,
                 );
                 let retry_prompt = self.last_sent_prompt.clone();
+                let route_badge = route.map(format_route_badge_label);
+                let metrics_label = metrics.and_then(format_turn_metrics_compact);
                 div()
                     .w_full()
                     .min_w_0()
@@ -2127,35 +2049,89 @@ impl ChatApp {
                     .flex_col()
                     .gap_2()
                     .line_height(relative(1.5))
-                    .children(blocks)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(self.copy_button(compact, format!("copy-assistant-{session_id}-{i}"), text_copy, cx))
-                            .when_some(retry_prompt, |d, prompt| {
-                                d.child(
+                    .when_some(route_badge, |d, badge| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("assistant-route-{session_id}-{i}")))
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .child(
                                     div()
-                                        .id(SharedString::from(format!("regen-assistant-{session_id}-{i}")))
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .when(compact, |el| el.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3())
-                                        .when(!compact, |el| el.px_2().py_1())
+                                        .px_2()
+                                        .py_0p5()
                                         .rounded(px(RADIUS_PILL))
                                         .border_1()
                                         .border_color(t.border_subtle)
-                                        .bg(t.surface_elevated)
-                                        .text_xs()
+                                        .bg(t.surface_panel)
+                                        .text_size(px(11.))
                                         .text_color(t.text_secondary)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.border_color(t.border_focus).text_color(t.text_accent))
-                                        .active(|s| s.opacity(0.72))
-                                        .child("다시 생성")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.send_prompt_text(prompt.clone(), cx);
-                                        })),
+                                        .child(badge),
+                                ),
+                        )
+                    })
+                    .children(blocks)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(self.copy_button(
+                                        compact,
+                                        format!("copy-assistant-{session_id}-{i}"),
+                                        text_copy,
+                                        cx,
+                                    ))
+                                    .when_some(retry_prompt, |d, prompt| {
+                                        d.child(
+                                            div()
+                                                .id(SharedString::from(format!("regen-assistant-{session_id}-{i}")))
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .when(compact, |el| el.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3())
+                                                .when(!compact, |el| el.px_2().py_1())
+                                                .rounded(px(RADIUS_PILL))
+                                                .border_1()
+                                                .border_color(t.border_subtle)
+                                                .bg(t.surface_elevated)
+                                                .text_xs()
+                                                .text_color(t.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.border_color(t.border_focus).text_color(t.text_accent)
+                                                })
+                                                .active(|s| s.opacity(0.72))
+                                                .child("다시 생성")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.send_prompt_text(prompt.clone(), cx);
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .when_some(metrics_label, |d, label| {
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("assistant-metrics-{session_id}-{i}")))
+                                        .flex_none()
+                                        .min_w_0()
+                                        .text_size(px(11.))
+                                        .text_color(t.text_muted)
+                                        .child(label),
                                 )
                             }),
                     )
@@ -2463,6 +2439,193 @@ impl ChatApp {
                     }
                 }
             }
+            Item::WorkflowPlan { plan_id, title, steps, requires_confirmation, resolution } => {
+                let status_dot = match resolution {
+                    Some(true) => t.status_ok,
+                    Some(false) => t.text_muted,
+                    None if *requires_confirmation => t.status_info,
+                    None => t.status_ok,
+                };
+                let mut card = div()
+                    .id(SharedString::from(format!("workflow-plan-{session_id}-{i}")))
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(RADIUS_CARD_LG))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .bg(t.surface_elevated)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().size_2().flex_none().rounded_full().bg(status_dot))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(t.surface_strong)
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child("작업 계획표"),
+                            )
+                            .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
+                            .child(div().text_xs().text_color(t.text_muted).child(format!("총 {}단계", steps.len()))),
+                    )
+                    .children(steps.iter().map(|step| {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_2()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .bg(t.surface_panel)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .font_family(MONO)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(step.id.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(t.surface_strong)
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .child(format!("Wave {}", step.parallel_group)),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .child(format!("{} · {} · {}", step.role_label, step.tier, step.model)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(t.text_primary)
+                                    .child(step.summary.clone()),
+                            )
+                            .when(!step.depends_on.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(t.text_muted)
+                                        .child(format!("선행 단계: {}", step.depends_on.join(", "))),
+                                )
+                            })
+                    }));
+                card = match resolution {
+                    Some(true) => card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(t.status_ok)
+                            .child(div().size_2().flex_none().rounded_full().bg(t.status_ok))
+                            .child("승인되어 실행됨"),
+                    ),
+                    Some(false) => card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child(div().size_2().flex_none().rounded_full().bg(t.text_muted))
+                            .child("취소됨"),
+                    ),
+                    None if *requires_confirmation && !connected => card.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .bg(t.surface_panel)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(t.text_primary)
+                            .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
+                            .child("오프라인 상태에서는 계획을 실행할 수 없습니다 (재연결 대기 중)"),
+                    ),
+                    None if *requires_confirmation => {
+                        let pid_ok = plan_id.clone();
+                        let pid_no = plan_id.clone();
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .min_w_0()
+                                .child(self.btn_primary(
+                                    compact,
+                                    format!("plan-approve-{i}"),
+                                    "실행",
+                                    cx,
+                                    move |this, _, cx| {
+                                        let _ = this.facade.dispatch(AppIntent::RespondWorkflowPlan {
+                                            plan_id: pid_ok.clone(),
+                                            approve: true,
+                                        });
+                                        this.show_toast("작업 계획 실행을 승인했습니다", cx);
+                                    },
+                                ))
+                                .child(self.btn_secondary(
+                                    compact,
+                                    format!("plan-cancel-{i}"),
+                                    "취소",
+                                    cx,
+                                    move |this, _, cx| {
+                                        let _ = this.facade.dispatch(AppIntent::RespondWorkflowPlan {
+                                            plan_id: pid_no.clone(),
+                                            approve: false,
+                                        });
+                                        this.show_toast("작업 계획을 취소했습니다", cx);
+                                    },
+                                )),
+                        )
+                    }
+                    None => card.child(div().text_xs().text_color(t.text_muted).child("자동 실행 계획")),
+                };
+                card.into_any_element()
+            }
         }
     }
 
@@ -2487,7 +2650,7 @@ impl ChatApp {
                 "{} · {}{} · ${:.3}",
                 session_display_name(&s.summary),
                 agent_display_label(s.summary.agent),
-                s.summary.model.as_ref().map(|m| format!(" ({m})")).unwrap_or_default(),
+                s.summary.model.as_ref().map(|m| format!(" ({})", model_display_label(Some(m)))).unwrap_or_default(),
                 s.summary.cost_usd
             ),
             (_, None) if compact => "세션을 선택하거나 만드세요".into(),
@@ -2549,17 +2712,6 @@ impl ChatApp {
                         } else {
                             t.status_warn
                         }))
-                        .child(self.btn_secondary(
-                            compact,
-                            "menu",
-                            "목록",
-                            cx,
-                            |this, _, cx| {
-                                this.show_sessions = true;
-                                this.open_select = None;
-                                cx.notify();
-                            },
-                        ))
                     })
                     .child(
                         div()
@@ -2571,7 +2723,8 @@ impl ChatApp {
                             .font_weight(FontWeight::MEDIUM)
                             .when(compact, |d| {
                                 d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_sessions = true;
+                                    this.aside_open = true;
+                                    this.open_select = None;
                                     cx.notify();
                                 }))
                             })
@@ -2668,66 +2821,130 @@ impl ChatApp {
                         )),
                 )
                 .when(show_picker, |d| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .mt_1()
-                            .child(
-                                self.select_dropdown(
-                                    compact,
-                                    "header-model",
-                                    &format!("{} 모델", agent_display_label(session_agent)),
-                                    &model_display_label(session_model),
-                                    models_for_agent(session_agent)
-                                        .iter()
-                                        .map(|&(label, m)| (label.to_string(), session_model == m, (label, m)))
-                                        .collect(),
-                                    cx,
-                                    |this, (label, m), window, cx| {
-                                        let val = m.unwrap_or("");
-                                        this.model_input.update(cx, |input, cx| {
-                                            input.set_text(val, window, cx);
-                                        });
-                                        let model = m.map(String::from);
-                                        let _ = this.facade.dispatch(AppIntent::SetModel { model });
-                                        this.show_toast(format!("모델 변경: {label}"), cx);
-                                    },
-                                ),
+                    let loaded_providers = self.facade.admin_panel().providers.as_ref().map(|list| list.to_vec());
+                    let header_picker_dropdown: AnyElement = if let Some(all_providers) = loaded_providers {
+                        let connected_list = selectable_providers(&all_providers);
+                        if connected_list.is_empty() {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(RADIUS_INPUT_MD))
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .bg(t.surface_panel)
+                                .text_xs()
+                                .text_color(t.text_muted)
+                                .child("연결된 AI 플랫폼이 없습니다 (관리 > 프로바이더 확인)")
+                                .into_any_element()
+                        } else {
+                            let active_pid = session.and_then(|s| s.summary.profile_id.as_deref());
+                            let current_pid = active_pid.map(str::to_string).unwrap_or_else(|| {
+                                match session_agent {
+                                    AgentKind::Claude | AgentKind::Mock => "claude-cli",
+                                    AgentKind::Agy => "agy-cli",
+                                    AgentKind::Codex => "codex-cli",
+                                }
+                                .to_string()
+                            });
+                            type ProviderModelChoice = (String, AgentKind, String, String);
+                            let mut options: Vec<(String, bool, ProviderModelChoice)> = Vec::new();
+                            for p in connected_list {
+                                let pname = provider_display_name(p).to_string();
+                                let agent = provider_agent_kind(p);
+                                for m in provider_model_options(p) {
+                                    if m.verification == "failed" {
+                                        continue;
+                                    }
+                                    let is_selected = current_pid == p.id
+                                        && ((is_auto_model(&m.model_id) && session_model.is_some_and(is_auto_model))
+                                            || session_model == Some(m.model_id.as_str()));
+                                    let label = format!("{pname} · {}", m.label);
+                                    options.push((label, is_selected, (p.id.clone(), agent, m.model_id, m.label)));
+                                }
+                            }
+                            let cur_pid_for_cb = current_pid.clone();
+                            self.select_dropdown(
+                                compact,
+                                "header-model",
+                                "연결 AI · 모델",
+                                &model_display_label(session_model),
+                                options,
+                                cx,
+                                move |this, (profile_id, agent, model_id, label), window, cx| {
+                                    let opt_model = (!model_id.is_empty()).then_some(model_id.clone());
+                                    this.draft_agent = agent;
+                                    this.draft_model = opt_model.clone();
+                                    let mut prefs = this.facade.user_preferences().clone();
+                                    prefs.default_agent = agent;
+                                    prefs.default_model = opt_model.clone();
+                                    let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(prefs));
+                                    this.model_input.update(cx, |input, cx| {
+                                        input.set_text(opt_model.as_deref().unwrap_or(""), window, cx);
+                                    });
+                                    if cur_pid_for_cb == profile_id {
+                                        let _ = this.facade.dispatch(AppIntent::SetModel { model: opt_model });
+                                    } else {
+                                        let _ = this
+                                            .facade
+                                            .dispatch(AppIntent::SwitchProvider { profile_id, model: opt_model });
+                                    }
+                                    this.show_toast(format!("모델 변경: {label}"), cx);
+                                },
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .px_3()
-                                            .py_1()
-                                            .rounded(px(RADIUS_INPUT_MD))
-                                            .border_1()
-                                            .border_color(t.border_strong)
-                                            .bg(t.surface_panel)
-                                            .text_color(t.text_primary)
-                                            .child(self.model_input.clone()),
-                                    )
-                                    .child(self.btn_primary(
-                                        compact,
-                                        "save-model",
-                                        "저장",
-                                        cx,
-                                        move |this, _, cx| {
-                                            this.apply_custom_session_model(cx);
-                                        },
-                                    )),
-                            ),
+                        }
+                    } else {
+                        self.select_dropdown(
+                            compact,
+                            "header-model",
+                            &format!("{} 모델", agent_display_label(session_agent)),
+                            &model_display_label(session_model),
+                            models_for_agent(session_agent)
+                                .iter()
+                                .map(|&(label, m)| {
+                                    let active = session_model == m
+                                        || (m.is_some_and(is_auto_model) && session_model.is_some_and(is_auto_model));
+                                    (label.to_string(), active, (label, m))
+                                })
+                                .collect(),
+                            cx,
+                            |this, (label, m), window, cx| {
+                                let val = m.unwrap_or("");
+                                this.model_input.update(cx, |input, cx| {
+                                    input.set_text(val, window, cx);
+                                });
+                                let model = m.map(String::from);
+                                let _ = this.facade.dispatch(AppIntent::SetModel { model });
+                                this.show_toast(format!("모델 변경: {label}"), cx);
+                            },
+                        )
+                    };
+                    d.child(
+                        div().w_full().min_w_0().flex().flex_col().gap_2().mt_1().child(header_picker_dropdown).child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .items_center()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(px(RADIUS_INPUT_MD))
+                                        .border_1()
+                                        .border_color(t.border_strong)
+                                        .bg(t.surface_panel)
+                                        .text_color(t.text_primary)
+                                        .child(self.model_input.clone()),
+                                )
+                                .child(self.btn_primary(compact, "save-model", "저장", cx, move |this, _, cx| {
+                                    this.apply_custom_session_model(cx);
+                                })),
+                        ),
                     )
                 })
             })
@@ -2774,7 +2991,12 @@ impl ChatApp {
                 s.items
                     .iter()
                     .enumerate()
-                    .map(|(i, it)| self.item(compact, connected, sid, base_idx + i, it, window, cx))
+                    .map(|(i, it)| {
+                        let abs_idx = base_idx + i;
+                        let route = s.assistant_routes.get(&abs_idx);
+                        let metrics = s.assistant_metrics.get(&abs_idx);
+                        self.item(compact, connected, sid, abs_idx, it, route, metrics, window, cx)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -2892,21 +3114,50 @@ impl ChatApp {
                         } else {
                             format!("{agent_name} 계속 생성 중…")
                         };
+                        let active_work = session.map(format_active_work_status);
                         d.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .max_w(px(760.))
                                 .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_sm()
-                                .text_color(t.text_secondary)
+                                .flex_col()
+                                .gap_1()
                                 .child(
-                                    div().size_2().flex_none().rounded_full().bg(t.status_info).with_animation(
-                                        "thinking-dot-pulse",
-                                        motion::thinking_pulse(),
-                                        |el, opacity| el.opacity(opacity),
-                                    ),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .text_color(t.text_secondary)
+                                        .child(
+                                            div().size_2().flex_none().rounded_full().bg(t.status_info).with_animation(
+                                                "thinking-dot-pulse",
+                                                motion::thinking_pulse(),
+                                                |el, opacity| el.opacity(opacity),
+                                            ),
+                                        )
+                                        .child(div().min_w_0().child(status_text)),
                                 )
-                                .child(status_text),
+                                .when_some(active_work, |col, (model_info, activity_info)| {
+                                    col.child(
+                                        div()
+                                            .id("active-work-status")
+                                            .w_full()
+                                            .min_w_0()
+                                            .pl_4()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_size(px(11.))
+                                            .text_color(t.text_muted)
+                                            .child(div().min_w_0().text_color(t.text_secondary).child(model_info))
+                                            .child(div().flex_none().text_color(t.text_muted).child("·"))
+                                            .child(div().min_w_0().child(activity_info)),
+                                    )
+                                }),
                         )
                     }),
             )
@@ -2959,27 +3210,25 @@ impl ChatApp {
         let selected_sid = self.facade.selected_session();
         let active_session = self.facade.active_session();
         let active_agent = active_session.map(|s| s.agent).unwrap_or(self.draft_agent);
-        let active_profile_id = active_session.map(|s| {
-            s.profile_id.clone().unwrap_or_else(|| {
-                match s.agent {
-                    AgentKind::Claude | AgentKind::Mock => "claude-cli",
-                    AgentKind::Agy => "agy-cli",
-                    AgentKind::Codex => "codex-cli",
-                }
-                .to_string()
-            })
+        let active_profile_id = active_session.and_then(|s| s.profile_id.clone()).unwrap_or_else(|| {
+            match active_agent {
+                AgentKind::Claude | AgentKind::Mock => "claude-cli",
+                AgentKind::Agy => "agy-cli",
+                AgentKind::Codex => "codex-cli",
+            }
+            .to_string()
         });
         let active_model = match active_session {
             Some(s) => s.model.as_deref(),
             None => self.draft_model.as_deref().or_else(|| self.facade.user_preferences().default_model.as_deref()),
         };
         let active_model_label = model_display_label(active_model);
-        let registry_providers: Vec<ProviderStatusWire> =
-            self.facade.admin_panel().providers.as_ref().map(|list| list.to_vec()).unwrap_or_default();
-        let active_provider_short = active_profile_id
+        let loaded_providers: Option<Vec<ProviderStatusWire>> =
+            self.facade.admin_panel().providers.as_ref().map(|list| list.to_vec());
+        let active_provider_short = loaded_providers
             .as_deref()
-            .and_then(|pid| registry_providers.iter().find(|p| p.id == pid))
-            .map(|p| if p.display_name.is_empty() { p.id.clone() } else { p.display_name.clone() })
+            .and_then(|list| list.iter().find(|p| p.id == active_profile_id))
+            .map(|p| provider_display_name(p).to_string())
             .unwrap_or_else(|| agent_short_label(active_agent).to_string());
         let selector_badge_label = format!("{active_provider_short} · {active_model_label}");
 
@@ -3053,134 +3302,123 @@ impl ChatApp {
         let composer_model_open = self.open_select == Some("composer-model");
         let model_menu = composer_model_open.then(|| {
             let selected_agent = self.draft_agent;
-            let provider_groups: Vec<AnyElement> = if !registry_providers.is_empty() {
-                registry_providers
-                    .iter()
-                    .enumerate()
-                    .map(|(p_idx, p)| {
-                        let display_name =
-                            if p.display_name.is_empty() { p.id.clone() } else { p.display_name.clone() };
-                        let header_text = if p.gate_ready {
-                            format!("{display_name} · {}", p.billing)
-                        } else {
-                            format!("{display_name} · 격리 검증 대기 (POL-AUTH-04)")
-                        };
-                        let mapped_agent = if p.id == "agy-cli" || p.provider == "antigravity" {
-                            AgentKind::Agy
-                        } else if p.id == "codex-cli" || p.provider == "openai" {
-                            AgentKind::Codex
-                        } else {
-                            AgentKind::Claude
-                        };
-                        let models: Vec<ProviderModelWire> = if p.models.is_empty() {
-                            vec![ProviderModelWire {
-                                model_id: p.default_model.clone(),
-                                label: if p.default_model.is_empty() {
-                                    "기본".to_string()
-                                } else {
-                                    p.default_model.clone()
-                                },
-                                verification: "candidate".to_string(),
-                                failure_reason: None,
-                            }]
-                        } else {
-                            p.models.clone()
-                        };
+            let provider_groups: Vec<AnyElement> = if let Some(all_providers) = &loaded_providers {
+                let connected_providers = selectable_providers(all_providers);
+                if connected_providers.is_empty() {
+                    vec![
                         div()
-                            .flex_shrink_0()
+                            .id("composer-no-connected-providers")
                             .w_full()
                             .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .pt_1()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if p.gate_ready { t.text_muted } else { t.text_warn })
-                                    .child(header_text),
-                            )
-                            .children(models.into_iter().enumerate().map(|(m_idx, m)| {
-                                let is_failed = m.verification == "failed";
-                                let is_blocked = !p.gate_ready || is_failed;
-                                let row_label = if is_failed {
-                                    format!("{} (검증 실패)", m.label)
-                                } else if !p.gate_ready {
-                                    format!("{} (차단됨)", m.label)
-                                } else {
-                                    m.label.clone()
-                                };
-                                let is_selected = active_profile_id.as_deref() == Some(p.id.as_str())
-                                    && active_model == Some(m.model_id.as_str());
-                                let profile_id = p.id.clone();
-                                let profile_name = display_name.clone();
-                                let gate_ready = p.gate_ready;
-                                let gate_reason = p.gate_reason.clone();
-                                let model_id = m.model_id.clone();
-                                let model_label = m.label.clone();
-                                let failure_reason = m.failure_reason.clone();
-                                let current_profile_id = active_profile_id.clone();
-                                self.select_option(
-                                    compact,
-                                    format!("composer-provider-{p_idx}-{m_idx}"),
-                                    &row_label,
-                                    is_selected,
-                                    cx,
-                                    move |this, window, cx| {
-                                        if is_blocked {
-                                            let msg = if !gate_ready {
-                                                format!(
-                                                    "{profile_name}은(는) 격리 검증 대기 상태입니다 ({})",
-                                                    gate_reason.as_deref().unwrap_or("POL-AUTH-04")
-                                                )
-                                            } else {
-                                                format!(
-                                                    "{model_label} 모델 검증 실패: {}",
-                                                    failure_reason.as_deref().unwrap_or("실패 상태")
-                                                )
-                                            };
-                                            this.show_toast(msg, cx);
-                                            return;
-                                        }
-                                        let opt_model = (!model_id.is_empty()).then_some(model_id.clone());
-                                        this.draft_agent = mapped_agent;
-                                        this.draft_model = opt_model.clone();
-                                        let mut prefs = this.facade.user_preferences().clone();
-                                        prefs.default_agent = mapped_agent;
-                                        prefs.default_model = opt_model.clone();
-                                        let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(prefs));
-                                        this.model_input.update(cx, |inp, cx| {
-                                            inp.set_text(opt_model.as_deref().unwrap_or(""), window, cx)
-                                        });
-                                        this.open_select = None;
-                                        if selected_sid.is_some() {
-                                            if current_profile_id.as_deref() == Some(profile_id.as_str()) {
-                                                let _ = this.facade.dispatch(AppIntent::SetModel { model: opt_model });
-                                                this.show_toast(
-                                                    format!("{profile_name} · {model_label} (다음 턴부터 적용)"),
-                                                    cx,
-                                                );
-                                            } else {
-                                                let _ = this.facade.dispatch(AppIntent::SwitchProvider {
-                                                    profile_id: profile_id.clone(),
-                                                    model: opt_model,
-                                                });
-                                                this.show_toast(
-                                                    format!("{profile_name} · {model_label} 전환 요청됨"),
-                                                    cx,
-                                                );
-                                            }
-                                        } else {
-                                            this.show_toast(format!("{profile_name} · {model_label}"), cx);
-                                        }
-                                    },
+                            .px_3()
+                            .py_2()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child("연결된 AI 플랫폼이 없습니다 (관리 > 프로바이더 확인)")
+                            .into_any_element(),
+                    ]
+                } else {
+                    connected_providers
+                        .into_iter()
+                        .enumerate()
+                        .map(|(p_idx, p)| {
+                            let display_name = provider_display_name(p).to_string();
+                            let header_text = format!("{display_name} · {}", p.billing);
+                            let mapped_agent = provider_agent_kind(p);
+                            let models = provider_model_options(p);
+                            div()
+                                .flex_shrink_0()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .pt_1()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_muted)
+                                        .child(header_text),
                                 )
-                            }))
-                            .into_any_element()
-                    })
-                    .collect()
+                                .children(models.into_iter().enumerate().map(|(m_idx, m)| {
+                                    let is_failed = m.verification == "failed";
+                                    let row_label = if is_failed {
+                                        format!("{} (검증 실패)", m.label)
+                                    } else {
+                                        m.label.clone()
+                                    };
+                                    let is_selected = active_profile_id == p.id
+                                        && ((is_auto_model(&m.model_id) && active_model.is_some_and(is_auto_model))
+                                            || active_model == Some(m.model_id.as_str()));
+                                    let profile_id = p.id.clone();
+                                    let profile_name = display_name.clone();
+                                    let model_id = m.model_id.clone();
+                                    let model_label = m.label.clone();
+                                    let failure_reason = m.failure_reason.clone();
+                                    let current_profile_id = active_profile_id.clone();
+                                    self.select_option(
+                                        compact,
+                                        format!("composer-provider-{p_idx}-{m_idx}"),
+                                        &row_label,
+                                        is_selected,
+                                        cx,
+                                        move |this, window, cx| {
+                                            if is_failed {
+                                                this.show_toast(
+                                                    format!(
+                                                        "{model_label} 모델 검증 실패: {}",
+                                                        failure_reason.as_deref().unwrap_or("실패 상태")
+                                                    ),
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            let opt_model = (!model_id.is_empty()).then_some(model_id.clone());
+                                            let badge_label = if is_auto_model(&model_id) {
+                                                "Auto".to_string()
+                                            } else {
+                                                model_label.clone()
+                                            };
+                                            this.draft_agent = mapped_agent;
+                                            this.draft_model = opt_model.clone();
+                                            let mut prefs = this.facade.user_preferences().clone();
+                                            prefs.default_agent = mapped_agent;
+                                            prefs.default_model = opt_model.clone();
+                                            let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(prefs));
+                                            this.model_input.update(cx, |inp, cx| {
+                                                inp.set_text(opt_model.as_deref().unwrap_or(""), window, cx)
+                                            });
+                                            this.open_select = None;
+                                            if selected_sid.is_some() {
+                                                if current_profile_id == profile_id {
+                                                    let _ =
+                                                        this.facade.dispatch(AppIntent::SetModel { model: opt_model });
+                                                    this.show_toast(
+                                                        format!("{profile_name} · {badge_label} (다음 턴부터 적용)"),
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    let _ = this.facade.dispatch(AppIntent::SwitchProvider {
+                                                        profile_id: profile_id.clone(),
+                                                        model: opt_model,
+                                                    });
+                                                    this.show_toast(
+                                                        format!("{profile_name} · {badge_label} 전환 요청됨"),
+                                                        cx,
+                                                    );
+                                                }
+                                            } else {
+                                                this.show_toast(format!("{profile_name} · {badge_label}"), cx);
+                                            }
+                                        },
+                                    )
+                                }))
+                                .into_any_element()
+                        })
+                        .collect()
+                }
             } else {
                 UI_AGENTS
                     .iter()
@@ -3210,7 +3448,9 @@ impl ChatApp {
                             )
                             .children(presets.iter().enumerate().map(|(m_idx, &(label, val))| {
                                 let is_selected = selected_agent == agent
-                                    && (active_model == val || (val.is_none() && active_model.is_none()));
+                                    && (active_model == val
+                                        || (val.is_none() && active_model.is_none())
+                                        || (val.is_some_and(is_auto_model) && active_model.is_some_and(is_auto_model)));
                                 self.select_option(
                                     compact,
                                     format!("composer-model-{a_idx}-{m_idx}"),
@@ -3227,21 +3467,22 @@ impl ChatApp {
                                         this.model_input
                                             .update(cx, |inp, cx| inp.set_text(val.unwrap_or(""), window, cx));
                                         this.open_select = None;
+                                        let toast_label = if val.is_some_and(is_auto_model) { "Auto" } else { label };
                                         if selected_sid.is_some() {
                                             if active_agent == agent {
                                                 let _ = this
                                                     .facade
                                                     .dispatch(AppIntent::SetModel { model: val.map(str::to_string) });
-                                                this.show_toast(format!("{short} · {label}"), cx);
+                                                this.show_toast(format!("{short} · {toast_label}"), cx);
                                             } else {
                                                 let _ = this.facade.dispatch(AppIntent::SwitchProvider {
                                                     profile_id: fallback_profile_id.to_string(),
                                                     model: val.map(str::to_string),
                                                 });
-                                                this.show_toast(format!("{short} · {label} 전환 요청됨"), cx);
+                                                this.show_toast(format!("{short} · {toast_label} 전환 요청됨"), cx);
                                             }
                                         } else {
-                                            this.show_toast(format!("{short} · {label}"), cx);
+                                            this.show_toast(format!("{short} · {toast_label}"), cx);
                                         }
                                     },
                                 )
@@ -3324,7 +3565,6 @@ impl ChatApp {
         let is_dark = self.theme.is_dark;
         let show_native_composer = self.view == View::Chat
             && !self.aside_open
-            && !self.show_sessions
             && self.open_select.is_none()
             && !self.show_favorites_tray
             && self.facade.has_transport();
@@ -3631,7 +3871,6 @@ impl ChatApp {
                         let _ = this.facade.dispatch(AppIntent::SelectSession(id));
                         this.view = View::Chat;
                         let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
-                        this.show_sessions = false;
                         this.scroll.scroll_to_bottom();
                         cx.notify();
                     }))
@@ -4555,6 +4794,238 @@ impl ChatApp {
                     )),
             );
 
+        // 2-1. Auto 모델 라우팅 설정 (`ORCH-09`, `ORCH-10`)
+        let routing_card = {
+            let routing_base = prefs.routing_preferences();
+            let routing_for_plan = routing_base.clone();
+            let routing_for_cross = routing_base.clone();
+            let connected_providers: Vec<(String, String)> = self
+                .facade
+                .connected_providers()
+                .into_iter()
+                .map(|p| (p.id.clone(), provider_display_name(p).to_string()))
+                .collect();
+            let priority_snapshot = routing_base.cross_platform_priority.clone();
+            let priority_len = priority_snapshot.len();
+            let priority_rows: Vec<AnyElement> = if prefs.cross_platform_fallback {
+                let mut rows: Vec<AnyElement> = Vec::new();
+                for (rank, pid) in priority_snapshot.iter().enumerate() {
+                    let pname = connected_providers
+                        .iter()
+                        .find(|(id, _)| id == pid)
+                        .map(|(_, name)| name.clone())
+                        .unwrap_or_else(|| pid.clone());
+                    let r_remove = routing_base.clone();
+                    let r_up = routing_base.clone();
+                    let r_down = routing_base.clone();
+                    let pid_remove = pid.clone();
+                    let pid_up = pid.clone();
+                    let pid_down = pid.clone();
+                    rows.push(
+                        div()
+                            .id(SharedString::from(format!("fallback-priority-row-{rank}")))
+                            .w_full()
+                            .min_w_0()
+                            .p_2()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .bg(t.surface_panel)
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(t.surface_strong)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_accent)
+                                    .child(format!("#{}", rank + 1)),
+                            )
+                            .child(div().flex_1().min_w_0().text_sm().text_color(t.text_primary).child(pname))
+                            .when(rank > 0, |row| {
+                                row.child(self.btn_secondary(
+                                    compact,
+                                    format!("fallback-up-{rank}"),
+                                    "위로",
+                                    cx,
+                                    move |this, _, cx| {
+                                        let mut next = r_up.clone();
+                                        next.cross_platform_priority =
+                                            reorder_fallback_priority(&next.cross_platform_priority, &pid_up, true);
+                                        let _ = this
+                                            .facade
+                                            .dispatch(AppIntent::UpdateRoutingPreferences { preferences: next });
+                                        cx.notify();
+                                    },
+                                ))
+                            })
+                            .when(rank + 1 < priority_len, |row| {
+                                row.child(self.btn_secondary(
+                                    compact,
+                                    format!("fallback-down-{rank}"),
+                                    "아래로",
+                                    cx,
+                                    move |this, _, cx| {
+                                        let mut next = r_down.clone();
+                                        next.cross_platform_priority =
+                                            reorder_fallback_priority(&next.cross_platform_priority, &pid_down, false);
+                                        let _ = this
+                                            .facade
+                                            .dispatch(AppIntent::UpdateRoutingPreferences { preferences: next });
+                                        cx.notify();
+                                    },
+                                ))
+                            })
+                            .child(self.chip(
+                                compact,
+                                format!("fallback-remove-{rank}"),
+                                "제외",
+                                true,
+                                cx,
+                                move |this, _, cx| {
+                                    let mut next = r_remove.clone();
+                                    next.cross_platform_priority =
+                                        toggle_fallback_priority(&next.cross_platform_priority, &pid_remove);
+                                    let _ =
+                                        this.facade.dispatch(AppIntent::UpdateRoutingPreferences { preferences: next });
+                                    cx.notify();
+                                },
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                for (c_idx, (cid, cname)) in connected_providers.iter().enumerate() {
+                    if priority_snapshot.iter().any(|p| p == cid) {
+                        continue;
+                    }
+                    let r_add = routing_base.clone();
+                    let cid_add = cid.clone();
+                    rows.push(
+                        div()
+                            .id(SharedString::from(format!("fallback-candidate-row-{c_idx}")))
+                            .w_full()
+                            .min_w_0()
+                            .p_2()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .bg(t.surface_elevated)
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().text_sm().text_color(t.text_secondary).child(cname.clone()))
+                            .child(self.chip(
+                                compact,
+                                format!("fallback-add-{c_idx}"),
+                                "허용 추가",
+                                false,
+                                cx,
+                                move |this, _, cx| {
+                                    let mut next = r_add.clone();
+                                    next.cross_platform_priority =
+                                        toggle_fallback_priority(&next.cross_platform_priority, &cid_add);
+                                    let _ =
+                                        this.facade.dispatch(AppIntent::UpdateRoutingPreferences { preferences: next });
+                                    cx.notify();
+                                },
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                if rows.is_empty() {
+                    rows.push(
+                        div()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child("연결 및 게이트 검증을 통과한 AI 플랫폼이 없습니다 (관리 > 프로바이더 확인)")
+                            .into_any_element(),
+                    );
+                }
+                rows
+            } else {
+                Vec::new()
+            };
+
+            card_box()
+                .id("settings-routing-card")
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Auto 모델 라우팅 설정"))
+                .child(div().w_full().min_w_0().flex().flex_wrap().items_center().gap_2().child(self.chip(
+                    compact,
+                    "pref-complex-plan-confirm",
+                    if prefs.complex_plan_confirm {
+                        "복합 작업 실행 전 계획표 확인: 켜짐"
+                    } else {
+                        "복합 작업 실행 전 계획표 확인: 꺼짐"
+                    },
+                    prefs.complex_plan_confirm,
+                    cx,
+                    move |this, _, cx| {
+                        let mut next = routing_for_plan.clone();
+                        next.complex_plan_confirm = !next.complex_plan_confirm;
+                        let _ = this.facade.dispatch(AppIntent::UpdateRoutingPreferences { preferences: next });
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(t.text_muted)
+                        .child("복합 요청 시 단계·역할·모델 계획표를 먼저 표시하고 실행 승인을 받습니다 (기본 켜짐)."),
+                )
+                .child(div().w_full().min_w_0().flex().flex_wrap().items_center().gap_2().child(self.chip(
+                    compact,
+                    "pref-cross-platform-fallback",
+                    if prefs.cross_platform_fallback {
+                        "플랫폼 소진 시 교차 AI 자동 폴백 (Opt-in): 켜짐"
+                    } else {
+                        "플랫폼 소진 시 교차 AI 자동 폴백 (Opt-in): 꺼짐"
+                    },
+                    prefs.cross_platform_fallback,
+                    cx,
+                    move |this, _, cx| {
+                        let mut next = routing_for_cross.clone();
+                        next.cross_platform_fallback = !next.cross_platform_fallback;
+                        let _ = this.facade.dispatch(AppIntent::UpdateRoutingPreferences { preferences: next });
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(if prefs.cross_platform_fallback { t.text_warn } else { t.text_muted })
+                        .child(
+                            "기본 꺼짐 · 켠 경우에만 선택한 우선순위의 다른 승인·연결 AI로 맥락을 이어받아 전환합니다",
+                        ),
+                )
+                .when(prefs.cross_platform_fallback, |card| {
+                    card.child(
+                        div()
+                            .id("cross-platform-priority-list")
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_secondary)
+                                    .child("교차 폴백 허용 플랫폼 우선순위"),
+                            )
+                            .children(priority_rows),
+                    )
+                })
+        };
+
         // 3. 내 저장 프롬프트 (`PromptFavorite`) 관리
         let favorites_card = card_box()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("3. 내 저장 프롬프트 (PromptFavorite) 관리"))
@@ -4777,16 +5248,24 @@ impl ChatApp {
                 .iter()
                 .map(|acc| {
                     div()
+                        .id(SharedString::from(format!("settings-account-row-{}", acc.id)))
+                        .w_full()
+                        .min_w_0()
                         .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .py_1()
+                        .flex_col()
+                        .gap_0p5()
+                        .py_1p5()
                         .border_b_1()
                         .border_color(t.border_subtle)
-                        .min_w_0()
-                        .child(div().font_weight(FontWeight::MEDIUM).child(format!("{} · {}", acc.service, acc.alias)))
-                        .child(div().text_xs().text_color(t.text_muted).truncate().child(format!(
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!("{} · {}", acc.service, acc.alias)),
+                        )
+                        .child(div().w_full().min_w_0().text_xs().text_color(t.text_muted).child(format!(
                             "용도: {} · 허용 Origin: {}",
                             acc.purpose,
                             acc.allowed_origins.join(", ")
@@ -4803,33 +5282,44 @@ impl ChatApp {
             ],
         };
 
-        let connection_card =
-            card_box()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("5. 연결 · 허용 계정 요약 (읽기 전용)"))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_sm()
-                        .child(div().size_2().flex_none().rounded_full().bg(if overview.connected {
-                            t.status_ok
-                        } else {
-                            t.status_warn
-                        }))
-                        .child(format!("연결 상태: {conn_label}")),
-                )
-                .child(div().text_xs().text_color(t.text_secondary).child(format!("현재 실행 권한: {role_summary}")))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .mt_1()
-                        .child(div().flex_1().min_w_0().text_xs().text_color(t.text_muted).child(
-                            "허용 계정 별칭 (비밀번호는 Mac Host vault.enc에만 보관되며 단말에 노출되지 않습니다)",
-                        ))
-                        .child(self.btn_secondary(
+        let connection_card = card_box()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("5. 연결 · 허용 계정 요약 (읽기 전용)"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().size_2().flex_none().rounded_full().bg(if overview.connected {
+                        t.status_ok
+                    } else {
+                        t.status_warn
+                    }))
+                    .child(format!("연결 상태: {conn_label}")),
+            )
+            .child(div().text_xs().text_color(t.text_secondary).child(format!("현재 실행 권한: {role_summary}")))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .when(compact, |d| d.flex_col().items_stretch())
+                    .when(!compact, |d| d.items_center())
+                    .gap_2()
+                    .mt_1()
+                    .child(
+                        div()
+                            .when(compact, |d| d.w_full())
+                            .when(!compact, |d| d.flex_1())
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child(
+                                "허용 계정 별칭 (비밀번호는 Mac Host vault.enc에만 보관되며 단말에 노출되지 않습니다)",
+                            ),
+                    )
+                    .child(
+                        self.btn_secondary(
                             compact,
                             "refresh-settings-accounts",
                             "계정 새로고침",
@@ -4837,9 +5327,11 @@ impl ChatApp {
                             |this, _, _| {
                                 let _ = this.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Accounts));
                             },
-                        )),
-                )
-                .children(accounts_list);
+                        )
+                        .when(compact, |b| b.w_full()),
+                    ),
+            )
+            .children(accounts_list);
 
         div()
             .id("settings")
@@ -4877,6 +5369,7 @@ impl ChatApp {
             .child(session_create_card)
             .child(appearance_card)
             .child(execution_card)
+            .child(routing_card)
             .child(favorites_card)
             .child(cellular_card)
             .child(connection_card)
@@ -5318,22 +5811,145 @@ impl ChatApp {
     fn providers_view(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let a = self.facade.admin_panel();
+        let loading = a.providers_loading;
         let rows: Vec<AnyElement> = match a.providers {
             Some(list) if !list.is_empty() => list
                 .iter()
-                .map(|p| {
-                    let dot = if p.gate_ready { t.status_ok } else { t.status_warn };
+                .enumerate()
+                .map(|(p_idx, p)| {
+                    let display_name = provider_display_name(p).to_string();
+                    let conn_dot = if p.connected { t.status_ok } else { t.text_muted };
+                    let conn_label = if p.connected { "연결됨" } else { "미연결" };
+                    let conn_text_color = if p.connected { t.status_ok } else { t.text_muted };
                     let gate_text = if p.gate_ready {
                         "게이트 통과 (사용 가능)".to_string()
                     } else {
                         format!("POL-AUTH-04 격리 검증 대기 ({})", p.gate_reason.as_deref().unwrap_or("Unverified"))
                     };
+                    let conn_reason = (!p.connected)
+                        .then_some(p.connection_reason.as_deref())
+                        .flatten()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let quota_panel: AnyElement = if let Some(q) = &p.quota {
+                        let note_text = q.note.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                        let usage_line = format_pao_usage_line(q);
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_2()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .bg(t.surface_panel)
+                            .when(q.supported, |box_el| {
+                                let summary = if q.summary.trim().is_empty() {
+                                    "실측 잔여량 조회됨".to_string()
+                                } else {
+                                    q.summary.clone()
+                                };
+                                box_el
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text_primary)
+                                            .child(summary),
+                                    )
+                                    .children(q.buckets.iter().map(|b| {
+                                        let pct_text = b
+                                            .remaining_percent
+                                            .map(|pct| format!("잔여 {pct}%"))
+                                            .unwrap_or_else(|| "잔여량 확인 불가".to_string());
+                                        let pct_color = match b.remaining_percent {
+                                            Some(pct) if pct <= 15 => t.text_danger,
+                                            Some(pct) if pct <= 35 => t.text_warn,
+                                            _ => t.text_primary,
+                                        };
+                                        let reset_text = b
+                                            .reset_at
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(|r| format!("리셋 {r}"));
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_1()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_color(t.text_secondary)
+                                                    .child(format!("{} ({})", b.label, b.window)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(pct_color)
+                                                            .child(pct_text),
+                                                    )
+                                                    .when_some(reset_text, |row, r| {
+                                                        row.child(div().text_color(t.text_muted).child(r))
+                                                    }),
+                                            )
+                                    }))
+                            })
+                            .when(!q.supported, |box_el| {
+                                box_el.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_secondary)
+                                        .child("잔여량 조회 미지원"),
+                                )
+                            })
+                            .when_some(note_text, |box_el, note| {
+                                box_el.child(div().w_full().min_w_0().text_xs().text_color(t.text_muted).child(note))
+                            })
+                            .child(div().w_full().min_w_0().text_xs().text_color(t.text_muted).child(usage_line))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .p_2()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .bg(t.surface_panel)
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child(if loading {
+                                "잔여량 조회 중..."
+                            } else {
+                                "잔여량 정보 없음 (새로고침으로 조회)"
+                            })
+                            .into_any_element()
+                    };
+
                     div()
+                        .id(SharedString::from(format!("provider-card-{p_idx}")))
                         .w_full()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap_1p5()
                         .p_3()
                         .rounded(px(RADIUS_CARD_LG))
                         .border_1()
@@ -5341,27 +5957,69 @@ impl ChatApp {
                         .bg(t.surface_elevated)
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
+                                .justify_between()
                                 .gap_2()
-                                .min_w_0()
-                                .child(div().size_2().flex_none().rounded_full().bg(dot))
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(p.id.clone()))
                                 .child(
                                     div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(div().size_2().flex_none().rounded_full().bg(conn_dot))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.text_primary)
+                                                .child(display_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(t.text_muted)
+                                                .font_family(MONO)
+                                                .child(format!("{} · {} · {}", p.id, p.runtime, p.billing)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(RADIUS_PILL))
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .bg(t.surface_panel)
                                         .text_xs()
-                                        .text_color(t.text_muted)
-                                        .font_family(MONO)
-                                        .child(format!("{} · {} · {}", p.provider, p.runtime, p.billing)),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(conn_text_color)
+                                        .child(conn_label),
                                 ),
                         )
+                        .when_some(conn_reason, |card, reason| {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(format!("연결 사유: {reason}")),
+                            )
+                        })
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
-                                .text_color(if p.gate_ready { t.status_ok } else { t.text_secondary })
+                                .text_color(if p.gate_ready { t.status_ok } else { t.text_warn })
                                 .child(format!("{gate_text} · 데이터 유출 정책: {}", p.egress)),
                         )
+                        .child(quota_panel)
                         .into_any_element()
                 })
                 .collect(),
@@ -5369,7 +6027,11 @@ impl ChatApp {
                 div()
                     .text_sm()
                     .text_color(t.text_muted)
-                    .child("런타임·프로바이더 레지스트리를 불러오는 중입니다…")
+                    .child(if loading {
+                        "잔여량 조회 중..."
+                    } else {
+                        "런타임·프로바이더 레지스트리를 불러오는 중입니다…"
+                    })
                     .into_any_element(),
             ],
         };
@@ -5380,17 +6042,31 @@ impl ChatApp {
             .min_w_0()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(div().text_sm().text_color(t.text_secondary).child(
-                        "Host ProviderRegistry에 등록된 AI CLI 및 API 연결 프로파일과 보안 격리 게이트 상태입니다.",
+                    .child(div().flex_1().min_w_0().text_sm().text_color(t.text_secondary).child(
+                        "Host ProviderRegistry에 등록된 AI 플랫폼 연결 상태, 보안 격리 게이트, 잔여량 및 PAO 누적 사용량입니다.",
                     ))
-                    .child(self.btn_secondary(compact, "refresh-providers", "새로고침", cx, |this, _, _| {
-                        let _ = this.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Providers));
-                    })),
+                    .child(
+                        self.btn_secondary(
+                            compact,
+                            "refresh-providers",
+                            if loading { "잔여량 조회 중..." } else { "새로고침" },
+                            cx,
+                            |this, _, cx| {
+                                if !this.facade.providers_loading() {
+                                    let _ = this.facade.dispatch(AppIntent::RefreshProviderQuotas);
+                                    cx.notify();
+                                }
+                            },
+                        )
+                        .when(loading, |b| b.opacity(0.65)),
+                    ),
             )
             .children(rows)
             .into_any_element()
@@ -5747,6 +6423,16 @@ fn event_label(b: &EventBody) -> String {
                 handoff_messages
             )
         }
+        EventBody::RouteAssigned { attribution } => format!(
+            "모델 배정 → {} · {} ({} · {})",
+            attribution.profile_id, attribution.model, attribution.role_label, attribution.tier
+        ),
+        EventBody::WorkflowPlanProposed { title, steps, .. } => {
+            format!("작업 계획 제안: {} ({}단계)", short(title), steps.len())
+        }
+        EventBody::WorkflowPlanResolved { plan_id, approved } => {
+            format!("작업 계획 {} ({})", if *approved { "승인" } else { "취소" }, short(plan_id))
+        }
     }
 }
 
@@ -5759,7 +6445,15 @@ impl ChatApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let drawer_w = if compact { 268.0 } else { 220.0 };
+        let drawer_w = if compact { 280.0 } else { 276.0 };
+        let overview = self.facade.overview();
+        let status_color = if overview.connected { t.status_ok } else { t.status_warn };
+        let status = if overview.status.is_empty() { "연결 중…".to_string() } else { overview.status.clone() };
+        let pending_count = overview.pending_approvals.len();
+        let uncertain_count = self.facade.uncertain_publishes().len();
+        let busy_only = self.facade.session_busy_only();
+        let filtered = self.facade.filtered_sessions();
+
         let items: [(View, &str, LucideIcon, Option<usize>); 7] = [
             (View::Home, "홈", LucideIcon::Home, None),
             (View::Chat, "대화", LucideIcon::MessageSquare, None),
@@ -5769,139 +6463,401 @@ impl ChatApp {
             (View::Admin, "관리", LucideIcon::Sliders, None),
             (View::Settings, "내설정", LucideIcon::Settings, None),
         ];
+
+        let sessions_section = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .mt_2()
+            .pt_3()
+            .border_t_1()
+            .border_color(t.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(t.text_secondary)
+                    .child(div().size_2().flex_none().rounded_full().bg(status_color))
+                    .child(div().flex_1().min_w_0().truncate().child(status)),
+            )
+            .when(inbox_badge > 0, |d| {
+                let alert_text = if uncertain_count > 0 && pending_count > 0 {
+                    format!("결과 불명 {uncertain_count}건 · 승인 대기 {pending_count}건 →")
+                } else if uncertain_count > 0 {
+                    format!("결과 불명 발행 {uncertain_count}건 확인 →")
+                } else {
+                    format!("승인 대기 {pending_count}건 →")
+                };
+                d.child(
+                    self.btn_status_pill(
+                        compact,
+                        "inbox",
+                        if uncertain_count > 0 { t.status_danger } else { t.status_warn },
+                        &alert_text,
+                        cx,
+                        move |this, _, cx| {
+                            if compact {
+                                this.aside_open = false;
+                            }
+                            this.open_approvals(cx);
+                        },
+                    )
+                    .w_full(),
+                )
+            })
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child("세션 목록"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(RADIUS_PILL))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_strong)
+                    .text_sm()
+                    .text_color(t.text_primary)
+                    .overflow_hidden()
+                    .child(div().flex_1().min_w_0().child(self.session_search_input.clone()))
+                    .when(!self.session_search_input.read(cx).text().is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("session-search-clear")
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(compact, |el| el.w(px(32.)).h(px(32.)))
+                                .when(!compact, |el| el.p_1())
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.surface_elevated))
+                                .active(|s| s.opacity(0.72))
+                                .child(lucide_icon(LucideIcon::X, 14.0, t.text_secondary))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.session_search_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(self.chip(compact, "filter-all", "전체", !busy_only, cx, |this, _, cx| {
+                        let query = this.facade.session_query().to_string();
+                        let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
+                            query,
+                            mode_filter: None,
+                            busy_only: false,
+                        });
+                        cx.notify();
+                    }))
+                    .child(self.chip(compact, "filter-busy", "진행중", busy_only, cx, |this, _, cx| {
+                        let query = this.facade.session_query().to_string();
+                        let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
+                            query,
+                            mode_filter: None,
+                            busy_only: true,
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("sessions")
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(filtered.is_empty(), |d| {
+                        d.child(div().py_2().text_xs().text_color(t.text_muted).child("표시할 세션이 없습니다."))
+                    })
+                    .children(filtered.iter().rev().map(|s| {
+                        let id = s.id;
+                        let active = self.facade.selected_session() == Some(id)
+                            && matches!(self.view, View::Chat | View::Artifacts);
+                        let badge = if s.pending_approvals > 0 {
+                            " · 승인 대기"
+                        } else if s.busy {
+                            " · 실행 중"
+                        } else {
+                            ""
+                        };
+                        let name = session_display_name(s);
+                        let name_for_edit = s.title.clone().unwrap_or_default();
+                        let is_renaming = self.renaming_session == Some(id);
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .when(active, |d| d.bg(t.surface_strong))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(id.to_string()))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .when(compact, |el| el.py_1p5())
+                                            .text_sm()
+                                            .truncate()
+                                            .cursor_pointer()
+                                            .child(format!("[{}] {name}{badge}", agent_short_label(s.agent)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let _ = this.facade.dispatch(AppIntent::SelectSession(id));
+                                                this.view = View::Chat;
+                                                this.open_select = None;
+                                                let _ =
+                                                    this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                                                if compact {
+                                                    this.aside_open = false;
+                                                }
+                                                this.auto_follow_bottom = true;
+                                                this.scroll.scroll_to_bottom();
+                                                #[cfg(target_os = "ios")]
+                                                let _ = window;
+                                                #[cfg(not(target_os = "ios"))]
+                                                window.focus(&this.composer.read(cx).focus_handle(cx), cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(active && !is_renaming, |d| {
+                                        d.child(
+                                            div()
+                                                .id(SharedString::from(format!("rename-btn-{id}")))
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .when(compact, |el| el.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_2())
+                                                .when(!compact, |el| el.px_1())
+                                                .text_xs()
+                                                .text_color(t.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(move |st| st.text_color(t.text_accent))
+                                                .active(|s| s.opacity(0.72))
+                                                .child("이름")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.renaming_session = Some(id);
+                                                    this.rename_input
+                                                        .update(cx, |i, cx| i.set_text(&name_for_edit, window, cx));
+                                                    window.focus(&this.rename_input.read(cx).focus_handle(cx), cx);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .when(is_renaming, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .child(div().flex_1().min_w_0().child(self.field(&self.rename_input)))
+                                        .child(self.chip(
+                                            compact,
+                                            format!("rename-ok-{id}"),
+                                            "확인",
+                                            true,
+                                            cx,
+                                            |this, _, cx| this.commit_rename_session(cx),
+                                        ))
+                                        .child(self.chip(
+                                            compact,
+                                            format!("rename-cancel-{id}"),
+                                            "취소",
+                                            false,
+                                            cx,
+                                            |this, _, cx| {
+                                                this.renaming_session = None;
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                            })
+                    })),
+            )
+            .child(div().w_full().pt_2().mt_1().border_t_1().border_color(t.border_subtle).flex().flex_col().child(
+                self.confirm_danger_btn(
+                    compact,
+                    "stop",
+                    "긴급 중지 (모든 작업 취소)",
+                    "정말 전체 중지",
+                    ConfirmAction::EmergencyStop,
+                    cx,
+                    |this, _, cx| {
+                        let _ = this.facade.dispatch(AppIntent::EmergencyStop);
+                        this.show_toast("모든 작업에 긴급 중지를 요청했습니다", cx);
+                    },
+                ),
+            ));
+
         div()
             .id("aside-nav")
             .w(px(drawer_w))
             .h_full()
             .flex_none()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .when_some(safe_insets, |d, (safe_top, safe_bottom, safe_left)| {
-                d.pt(safe_top + px(12.)).pb(safe_bottom + px(12.)).pl(safe_left + px(12.)).pr_3()
-            })
-            .when(safe_insets.is_none(), |d| d.p_3())
+            .overflow_y_scroll()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(t.surface_panel)
             .border_r_1()
             .border_color(t.border_subtle)
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .pb_3()
-                    .mb_2()
-                    .border_b_1()
-                    .border_color(t.border_subtle)
-                    .child(self.btn_primary(
-                        compact,
-                        "aside-new-session",
-                        "+ 새 세션 만들기",
-                        cx,
-                        |this, _, cx| {
-                            this.create_session(cx);
-                        },
-                    ))
+                    .gap_1()
+                    .when_some(safe_insets, |d, (safe_top, safe_bottom, safe_left)| {
+                        d.pt(safe_top + px(12.)).pb(safe_bottom + px(12.)).pl(safe_left + px(12.)).pr_3()
+                    })
+                    .when(safe_insets.is_none(), |d| d.p_3())
                     .child(
                         div()
+                            .w_full()
                             .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .px_1()
-                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.text_secondary).child(
-                                format!(
-                                    "{} · {}",
-                                    agent_short_label(self.draft_agent),
-                                    model_display_label(self.draft_model.as_deref())
-                                ),
-                            ))
-                            .child(self.btn_secondary(
+                            .flex_col()
+                            .gap_2()
+                            .pb_3()
+                            .mb_2()
+                            .border_b_1()
+                            .border_color(t.border_subtle)
+                            .child(self.btn_primary(
                                 compact,
-                                "aside-session-settings",
-                                "세션 설정",
+                                "aside-new-session",
+                                "+ 새 세션 만들기",
                                 cx,
-                                move |this, _, cx| {
-                                    if compact {
-                                        this.aside_open = false;
-                                    }
-                                    this.open_settings(cx);
+                                |this, _, cx| {
+                                    this.create_session(cx);
                                 },
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .py_2()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_secondary)
-                    .child("탐색"),
-            )
-            .children(items.into_iter().enumerate().map(|(idx, (target, label, icon, badge))| {
-                let active = self.view == target;
-                let icon_color = if active { t.text_accent } else { t.text_secondary };
-                div()
-                    .id(format!("aside-item-{idx}"))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
-                    .when(!compact, |d| d.py_2())
-                    .rounded(px(RADIUS_INPUT_MD))
-                    .bg(if active { t.surface_strong } else { t.surface_panel })
-                    .text_color(if active { t.text_primary } else { t.text_secondary })
-                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.surface_strong))
-                    .active(|s| s.opacity(0.75))
-                    .child(lucide_icon(icon, 16.0, icon_color))
-                    .child(div().flex_1().min_w_0().child(label))
-                    .when_some(badge, |d, n| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(RADIUS_PILL))
-                                .border_1()
-                                .border_color(t.border_strong)
-                                .bg(t.surface_strong)
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text_warn)
-                                .child(div().size_1p5().flex_none().rounded_full().bg(t.status_warn))
-                                .child(n.to_string()),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if compact {
-                            this.aside_open = false;
-                        }
-                        match target {
-                            View::Chat => {
-                                this.view = View::Chat;
-                                this.show_sessions = false;
-                                this.open_select = None;
-                                let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
-                                cx.notify();
-                            }
-                            View::Approvals => this.open_approvals(cx),
-                            View::BrowserView => this.open_browser_view(cx),
-                            View::Artifacts => this.open_artifacts(cx),
-                            View::Admin => this.open_admin(this.admin_tab, cx),
-                            View::Settings => this.open_settings(cx),
-                            View::Home => this.open_home(cx),
-                        }
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .px_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .child(format!(
+                                                "{} · {}",
+                                                agent_short_label(self.draft_agent),
+                                                model_display_label(self.draft_model.as_deref())
+                                            )),
+                                    )
+                                    .child(self.btn_secondary(
+                                        compact,
+                                        "aside-session-settings",
+                                        "세션 설정",
+                                        cx,
+                                        move |this, _, cx| {
+                                            if compact {
+                                                this.aside_open = false;
+                                            }
+                                            this.open_settings(cx);
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_2()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_secondary)
+                            .child("탐색"),
+                    )
+                    .children(items.into_iter().enumerate().map(|(idx, (target, label, icon, badge))| {
+                        let active = self.view == target;
+                        let icon_color = if active { t.text_accent } else { t.text_secondary };
+                        div()
+                            .id(format!("aside-item-{idx}"))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
+                            .when(!compact, |d| d.py_2())
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .bg(if active { t.surface_strong } else { t.surface_panel })
+                            .text_color(if active { t.text_primary } else { t.text_secondary })
+                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.surface_strong))
+                            .active(|s| s.opacity(0.75))
+                            .child(lucide_icon(icon, 16.0, icon_color))
+                            .child(div().flex_1().min_w_0().child(label))
+                            .when_some(badge, |d, n| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(RADIUS_PILL))
+                                        .border_1()
+                                        .border_color(t.border_strong)
+                                        .bg(t.surface_strong)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_warn)
+                                        .child(div().size_1p5().flex_none().rounded_full().bg(t.status_warn))
+                                        .child(n.to_string()),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if compact {
+                                    this.aside_open = false;
+                                }
+                                match target {
+                                    View::Chat => {
+                                        this.view = View::Chat;
+                                        this.open_select = None;
+                                        let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                                        cx.notify();
+                                    }
+                                    View::Approvals => this.open_approvals(cx),
+                                    View::BrowserView => this.open_browser_view(cx),
+                                    View::Artifacts => this.open_artifacts(cx),
+                                    View::Admin => this.open_admin(this.admin_tab, cx),
+                                    View::Settings => this.open_settings(cx),
+                                    View::Home => this.open_home(cx),
+                                }
+                            }))
                     }))
-            }))
+                    .child(sessions_section),
+            )
             .into_any_element()
     }
 }
@@ -5914,6 +6870,10 @@ impl Render for ChatApp {
         let sel_bg = t.selection_bg();
         self.composer.update(cx, |inp, _| inp.set_theme_colors(t.accent_primary, sel_bg));
         let compact = window.viewport_size().width < px(720.);
+        if compact && !self.was_compact {
+            self.aside_open = false;
+        }
+        self.was_compact = compact;
         // Notch/status bar, home indicator, and the on-screen keyboard (iOS).
         let insets = window.insets();
         let keyboard_open = insets.ime.bottom > px(1.);
@@ -5939,6 +6899,13 @@ impl Render for ChatApp {
             .pb(bottom)
             .pl(insets.safe_area.left)
             .pr(insets.safe_area.right)
+            .capture_any_mouse_down(cx.listener(|_this, _, window, cx| {
+                if native_ios_input::is_focused() {
+                    native_ios_input::blur();
+                    window.blur(cx);
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
                 this.handle_escape(cx);
             }))
@@ -5953,7 +6920,7 @@ impl Render for ChatApp {
                 this.create_session(cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.show_sessions = true;
+                this.aside_open = true;
                 window.focus(&this.session_search_input.read(cx).focus_handle(cx), cx);
                 cx.notify();
             }))
@@ -5966,12 +6933,7 @@ impl Render for ChatApp {
             native_ios_input::hide();
             return root.child(self.onboarding(compact, cx));
         }
-        if self.view != View::Chat
-            || self.aside_open
-            || self.show_sessions
-            || self.open_select.is_some()
-            || self.show_favorites_tray
-        {
+        if self.view != View::Chat || self.aside_open || self.open_select.is_some() || self.show_favorites_tray {
             native_ios_input::hide();
         }
         let mut snap = self.facade.snapshot();
@@ -6125,14 +7087,11 @@ impl Render for ChatApp {
         });
         if !compact {
             root.when(self.aside_open, |d| d.child(self.aside_nav(false, inbox_badge, None, cx)))
-                .child(self.sidebar(false, cx))
                 .child(main)
                 .children(dim_backdrop)
         } else {
-            let content =
-                if self.show_sessions { self.sidebar(true, cx).into_any_element() } else { main.into_any_element() };
             let drawer_insets = Some((insets.safe_area.top, insets.safe_area.bottom, insets.safe_area.left));
-            root.child(content).children(dim_backdrop).when(self.aside_open, |d| {
+            root.child(main).children(dim_backdrop).when(self.aside_open, |d| {
                 d.child(
                     deferred(
                         div()
@@ -6147,7 +7106,7 @@ impl Render for ChatApp {
                                     .flex_none()
                                     .child(self.aside_nav(true, inbox_badge, drawer_insets, cx))
                                     .with_spring("aside-drawer-spring", motion::spring_drawer(), |el, v| {
-                                        el.ml(px(-268.0 * (1.0 - v)))
+                                        el.ml(px(-280.0 * (1.0 - v)))
                                     }),
                             )
                             .child(
@@ -6429,6 +7388,334 @@ mod tests {
         // 5. Removed manual mode / inline composer custom model input must not regress back into the UI.
         for forbidden in ["composer-apply-custom-model", "새 세션 기본 모드:"] {
             assert!(!lib_src.contains(forbidden), "removed UI element `{forbidden}` regressed into lib.rs");
+        }
+    }
+
+    #[test]
+    fn settings_accounts_card_uses_two_line_layout_and_mobile_full_width_refresh() {
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+
+        let sec5_idx =
+            lib_src.find("// 5. 연결 · 허용 계정 요약 (읽기 전용)").expect("missing section 5 in settings_view");
+        let sec5_end =
+            lib_src[sec5_idx..].find(".children(accounts_list)").expect("missing accounts_list in section 5");
+        let sec5 = &lib_src[sec5_idx..sec5_idx + sec5_end + 30];
+
+        // 1) Each account item in section 5 must render in a vertical 2-line column (`flex_col()`), not a single wrapping row.
+        assert!(
+            sec5.contains("settings-account-row-") && sec5.contains(".flex_col()"),
+            "section 5 account row must use a 2-line vertical flex_col() layout"
+        );
+        let purpose_idx = sec5.find("용도: {} · 허용 Origin: {}").expect("missing account purpose/origin line");
+        let detail_start = sec5[..purpose_idx].rfind(".child(").expect("missing account detail child");
+        let purpose_prefix = &sec5[detail_start..purpose_idx];
+        assert!(
+            !purpose_prefix.contains(".truncate()"),
+            "section 5 account detail line must not force single-line .truncate() overflow"
+        );
+
+        // 2) On compact (mobile), the refresh button row stacks vertically and the refresh button takes full width.
+        let refresh_start = sec5.find("현재 실행 권한:").expect("missing role summary before refresh row");
+        let refresh_window = &sec5[refresh_start..];
+        assert!(
+            refresh_window.contains("\"refresh-settings-accounts\""),
+            "missing refresh-settings-accounts button in section 5"
+        );
+        assert!(
+            refresh_window.contains("flex_col().items_stretch()"),
+            "section 5 refresh header must stack vertically on compact width"
+        );
+        assert!(
+            refresh_window.contains(".when(compact, |b| b.w_full())"),
+            "section 5 refresh accounts button must span full width on compact width"
+        );
+    }
+
+    #[test]
+    fn session_list_moved_from_header_menu_into_aside_nav_below_settings() {
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+
+        // 1) Header must no longer render the compact "목록" button or separate show_sessions state.
+        assert!(!lib_src.contains("\"목록\","), "header compact '목록' button must be removed");
+        assert!(!lib_src.contains("show_sessions"), "obsolete show_sessions toggle must be removed");
+
+        // 2) aside_nav must be scrollable, occluded, stop scroll propagation, and render the session list below "내설정".
+        let aside_idx = lib_src.find("fn aside_nav(").expect("missing aside_nav");
+        let render_idx = lib_src[aside_idx..].find("impl Render for ChatApp").expect("missing Render impl");
+        let aside_src = &lib_src[aside_idx..aside_idx + render_idx];
+
+        assert!(aside_src.contains(".overflow_y_scroll()"), "aside_nav must scroll vertically");
+        assert!(aside_src.contains(".occlude()"), "aside_nav must occlude pointer/scroll behind drawer");
+        assert!(aside_src.contains(".on_scroll("), "aside_nav must stop scroll propagation");
+
+        let settings_item_idx = aside_src.find("\"내설정\"").expect("missing 내설정 nav item in aside_nav");
+        let after_settings = &aside_src[settings_item_idx..];
+        for needle in [
+            "\"세션 목록\"",
+            "session_search_input",
+            "\"filter-all\"",
+            "\"filter-busy\"",
+            ".id(\"sessions\")",
+            "\"긴급 중지 (모든 작업 취소)\"",
+        ] {
+            assert!(after_settings.contains(needle), "aside_nav must render `{needle}` below the 내설정 menu item");
+        }
+    }
+
+    #[test]
+    fn clicking_outside_focused_input_blurs_text_input_and_ios_keyboard() {
+        let input_full = include_str!("input.rs");
+        let input_src = input_full.split("#[cfg(test)]").next().unwrap_or(input_full);
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+
+        assert!(
+            input_src.contains("fn on_mouse_down_out("),
+            "TextInput must define on_mouse_down_out to blur when clicking other elements"
+        );
+        assert!(
+            input_src.contains(".on_mouse_down_out(cx.listener(Self::on_mouse_down_out))"),
+            "TextInput::render must bind .on_mouse_down_out"
+        );
+        let blur_idx = input_src.find("fn on_mouse_down_out(").unwrap();
+        let blur_end = input_src[blur_idx..].find("fn on_mouse_up(").expect("missing on_mouse_up");
+        let blur_body = &input_src[blur_idx..blur_idx + blur_end];
+        assert!(
+            blur_body.contains("self.focus_handle.is_focused(window)") && blur_body.contains("window.blur(cx)"),
+            "TextInput::on_mouse_down_out must guard focus and call window.blur(cx)"
+        );
+
+        let root_idx = lib_src.find(".id(\"pao-root\")").expect("missing pao-root");
+        let root_end = lib_src[root_idx..].find(".on_action(").expect("missing on_action on pao-root");
+        let root_slice = &lib_src[root_idx..root_idx + root_end];
+        assert!(
+            root_slice.contains(".capture_any_mouse_down(") && root_slice.contains("native_ios_input::blur()"),
+            "pao-root must capture taps outside native iOS input to dismiss the keyboard/cursor"
+        );
+    }
+
+    fn sample_provider(id: &str, display_name: &str, connected: bool, gate_ready: bool) -> ProviderStatusWire {
+        ProviderStatusWire {
+            id: id.to_string(),
+            provider: "anthropic".to_string(),
+            runtime: "cli".to_string(),
+            billing: "subscription".to_string(),
+            egress: "zero_retention".to_string(),
+            gate_ready,
+            gate_reason: (!gate_ready).then(|| "Unverified".to_string()),
+            display_name: display_name.to_string(),
+            default_model: "sonnet".to_string(),
+            models: vec![
+                ProviderModelWire {
+                    model_id: "sonnet".to_string(),
+                    label: "Sonnet".to_string(),
+                    verification: "verified".to_string(),
+                    failure_reason: None,
+                },
+                ProviderModelWire {
+                    model_id: "opus".to_string(),
+                    label: "Opus".to_string(),
+                    verification: "verified".to_string(),
+                    failure_reason: None,
+                },
+            ],
+            connected,
+            connection_reason: (!connected).then(|| "CLI 미설치".to_string()),
+            quota: None,
+        }
+    }
+
+    #[test]
+    fn composer_model_menu_hides_disconnected_providers_and_includes_auto_option() {
+        let providers = vec![
+            sample_provider("claude-cli", "Claude Code", true, true),
+            sample_provider("codex-cli", "Codex CLI", false, true),
+            sample_provider("agy-cli", "Antigravity (agy)", true, false),
+        ];
+        let visible = selectable_providers(&providers);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "claude-cli");
+
+        let opts = provider_model_options(visible[0]);
+        assert_eq!(opts[0].model_id, AUTO_MODEL_ID);
+        assert_eq!(opts[0].label, AUTO_MODEL_OPTION_LABEL);
+        assert_eq!(opts[0].verification, "verified");
+        assert_eq!(opts.len(), 3);
+        assert_eq!(model_display_label(Some(AUTO_MODEL_ID)), "Auto");
+        assert_eq!(model_display_label(Some("AUTO")), "Auto");
+
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        assert!(lib_src.contains("selectable_providers("));
+        assert!(lib_src.contains("provider_model_options("));
+        assert!(lib_src.contains("연결된 AI 플랫폼이 없습니다 (관리 > 프로바이더 확인)"));
+        assert!(lib_src.contains("AUTO_MODEL_ID"));
+    }
+
+    #[test]
+    fn active_work_status_displays_running_model_and_activity_under_stream() {
+        let mut vm = ActiveSessionVm {
+            summary: SessionSummaryVm {
+                id: Uuid::now_v7(),
+                profile_id: Some("claude-cli".to_string()),
+                agent: AgentKind::Claude,
+                model: Some(AUTO_MODEL_ID.to_string()),
+                workspace: PathBuf::from("/work"),
+                title: None,
+                mode: SessionMode::Orchestration,
+                busy: true,
+                pending_approvals: 0,
+                cost_usd: 0.0,
+                artifact_count: 0,
+            },
+            items: vec![],
+            has_more_history: false,
+            total_items: 0,
+            streaming: "작업 중".to_string(),
+            task: None,
+            artifacts: vec![],
+            active_route: Some(RouteAttributionWire {
+                role_id: "developer".to_string(),
+                role_label: "개발자".to_string(),
+                tier: "standard".to_string(),
+                profile_id: "claude-cli".to_string(),
+                model: "claude-sonnet-4-5".to_string(),
+                mode: "auto".to_string(),
+                activity: Some("코드 분석 및 구현 중".to_string()),
+                downgraded_from: None,
+                cross_fallback_from: None,
+            }),
+            active_activity: Some("Read 실행 중 (crates/ui/src/lib.rs)".to_string()),
+            assistant_routes: HashMap::new(),
+            assistant_metrics: HashMap::new(),
+        };
+        let (model_info, activity_info) = format_active_work_status(&vm);
+        assert_eq!(model_info, "claude-cli · claude-sonnet-4-5 (개발자 · standard)");
+        assert_eq!(activity_info, "Read 실행 중 (crates/ui/src/lib.rs)");
+
+        vm.active_route = None;
+        vm.active_activity = None;
+        vm.summary.profile_id = None;
+        let (fallback_model, fallback_activity) = format_active_work_status(&vm);
+        assert_eq!(fallback_model, "Claude · Auto");
+        assert_eq!(fallback_activity, "작업 처리 중");
+
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        let pulse_idx = lib_src.find("\"thinking-dot-pulse\"").expect("missing thinking-dot-pulse");
+        let status_idx = lib_src.find(".id(\"active-work-status\")").expect("missing active-work-status");
+        assert!(status_idx > pulse_idx, "active-work-status must render below thinking-dot-pulse");
+    }
+
+    #[test]
+    fn assistant_message_displays_right_aligned_duration_and_tokens_and_route_badge() {
+        assert_eq!(format_duration_compact(450), "450ms");
+        assert_eq!(format_duration_compact(1800), "1.8s");
+        assert_eq!(format_duration_compact(72_000), "1m 12s");
+
+        assert_eq!(format_tokens_compact(0, 0), None);
+        assert_eq!(format_tokens_compact(840, 400), Some("1,240 tok (in 840 · out 400)".to_string()));
+
+        assert_eq!(format_turn_metrics_compact(&TurnMetrics::default()), None);
+        assert_eq!(
+            format_turn_metrics_compact(&TurnMetrics { elapsed_ms: Some(0), input_tokens: 0, output_tokens: 0 }),
+            None
+        );
+        assert_eq!(
+            format_turn_metrics_compact(&TurnMetrics { elapsed_ms: Some(1800), input_tokens: 840, output_tokens: 400 }),
+            Some("1.8s · 1,240 tok (in 840 · out 400)".to_string())
+        );
+
+        let route = RouteAttributionWire {
+            role_id: "developer".to_string(),
+            role_label: "개발자".to_string(),
+            tier: "standard".to_string(),
+            profile_id: "codex-cli".to_string(),
+            model: "gpt-5-codex".to_string(),
+            mode: "auto".to_string(),
+            activity: None,
+            downgraded_from: Some("heavy".to_string()),
+            cross_fallback_from: Some("claude-cli".to_string()),
+        };
+        let badge = format_route_badge_label(&route);
+        assert!(badge.contains("개발자 · standard · gpt-5-codex"));
+        assert!(badge.contains("하위 티어 폴백 (heavy)"));
+        assert!(badge.contains("교차 전환 (claude-cli)"));
+
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        let asst_idx = lib_src.find("Item::Assistant(text) =>").expect("missing Item::Assistant arm");
+        let notice_idx = lib_src[asst_idx..].find("Item::Notice(text) =>").expect("missing Item::Notice arm");
+        let asst_slice = &lib_src[asst_idx..asst_idx + notice_idx];
+        assert!(asst_slice.contains("assistant-route-"));
+        assert!(asst_slice.contains("assistant-metrics-"));
+        assert!(asst_slice.contains(".justify_between()"));
+    }
+
+    #[test]
+    fn workflow_plan_card_and_admin_quota_and_routing_settings_exist_without_emojis() {
+        let quota = ProviderQuotaStatusWire {
+            supported: true,
+            summary: "5시간 한도 78% 남음".to_string(),
+            buckets: vec![ProviderQuotaBucketWire {
+                label: "5h".to_string(),
+                window: "5시간".to_string(),
+                remaining_percent: Some(78),
+                reset_at: Some("18:00".to_string()),
+            }],
+            pao_input_tokens: 1200,
+            pao_output_tokens: 340,
+            pao_cost_micros: 12_500,
+            note: None,
+        };
+        let usage = format_pao_usage_line(&quota);
+        assert!(usage.contains("입력 1,200 · 출력 340 토큰"));
+        assert!(usage.contains("$0.0125"));
+
+        let p1 = toggle_fallback_priority(&[], "claude-cli");
+        assert_eq!(p1, vec!["claude-cli"]);
+        let p2 = toggle_fallback_priority(&p1, "codex-cli");
+        assert_eq!(p2, vec!["claude-cli", "codex-cli"]);
+        let p3 = reorder_fallback_priority(&p2, "codex-cli", true);
+        assert_eq!(p3, vec!["codex-cli", "claude-cli"]);
+        let p4 = reorder_fallback_priority(&p3, "codex-cli", false);
+        assert_eq!(p4, vec!["claude-cli", "codex-cli"]);
+        let p5 = toggle_fallback_priority(&p4, "claude-cli");
+        assert_eq!(p5, vec!["codex-cli"]);
+
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        for required in [
+            "Item::WorkflowPlan",
+            "\"작업 계획표\"",
+            "Wave {}",
+            "AppIntent::RespondWorkflowPlan",
+            "\"승인되어 실행됨\"",
+            "\"취소됨\"",
+            "AppIntent::RefreshProviderQuotas",
+            "\"잔여량 조회 중...\"",
+            "\"잔여량 조회 미지원\"",
+            "\"연결됨\"",
+            "\"미연결\"",
+            "\"Auto 모델 라우팅 설정\"",
+            "\"pref-complex-plan-confirm\"",
+            "\"pref-cross-platform-fallback\"",
+            "기본 꺼짐 · 켠 경우에만 선택한 우선순위의 다른 승인·연결 AI로 맥락을 이어받아 전환합니다",
+            "AppIntent::UpdateRoutingPreferences",
+            "\"위로\"",
+            "\"아래로\"",
+        ] {
+            assert!(lib_src.contains(required), "missing required UI contract token `{required}`");
+        }
+
+        for ch in lib_full.chars() {
+            let cp = ch as u32;
+            assert!(
+                !is_forbidden_ui_emoji_codepoint(cp),
+                "forbidden emoji/pictogram U+{cp:04X} found in crates/ui/src/lib.rs"
+            );
         }
     }
 }

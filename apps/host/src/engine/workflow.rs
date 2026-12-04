@@ -70,6 +70,12 @@ impl Engine {
         spec.workspace = s.workspace.clone();
         spec.agent = s.agent;
         spec.model = s.model.clone();
+        // AI-proposed workflows cannot smuggle arbitrary per-step providers or models.
+        for step in &mut spec.steps {
+            step.agent = None;
+            step.profile_id = None;
+            step.model = None;
+        }
         pao_core::validate_workflow(&spec)?;
         Ok(spec)
     }
@@ -77,6 +83,51 @@ impl Engine {
     pub(super) fn start_workflow_for(&mut self, mut spec: WorkflowSpec, scope: OwnershipScope) -> Res {
         let bad = |m: String| err(ErrorCode::BadRequest, m);
         pao_core::validate_workflow(&spec).map_err(bad)?;
+        validate_model(spec.model.as_deref())?;
+        apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
+        for step in &spec.steps {
+            validate_model(step.model.as_deref())?;
+            let effective_agent = step.agent.unwrap_or(spec.agent);
+            if effective_agent == AgentKind::Mock {
+                if let Some(pid) = step.profile_id.as_deref()
+                    && pid != "mock"
+                {
+                    return Err(bad(format!("step `{}` mixes mock agent with non-mock profile `{pid}`", step.id)));
+                }
+                continue;
+            }
+            let effective_pid =
+                step.profile_id.as_deref().unwrap_or_else(|| super::default_profile_for_agent(effective_agent));
+            let profile = self
+                .providers
+                .get(effective_pid)
+                .ok_or_else(|| bad(format!("unknown provider profile `{effective_pid}` in step `{}`", step.id)))?;
+            let profile_agent = super::agent_kind_for_profile(profile.runtime, profile.provider);
+            if profile_agent != effective_agent {
+                return Err(bad(format!(
+                    "step `{}` profile `{effective_pid}` does not match agent `{effective_agent:?}`",
+                    step.id
+                )));
+            }
+            let req = ProviderSelectionRequest {
+                role_id: step.role_id.clone().unwrap_or_else(|| "workflow".into()),
+                allows_side_effects: true,
+                requires_tools: false,
+                requires_vision: false,
+                requires_structured_output: false,
+                requires_strict_hard_cap: false,
+                data_egress_policy: DataEgressPolicy::AnyCloud,
+                approved_providers: None,
+                preferred_profile_id: Some(effective_pid.to_string()),
+                requested_model: step.model.clone().filter(|m| !is_auto_model(m)),
+                estimated_tokens: 0,
+                estimated_usd: 0.0,
+                author_quota: None,
+            };
+            profile.check_eligibility(&req).map_err(|reason| {
+                bad(format!("provider `{effective_pid}` blocked by policy in step `{}`: {reason:?}", step.id))
+            })?;
+        }
         spec.workspace = spec
             .workspace
             .canonicalize()
@@ -170,14 +221,41 @@ impl Engine {
             }
         }
         let owner = self.owner_of(wf);
-        let session_id = match self.create_session_for(spec.agent, spec.model.clone(), workspace.clone(), owner) {
+        let step_agent = step.agent.unwrap_or(spec.agent);
+        let step_model = step.model.clone().or_else(|| spec.model.clone());
+        let session_id = match self.create_session_for(step_agent, step_model.clone(), workspace.clone(), owner) {
             Ok(Outcome::Ok { session_id: Some(s), .. }) => s,
             Ok(_) | Err(_) => return self.fail_step(wf, i, "could not create a session".into()),
         };
+        if let Some(profile_id) = step.profile_id.clone()
+            && let Some(s) = self.sessions.get_mut(&session_id)
+        {
+            s.profile_id = profile_id;
+        }
+        let route = step.role_id.clone().map(|role_id| {
+            let profile_id = self
+                .sessions
+                .get(&session_id)
+                .map(|s| s.profile_id.clone())
+                .unwrap_or_else(|| default_profile_for_agent(step_agent).to_string());
+            let (role_label, tier) = workflow_step_role_meta(&role_id);
+            let model = step_model.clone().unwrap_or_else(|| "default".into());
+            RouteAttributionWire {
+                role_id,
+                role_label: role_label.into(),
+                tier: tier.as_str().into(),
+                profile_id,
+                model,
+                mode: "auto".into(),
+                activity: Some(format!("워크플로 단계 `{}` 실행 중", step.id)),
+                downgraded_from: None,
+                cross_fallback_from: None,
+            }
+        });
         // Mark running first so the task's terminal state (even an immediate one) finds the step.
         let task_id = Uuid::now_v7();
         self.step_changed(wf, i, StepState::Running { session_id, task_id, workspace })?;
-        match self.start_task_with_id(session_id, prompt, task_id) {
+        match self.start_task_with_id(session_id, prompt, task_id, route) {
             Ok(_) => Ok(()),
             Err(Outcome::Err { message, .. }) => self.fail_step(wf, i, message),
             Err(_) => self.fail_step(wf, i, "could not start".into()),
@@ -325,4 +403,16 @@ fn worktree(repo: &std::path::Path, wf: WorkflowId, step: &str) -> Result<PathBu
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     path.canonicalize().map_err(|e| e.to_string())
+}
+
+fn workflow_step_role_meta(role_id: &str) -> (&'static str, ModelTier) {
+    match role_id {
+        "explorer" => ("탐색·분석", ModelTier::Fast),
+        "verifier" => ("검증·요약", ModelTier::Fast),
+        "security" | "pm" => ("설계·보안 검토", ModelTier::Reasoning),
+        "developer" => ("개발자", ModelTier::Coding),
+        "designer" => ("UI·디자인", ModelTier::Balanced),
+        "qa" => ("품질 보증", ModelTier::Balanced),
+        _ => ("워크플로 에이전트", ModelTier::Balanced),
+    }
 }

@@ -309,12 +309,35 @@ async fn run(mut target: Target, mut cmds: UnboundedReceiver<Outgoing>, events: 
 
 // ---------------------------------------------------------------- view state
 
+/// Per-turn latency and token usage attributed to an `Item::Assistant` message.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TurnMetrics {
+    pub elapsed_ms: Option<u64>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     User(String),
     Assistant(String),
-    Tool { call_id: String, name: String, input: String, result: Option<(bool, String)> },
-    Approval { req: ApprovalRequest, resolution: Option<Resolution> },
+    Tool {
+        call_id: String,
+        name: String,
+        input: String,
+        result: Option<(bool, String)>,
+    },
+    Approval {
+        req: ApprovalRequest,
+        resolution: Option<Resolution>,
+    },
+    WorkflowPlan {
+        plan_id: String,
+        title: String,
+        steps: Vec<PlannedStepWire>,
+        requires_confirmation: bool,
+        resolution: Option<bool>,
+    },
     Notice(String),
 }
 
@@ -332,6 +355,22 @@ pub struct Session {
     pub cost_usd: f64,
     /// Files the agent wrote or captured, most recent last.
     pub artifacts: Vec<PathBuf>,
+    /// Active role/model/activity attribution while a turn is running (`ORCH-07`).
+    pub active_route: Option<RouteAttributionWire>,
+    /// Short human-readable summary of the currently executing tool (e.g. `"Read 실행 중"`).
+    pub active_tool: Option<String>,
+    /// Route attribution pending attachment to the next `Item::Assistant` pushed in this turn.
+    pub pending_route: Option<RouteAttributionWire>,
+    /// Attribution metadata indexed by `items` index for `Item::Assistant` entries.
+    pub assistant_routes: std::collections::HashMap<usize, RouteAttributionWire>,
+    /// Timestamp (`Event.at` in Unix ms) when the current turn's task was created.
+    pub current_task_started_at: Option<i64>,
+    /// Index in `items` of the latest `Item::Assistant` emitted in the current turn.
+    pub last_assistant_idx: Option<usize>,
+    /// Token counts accumulated from `EventBody::Usage` arriving before `AgentMessage`.
+    pub pending_turn_tokens: (u64, u64),
+    /// Per-turn latency and token usage indexed by `items` index for `Item::Assistant` entries.
+    pub assistant_metrics: std::collections::HashMap<usize, TurnMetrics>,
 }
 
 /// Tools whose `file_path` input is a file the agent produced.
@@ -391,6 +430,8 @@ pub struct State {
     /// Most recent events, newest last (audit view).
     pub audit: std::collections::VecDeque<Event>,
     pub admin: Admin,
+    pub routing_preferences: RoutingPreferencesWire,
+    pub providers_loading: bool,
 }
 
 impl State {
@@ -416,6 +457,7 @@ impl State {
             ClientEvent::Disconnected(why) => {
                 self.connected = false;
                 self.status = format!("reconnecting… ({why})");
+                self.providers_loading = false;
             }
             ClientEvent::Host(HostMsg::Event(e)) => {
                 if self.audit.len() == AUDIT_KEEP {
@@ -425,20 +467,30 @@ impl State {
                 self.apply_event(e)
             }
             ClientEvent::Host(HostMsg::QueryResult { result, .. }) => {
-                let a = &mut self.admin;
-                a.error = None;
+                self.admin.error = None;
                 match result {
-                    QueryResult::Devices { devices } => a.devices = Some(devices.clone()),
-                    QueryResult::Skills { skills } => a.skills = Some(skills.clone()),
-                    QueryResult::Accounts { accounts } => a.accounts = Some(accounts.clone()),
-                    QueryResult::Stats { stats } => a.stats = Some(stats.clone()),
-                    QueryResult::Invite { json } => a.invite = Some(json.clone()),
-                    QueryResult::Artifact { artifact } => a.artifact = Some(artifact.clone()),
-                    QueryResult::PromptFavorites { favorites } => a.prompt_favorites = Some(favorites.clone()),
-                    QueryResult::Providers { providers } => a.providers = Some(providers.clone()),
-                    QueryResult::UncertainPublishes { publishes } => a.uncertain_publishes = Some(publishes.clone()),
+                    QueryResult::Devices { devices } => self.admin.devices = Some(devices.clone()),
+                    QueryResult::Skills { skills } => self.admin.skills = Some(skills.clone()),
+                    QueryResult::Accounts { accounts } => self.admin.accounts = Some(accounts.clone()),
+                    QueryResult::Stats { stats } => self.admin.stats = Some(stats.clone()),
+                    QueryResult::Invite { json } => self.admin.invite = Some(json.clone()),
+                    QueryResult::Artifact { artifact } => self.admin.artifact = Some(artifact.clone()),
+                    QueryResult::PromptFavorites { favorites } => self.admin.prompt_favorites = Some(favorites.clone()),
+                    QueryResult::Providers { providers } => {
+                        self.admin.providers = Some(providers.clone());
+                        self.providers_loading = false;
+                    }
+                    QueryResult::RoutingPreferences { preferences } => {
+                        self.routing_preferences = preferences.clone();
+                    }
+                    QueryResult::UncertainPublishes { publishes } => {
+                        self.admin.uncertain_publishes = Some(publishes.clone());
+                    }
                     QueryResult::Done => {}
-                    QueryResult::Error { message } => a.error = Some(message.clone()),
+                    QueryResult::Error { message } => {
+                        self.admin.error = Some(message.clone());
+                        self.providers_loading = false;
+                    }
                 }
             }
             ClientEvent::Host(HostMsg::Delta { session_id, text, .. }) => {
@@ -492,6 +544,14 @@ impl State {
                     task: None,
                     cost_usd: 0.0,
                     artifacts: vec![],
+                    active_route: None,
+                    active_tool: None,
+                    pending_route: None,
+                    assistant_routes: std::collections::HashMap::new(),
+                    current_task_started_at: None,
+                    last_assistant_idx: None,
+                    pending_turn_tokens: (0, 0),
+                    assistant_metrics: std::collections::HashMap::new(),
                 });
             }
             return;
@@ -523,10 +583,24 @@ impl State {
         }
         let Some(s) = self.session_mut(e.session_id) else { return };
         match &e.body {
-            EventBody::TaskCreated { text } => s.items.push(Item::User(text.clone())),
+            EventBody::TaskCreated { text } => {
+                s.items.push(Item::User(text.clone()));
+                s.current_task_started_at = Some(e.at);
+                s.last_assistant_idx = None;
+                s.pending_turn_tokens = (0, 0);
+            }
             EventBody::TaskStateChanged { state } => {
                 if let Some(t) = e.task_id {
                     s.task = Some((t, state.clone()));
+                }
+                if matches!(state, TaskState::Completed)
+                    && let (Some(idx), Some(started_at)) = (s.last_assistant_idx, s.current_task_started_at)
+                {
+                    let computed = (e.at - started_at).max(0) as u64;
+                    let entry = s.assistant_metrics.entry(idx).or_default();
+                    if entry.elapsed_ms.is_none() || (e.at >= started_at && computed > entry.elapsed_ms.unwrap_or(0)) {
+                        entry.elapsed_ms = Some(computed);
+                    }
                 }
                 match state {
                     TaskState::Failed { reason } => s.items.push(Item::Notice(format!("작업 실패: {reason}"))),
@@ -538,13 +612,37 @@ impl State {
                 }
                 if state.is_terminal() || *state == TaskState::Interrupted {
                     s.streaming.clear();
+                    s.active_tool = None;
+                    s.active_route = None;
+                    s.pending_route = None;
+                    s.current_task_started_at = None;
+                    s.last_assistant_idx = None;
+                    s.pending_turn_tokens = (0, 0);
                 }
+            }
+            EventBody::RouteAssigned { attribution } => {
+                s.active_route = Some(attribution.clone());
+                s.pending_route = Some(attribution.clone());
             }
             EventBody::AgentMessage { text } => {
                 s.streaming.clear();
+                let idx = s.items.len();
                 s.items.push(Item::Assistant(text.clone()));
+                s.last_assistant_idx = Some(idx);
+                if let Some(route) = s.pending_route.clone() {
+                    s.assistant_routes.insert(idx, route);
+                }
+                let (in_tok, out_tok) = std::mem::take(&mut s.pending_turn_tokens);
+                let elapsed_ms = s.current_task_started_at.map(|started| (e.at - started).max(0) as u64);
+                let metrics = s.assistant_metrics.entry(idx).or_default();
+                if elapsed_ms.is_some() {
+                    metrics.elapsed_ms = elapsed_ms;
+                }
+                metrics.input_tokens = metrics.input_tokens.saturating_add(in_tok);
+                metrics.output_tokens = metrics.output_tokens.saturating_add(out_tok);
             }
             EventBody::ToolStarted { call_id, name, input } => {
+                s.active_tool = Some(summarize_tool_activity(name, input));
                 if WRITE_TOOLS.contains(&name.as_str())
                     && let Some(p) = input.get("file_path").or(input.get("notebook_path")).and_then(|v| v.as_str())
                 {
@@ -558,6 +656,7 @@ impl State {
                 })
             }
             EventBody::ToolFinished { call_id, ok, output } => {
+                s.active_tool = None;
                 if let Some(Item::Tool { result, name, .. }) =
                     s.items.iter_mut().rev().find(|i| matches!(i, Item::Tool { call_id: c, .. } if c == call_id))
                 {
@@ -579,10 +678,41 @@ impl State {
                     *resolution = Some(r.clone());
                 }
             }
+            EventBody::WorkflowPlanProposed { plan_id, title, steps, requires_confirmation } => {
+                s.items.push(Item::WorkflowPlan {
+                    plan_id: plan_id.clone(),
+                    title: title.clone(),
+                    steps: steps.clone(),
+                    requires_confirmation: *requires_confirmation,
+                    resolution: None,
+                });
+            }
+            EventBody::WorkflowPlanResolved { plan_id, approved } => {
+                if let Some(Item::WorkflowPlan { resolution, .. }) = s
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|i| matches!(i, Item::WorkflowPlan { plan_id: pid, .. } if pid == plan_id))
+                {
+                    *resolution = Some(*approved);
+                }
+            }
             EventBody::PolicyDecision { tool, allowed: false, reason } => {
                 s.items.push(Item::Notice(format!("정책이 {tool} 실행을 차단했습니다: {reason}")))
             }
-            EventBody::Usage { cost_usd: Some(c), .. } => s.cost_usd += c,
+            EventBody::Usage { input_tokens, output_tokens, cost_usd } => {
+                if let Some(c) = cost_usd {
+                    s.cost_usd += c;
+                }
+                if let Some(idx) = s.last_assistant_idx {
+                    let entry = s.assistant_metrics.entry(idx).or_default();
+                    entry.input_tokens = entry.input_tokens.saturating_add(*input_tokens);
+                    entry.output_tokens = entry.output_tokens.saturating_add(*output_tokens);
+                } else {
+                    s.pending_turn_tokens.0 = s.pending_turn_tokens.0.saturating_add(*input_tokens);
+                    s.pending_turn_tokens.1 = s.pending_turn_tokens.1.saturating_add(*output_tokens);
+                }
+            }
             EventBody::ArtifactDeleted { requested, path } => s.artifacts.retain(|p| p != requested && p != path),
             _ => {}
         }
@@ -597,6 +727,28 @@ pub fn summarize(input: &serde_json::Value) -> String {
         }
     }
     input.to_string()
+}
+
+/// Short, secret-safe label describing an in-flight tool invocation (`"Read 실행 중"`).
+pub fn summarize_tool_activity(name: &str, input: &serde_json::Value) -> String {
+    let display_name = name.strip_prefix("mcp__pao__").unwrap_or(name);
+    if let Some(file_name) = input
+        .get("file_path")
+        .or_else(|| input.get("notebook_path"))
+        .or_else(|| input.get("path"))
+        .and_then(|v| v.as_str())
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+    {
+        return format!("{display_name} 실행 중 ({file_name})");
+    }
+    if let Some(url) = input.get("url").and_then(|v| v.as_str())
+        && let Some(origin) = pao_core::extract_origin(url, false)
+    {
+        return format!("{display_name} 실행 중 ({origin})");
+    }
+    format!("{display_name} 실행 중")
 }
 
 #[cfg(test)]
@@ -818,6 +970,10 @@ mod admin_tests {
                 depends_on: vec![],
                 isolate: false,
                 timeout_secs: None,
+                role_id: None,
+                profile_id: None,
+                model: None,
+                agent: None,
             }],
             max_parallel: 1,
             budget_usd: None,
@@ -892,5 +1048,117 @@ mod artifact_tests {
         assert_eq!(st.session(s).unwrap().artifacts, [PathBuf::from("/w/.pao-shots/1.png"), PathBuf::from("/w/r.md")]);
         st.apply(&ev(6, EventBody::ArtifactDeleted { requested: "/w/r.md".into(), path: "/private/w/r.md".into() }));
         assert_eq!(st.session(s).unwrap().artifacts, [PathBuf::from("/w/.pao-shots/1.png")]);
+    }
+
+    #[test]
+    fn route_attribution_tool_activity_workflow_plan_and_turn_metrics() {
+        let (s, t1, t2) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let ev_at = |seq, at, task_id, body| {
+            ClientEvent::Host(HostMsg::Event(Event { seq, id: Uuid::now_v7(), at, session_id: s, task_id, body }))
+        };
+        let mut st = State::default();
+        st.apply(&ev_at(
+            1,
+            1_000,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: Some(AUTO_MODEL_ID.into()),
+                workspace: "/w".into(),
+            },
+        ));
+        st.apply(&ev_at(2, 2_000, Some(t1), EventBody::TaskCreated { text: "설계해줘".into() }));
+        let route = RouteAttributionWire {
+            role_id: "architect".into(),
+            role_label: "아키텍트".into(),
+            tier: "high".into(),
+            profile_id: "claude-cli".into(),
+            model: "claude-opus-4-1".into(),
+            mode: "auto".into(),
+            activity: Some("구조 분석 중".into()),
+            downgraded_from: None,
+            cross_fallback_from: None,
+        };
+        st.apply(&ev_at(3, 2_050, Some(t1), EventBody::RouteAssigned { attribution: route.clone() }));
+        st.apply(&ev_at(
+            4,
+            2_100,
+            Some(t1),
+            EventBody::ToolStarted {
+                call_id: "c1".into(),
+                name: "Read".into(),
+                input: json!({"file_path": "/w/src/lib.rs"}),
+            },
+        ));
+        assert_eq!(st.session(s).unwrap().active_tool.as_deref(), Some("Read 실행 중 (lib.rs)"));
+        assert_eq!(st.session(s).unwrap().active_route.as_ref(), Some(&route));
+
+        st.apply(&ev_at(
+            5,
+            2_250,
+            Some(t1),
+            EventBody::ToolFinished { call_id: "c1".into(), ok: true, output: "ok".into() },
+        ));
+        assert!(st.session(s).unwrap().active_tool.is_none());
+
+        // Usage arriving before AgentMessage accumulates in pending_turn_tokens.
+        st.apply(&ev_at(6, 2_400, Some(t1), EventBody::Usage { input_tokens: 100, output_tokens: 40, cost_usd: None }));
+        st.apply(&ev_at(7, 3_500, Some(t1), EventBody::AgentMessage { text: "설계 완료".into() }));
+        // Usage arriving after AgentMessage in the same turn adds to the same TurnMetrics.
+        st.apply(&ev_at(
+            8,
+            3_600,
+            Some(t1),
+            EventBody::Usage { input_tokens: 50, output_tokens: 20, cost_usd: Some(0.12) },
+        ));
+        st.apply(&ev_at(9, 3_800, Some(t1), EventBody::TaskStateChanged { state: TaskState::Completed }));
+
+        let sess = st.session(s).unwrap();
+        let assistant_idx = sess.items.iter().position(|it| matches!(it, Item::Assistant(_))).unwrap();
+        assert_eq!(sess.assistant_routes.get(&assistant_idx), Some(&route));
+        assert_eq!(
+            sess.assistant_metrics.get(&assistant_idx),
+            Some(&TurnMetrics { elapsed_ms: Some(1_800), input_tokens: 150, output_tokens: 60 })
+        );
+        assert!(sess.active_route.is_none());
+        assert!(sess.active_tool.is_none());
+        assert!(sess.current_task_started_at.is_none());
+
+        // Workflow plan proposal & resolution in turn 2.
+        let step = PlannedStepWire {
+            id: "s1".into(),
+            role_id: "developer".into(),
+            role_label: "개발자".into(),
+            tier: "medium".into(),
+            profile_id: "claude-cli".into(),
+            model: "sonnet".into(),
+            parallel_group: 0,
+            summary: "모듈 구현".into(),
+            depends_on: vec![],
+        };
+        st.apply(&ev_at(
+            10,
+            4_000,
+            Some(t2),
+            EventBody::WorkflowPlanProposed {
+                plan_id: "plan-1".into(),
+                title: "복합 작업 계획".into(),
+                steps: vec![step.clone()],
+                requires_confirmation: true,
+            },
+        ));
+        st.apply(&ev_at(
+            11,
+            4_100,
+            Some(t2),
+            EventBody::WorkflowPlanResolved { plan_id: "plan-1".into(), approved: true },
+        ));
+        assert!(st.session(s).unwrap().items.contains(&Item::WorkflowPlan {
+            plan_id: "plan-1".into(),
+            title: "복합 작업 계획".into(),
+            steps: vec![step],
+            requires_confirmation: true,
+            resolution: Some(true),
+        }));
     }
 }

@@ -1,6 +1,6 @@
-//! Antigravity CLI via `agy -p --input-format stream-json --output-format stream-json`.
-//! Enforces `--sandbox`, `--disable-slash-commands`, and host-controlled `--settings`
-//! without ever passing `--dangerously-skip-permissions`.
+//! Antigravity CLI via `agy --input-format stream-json --output-format stream-json`.
+//! Enforces `--sandbox` and `--disable-slash-commands` without ever passing
+//! `--dangerously-skip-permissions`.
 
 use crate::{AgentControl, AgentEvent, StartSpec};
 use serde_json::{Value, json};
@@ -28,12 +28,23 @@ pub(crate) fn spawn(
         .spawn()?;
     let mut stdin = child.stdin.take().expect("piped");
     let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let mut pending_prefix = spec.append_system_prompt.filter(|s| !s.trim().is_empty());
 
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 ctrl = control.recv() => {
                     let Some(ctrl) = ctrl else { break };
+                    let ctrl = match ctrl {
+                        AgentControl::Send(text) => {
+                            let merged = match pending_prefix.take() {
+                                Some(prefix) => format!("{prefix}\n\n{text}"),
+                                None => text,
+                            };
+                            AgentControl::Send(merged)
+                        }
+                        other => other,
+                    };
                     let mut line = encode(ctrl).to_string();
                     line.push('\n');
                     if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
@@ -56,24 +67,33 @@ pub(crate) fn spawn(
     Ok(())
 }
 
+fn normalize_agy_model(model: &str) -> &str {
+    match model.trim() {
+        "gemini-2.5-pro" => "gemini-4-neon-high",
+        "gemini-2.5-flash" => "gemini-4-carbon-low",
+        other => other,
+    }
+}
+
 /// Constructs CLI arguments for `agy`.
 ///
 /// Security invariant: NEVER passes `--dangerously-skip-permissions`.
+/// Note: `agy` treats `-p` as taking a prompt value, so `--input-format stream-json`
+/// must NOT be preceded by `-p` (and `--settings` rejects Claude-specific `sandbox` keys).
 fn build_args(spec: &StartSpec) -> Vec<String> {
     let mut args = vec![
-        "-p".into(),
         "--input-format".into(),
         "stream-json".into(),
         "--output-format".into(),
         "stream-json".into(),
         "--sandbox".into(),
         "--disable-slash-commands".into(),
-        "--settings".into(),
-        sandbox_settings(&spec.deny_read).to_string(),
     ];
-    if let Some(m) = &spec.model {
+    if let Some(m) = &spec.model
+        && !m.trim().is_empty()
+    {
         args.push("--model".into());
-        args.push(m.clone());
+        args.push(normalize_agy_model(m).to_string());
     }
     if let Some(r) = &spec.resume_token {
         args.push("--resume".into());
@@ -82,24 +102,10 @@ fn build_args(spec: &StartSpec) -> Vec<String> {
     args
 }
 
-fn sandbox_settings(deny_read: &[std::path::PathBuf]) -> Value {
-    let mut deny: Vec<String> =
-        ["~/.ssh", "~/.aws", "~/.gnupg", "~/Library/Keychains", "~/.claude", "~/.codex"].map(String::from).into();
-    deny.extend(deny_read.iter().map(|p| p.display().to_string()));
-    json!({
-        "sandbox": {
-            "enabled": true,
-            "autoAllowBashIfSandboxed": false,
-            "allowUnsandboxedCommands": false,
-            "filesystem": { "denyRead": deny }
-        }
-    })
-}
-
 fn encode(ctrl: AgentControl) -> Value {
     match ctrl {
         AgentControl::Send(text) => {
-            json!({ "type": "user", "message": { "role": "user", "content": text } })
+            json!({ "event": "user", "message": { "role": "user", "content": text } })
         }
         AgentControl::Respond { native_id, allow, input, reason } => {
             let response = if allow {
@@ -121,6 +127,58 @@ fn encode(ctrl: AgentControl) -> Value {
 
 pub(crate) fn parse(v: &Value) -> Vec<AgentEvent> {
     let s = |p: &str| v.pointer(p).and_then(Value::as_str);
+    let n = |p: &str| v.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+
+    // Native `agy --output-format stream-json` envelope (`{"event": ...}`).
+    if let Some(event) = s("/event") {
+        return match event {
+            "init" => {
+                let resume_token = s("/conversation_id").filter(|id| !id.is_empty()).map(String::from);
+                vec![AgentEvent::Attached { resume_token }]
+            }
+            "step_update" => {
+                if s("/step_update/step_type") == Some("agent_response")
+                    && let Some(delta) = s("/step_update/text_delta")
+                    && !delta.is_empty()
+                {
+                    vec![AgentEvent::TextDelta(delta.into())]
+                } else {
+                    vec![]
+                }
+            }
+            "result" => {
+                let mut out = Vec::new();
+                let status = s("/result/status");
+                let err_msg = s("/result/error").filter(|e| !e.is_empty());
+                let is_error = status != Some("SUCCESS") || err_msg.is_some();
+                if !is_error
+                    && let Some(resp) = s("/result/response")
+                    && !resp.is_empty()
+                {
+                    out.push(AgentEvent::Message(resp.into()));
+                }
+                if v.pointer("/result/usage").is_some_and(Value::is_object) {
+                    out.push(AgentEvent::Usage {
+                        input_tokens: n("/result/usage/input_tokens") + n("/result/usage/cache_read_tokens"),
+                        output_tokens: n("/result/usage/output_tokens"),
+                        cost_usd: v.pointer("/result/total_cost_usd").and_then(Value::as_f64),
+                    });
+                }
+                out.push(AgentEvent::TurnEnded {
+                    ok: !is_error,
+                    error: is_error.then(|| {
+                        err_msg
+                            .or_else(|| s("/result/response").filter(|r| !r.is_empty()))
+                            .unwrap_or("agy turn failed")
+                            .to_string()
+                    }),
+                });
+                out
+            }
+            _ => vec![],
+        };
+    }
+
     match s("/type") {
         Some("system") if s("/subtype") == Some("init") => {
             let resume_token = s("/session_id").or_else(|| s("/conversation_id")).map(String::from);
@@ -218,19 +276,29 @@ mod tests {
             !args.iter().any(|a| a == "--dangerously-skip-permissions"),
             "must never pass --dangerously-skip-permissions"
         );
+        assert!(!args.iter().any(|a| a == "-p"), "must not pass -p before --input-format in agy stream-json mode");
         assert!(args.iter().any(|a| a == "--sandbox"));
         assert!(args.iter().any(|a| a == "--disable-slash-commands"));
 
-        let settings_idx = args.iter().position(|a| a == "--settings").expect("--settings flag");
-        let settings: Value = serde_json::from_str(&args[settings_idx + 1]).expect("valid settings json");
-        let deny = settings["sandbox"]["filesystem"]["denyRead"].as_array().expect("denyRead array");
-        for required in ["~/.ssh", "~/.aws", "~/.gnupg", "~/Library/Keychains", "~/.claude", "~/.codex", "/var/lib/pao"]
-        {
-            assert!(deny.iter().any(|v| v == required), "missing denyRead entry: {required}");
-        }
+        let in_idx = args.iter().position(|a| a == "--input-format").expect("--input-format flag");
+        assert_eq!(args[in_idx + 1], "stream-json");
+        let out_idx = args.iter().position(|a| a == "--output-format").expect("--output-format flag");
+        assert_eq!(args[out_idx + 1], "stream-json");
 
         let model_idx = args.iter().position(|a| a == "--model").expect("--model flag");
-        assert_eq!(args[model_idx + 1], "gemini-2.5-pro");
+        assert_eq!(args[model_idx + 1], "gemini-4-neon-high", "legacy gemini-2.5-pro should map to live agy model");
+
+        let mut flash_spec = sample_spec();
+        flash_spec.model = Some("gemini-2.5-flash".into());
+        let flash_args = build_args(&flash_spec);
+        let flash_idx = flash_args.iter().position(|a| a == "--model").expect("--model flag");
+        assert_eq!(flash_args[flash_idx + 1], "gemini-4-carbon-low");
+
+        let mut native_spec = sample_spec();
+        native_spec.model = Some("gemini-4-carbon-medium".into());
+        let native_args = build_args(&native_spec);
+        let native_idx = native_args.iter().position(|a| a == "--model").expect("--model flag");
+        assert_eq!(native_args[native_idx + 1], "gemini-4-carbon-medium");
 
         let resume_idx = args.iter().position(|a| a == "--resume").expect("--resume flag");
         assert_eq!(args[resume_idx + 1], "conv-123");
@@ -239,7 +307,7 @@ mod tests {
     #[test]
     fn encodes_send_and_respond() {
         let send = encode(AgentControl::Send("hello".into()));
-        assert_eq!(send, json!({ "type": "user", "message": { "role": "user", "content": "hello" } }));
+        assert_eq!(send, json!({ "event": "user", "message": { "role": "user", "content": "hello" } }));
 
         let allow = encode(AgentControl::Respond {
             native_id: "req-1".into(),
@@ -351,6 +419,55 @@ mod tests {
         assert_eq!(
             parse(&result_err_no_usage),
             vec![AgentEvent::TurnEnded { ok: false, error: Some("failed".into()) }]
+        );
+
+        // Live `agy --output-format stream-json` envelope (`{"event": ...}`).
+        let agy_init = json!({
+            "event": "init",
+            "conversation_id": "4897ba2b-4817-47ba-a455-38bfd1a338fe",
+            "init": { "model": "gemini-4-carbon-low" }
+        });
+        assert_eq!(
+            parse(&agy_init),
+            vec![AgentEvent::Attached { resume_token: Some("4897ba2b-4817-47ba-a455-38bfd1a338fe".into()) }]
+        );
+
+        let agy_delta = json!({
+            "event": "step_update",
+            "step_update": { "step_type": "agent_response", "state": "ACTIVE", "text_delta": "OK" }
+        });
+        assert_eq!(parse(&agy_delta), vec![AgentEvent::TextDelta("OK".into())]);
+
+        let agy_result_ok = json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "4897ba2b-4817-47ba-a455-38bfd1a338fe",
+                "status": "SUCCESS",
+                "response": "OK\n",
+                "usage": { "input_tokens": 100, "output_tokens": 5, "cache_read_tokens": 20 }
+            }
+        });
+        assert_eq!(
+            parse(&agy_result_ok),
+            vec![
+                AgentEvent::Message("OK\n".into()),
+                AgentEvent::Usage { input_tokens: 120, output_tokens: 5, cost_usd: None },
+                AgentEvent::TurnEnded { ok: true, error: None }
+            ]
+        );
+
+        let agy_result_err = json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "",
+                "status": "ERROR",
+                "response": "",
+                "error": "invalid model selection"
+            }
+        });
+        assert_eq!(
+            parse(&agy_result_err),
+            vec![AgentEvent::TurnEnded { ok: false, error: Some("invalid model selection".into()) }]
         );
     }
 }

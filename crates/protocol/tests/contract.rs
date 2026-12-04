@@ -95,6 +95,9 @@ fn v21_additive_query_and_result_round_trip() {
                         verification: "verified".into(),
                         failure_reason: None,
                     }],
+                    connected: true,
+                    connection_reason: None,
+                    quota: None,
                 },
                 ProviderStatusWire {
                     id: "agy-cli".into(),
@@ -107,6 +110,9 @@ fn v21_additive_query_and_result_round_trip() {
                     display_name: "Antigravity CLI (agy)".into(),
                     default_model: "gemini-2.5-pro".into(),
                     models: vec![],
+                    connected: false,
+                    connection_reason: Some("CLI 미설치".into()),
+                    quota: None,
                 },
             ],
         },
@@ -143,4 +149,142 @@ fn v21_additive_query_and_result_round_trip() {
     };
     let ev_json = serde_json::to_value(&switched_ev).unwrap();
     assert_eq!(serde_json::from_value::<pao_protocol::EventBody>(ev_json).unwrap(), switched_ev);
+}
+
+#[test]
+fn runtime_auto_routing_and_quota_wire_backward_compat_and_round_trip() {
+    use pao_protocol::{
+        AUTO_MODEL_ID, AgentKind, Command, EventBody, PlannedStepWire, ProviderQuotaBucketWire,
+        ProviderQuotaStatusWire, ProviderStatusWire, Query, QueryResult, RouteAttributionWire, RoutingPreferencesWire,
+        StepSpec, is_auto_model,
+    };
+
+    assert!(is_auto_model(AUTO_MODEL_ID));
+    assert!(is_auto_model(" Auto "));
+    assert!(!is_auto_model("sonnet"));
+
+    // v1 ProviderStatusWire without connected / quota fields must still deserialize.
+    let legacy_provider_json = r#"{
+        "id": "claude-cli",
+        "provider": "anthropic",
+        "runtime": "claude_cli",
+        "billing": "unknown (CLI)",
+        "egress": "approved_cloud",
+        "gate_ready": true,
+        "gate_reason": null
+    }"#;
+    let legacy_provider: ProviderStatusWire = serde_json::from_str(legacy_provider_json).unwrap();
+    assert!(!legacy_provider.connected);
+    assert!(legacy_provider.connection_reason.is_none());
+    assert!(legacy_provider.quota.is_none());
+
+    // v1 StepSpec without role_id/profile_id/model/agent must deserialize and serialize unchanged.
+    let legacy_step_json = r#"{"id":"s1","prompt":"check","depends_on":[],"isolate":false,"timeout_secs":null}"#;
+    let legacy_step: StepSpec = serde_json::from_str(legacy_step_json).unwrap();
+    assert!(legacy_step.role_id.is_none());
+    assert!(legacy_step.model.is_none());
+    assert_eq!(
+        serde_json::to_value(&legacy_step).unwrap(),
+        serde_json::from_str::<serde_json::Value>(legacy_step_json).unwrap()
+    );
+
+    // RoutingPreferencesWire defaults: complex_plan_confirm=true, cross_platform_fallback=false.
+    let prefs: RoutingPreferencesWire = serde_json::from_str("{}").unwrap();
+    assert!(prefs.complex_plan_confirm);
+    assert!(!prefs.cross_platform_fallback);
+    assert!(prefs.cross_platform_priority.is_empty());
+
+    for q in [Query::RefreshProviderQuotas, Query::RoutingPreferences] {
+        let v = serde_json::to_value(&q).unwrap();
+        assert_eq!(serde_json::from_value::<Query>(v).unwrap(), q);
+    }
+
+    let quota = ProviderQuotaStatusWire {
+        supported: true,
+        summary: "Gemini 5h 94% · Weekly 28%".into(),
+        buckets: vec![ProviderQuotaBucketWire {
+            label: "Gemini Models".into(),
+            window: "Five Hour Limit Remaining".into(),
+            remaining_percent: Some(94),
+            reset_at: Some("2026-12-05 03:49 KST".into()),
+        }],
+        pao_input_tokens: 1200,
+        pao_output_tokens: 450,
+        pao_cost_micros: 125_000,
+        note: None,
+    };
+    assert!((quota.pao_cost_usd() - 0.125).abs() < 1e-9);
+
+    let pref_result = QueryResult::RoutingPreferences {
+        preferences: RoutingPreferencesWire {
+            complex_plan_confirm: false,
+            cross_platform_fallback: true,
+            cross_platform_priority: vec!["claude-cli".into(), "agy-cli".into()],
+        },
+    };
+    assert_eq!(
+        serde_json::from_value::<QueryResult>(serde_json::to_value(&pref_result).unwrap()).unwrap(),
+        pref_result
+    );
+
+    let sid = pao_protocol::Uuid::now_v7();
+    for cmd in [
+        Command::UpdateRoutingPreferences { preferences: RoutingPreferencesWire::default() },
+        Command::RespondWorkflowPlan { session_id: sid, plan_id: "plan-1".into(), approve: true },
+    ] {
+        let v = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+    }
+
+    for ev in [
+        EventBody::RouteAssigned {
+            attribution: RouteAttributionWire {
+                role_id: "developer".into(),
+                role_label: "개발자".into(),
+                tier: "coding".into(),
+                profile_id: "agy-cli".into(),
+                model: "gemini-4-neon-high".into(),
+                mode: "auto".into(),
+                activity: Some("코드 구현 응답 작성 중".into()),
+                downgraded_from: None,
+                cross_fallback_from: None,
+            },
+        },
+        EventBody::WorkflowPlanProposed {
+            plan_id: "plan-1".into(),
+            title: "복합 작업 실행 계획".into(),
+            steps: vec![PlannedStepWire {
+                id: "s1".into(),
+                role_id: "researcher".into(),
+                role_label: "탐색".into(),
+                tier: "fast".into(),
+                profile_id: "agy-cli".into(),
+                model: "gemini-4-carbon-low".into(),
+                parallel_group: 1,
+                summary: "관련 코드 조사".into(),
+                depends_on: vec![],
+            }],
+            requires_confirmation: true,
+        },
+        EventBody::WorkflowPlanResolved { plan_id: "plan-1".into(), approved: true },
+    ] {
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(serde_json::from_value::<EventBody>(v).unwrap(), ev);
+    }
+
+    let step_with_route = StepSpec {
+        id: "s1".into(),
+        prompt: "implement".into(),
+        depends_on: vec![],
+        isolate: false,
+        timeout_secs: None,
+        role_id: Some("developer".into()),
+        profile_id: Some("agy-cli".into()),
+        model: Some("gemini-4-neon-high".into()),
+        agent: Some(AgentKind::Agy),
+    };
+    assert_eq!(
+        serde_json::from_value::<StepSpec>(serde_json::to_value(&step_with_route).unwrap()).unwrap(),
+        step_with_route
+    );
 }

@@ -15,8 +15,9 @@
 //! - `ADR-009`: Catalog models start as `Candidate` and transition to `Verified` or
 //!   `Failed { reason }` only from live turn outcomes.
 
+use pao_core::orchestration::ModelTier;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 /// CLI flags or settings fragments that bypass Host permission interception or OS sandboxing (`POL-AUTH-04`).
@@ -397,6 +398,111 @@ impl ConnectionProfile {
 
         Ok(target_model.to_string())
     }
+
+    /// Resolves the preferred non-failed catalog model for `tier` within this profile (`ORCH-07`).
+    ///
+    /// Returns `None` when no tier-specific model matches or all matching models are `Failed`.
+    /// First-live-catalog fallback is handled by [`Self::tier_fallback_models`].
+    pub fn model_for_tier(&self, tier: ModelTier) -> Option<String> {
+        let live: Vec<&str> = self
+            .models
+            .iter()
+            .filter(|m| !matches!(m.verification, ModelVerificationState::Failed { .. }))
+            .map(|m| m.model_id.as_str())
+            .collect();
+
+        if self.provider == ProviderKind::Local || self.runtime == RuntimeKind::LocalApi || self.id == "ollama-local" {
+            if let Some(first) = live.first() {
+                return Some((*first).to_string());
+            }
+            if self.models.is_empty() && is_safe_model_id(&self.default_model) {
+                return Some(self.default_model.clone());
+            }
+            return None;
+        }
+
+        if live.is_empty() {
+            return None;
+        }
+
+        if self.runtime == RuntimeKind::AgyCli || self.id == "agy-cli" {
+            let preferred: &[&str] = match tier {
+                ModelTier::Reasoning => &["gemini-4-neon-high", "claude-opus-5-5-high", "gemini-4-neon-medium"],
+                ModelTier::Coding => &["gemini-4-neon-high", "claude-sonnet-5-5-high", "gemini-4-carbon-high"],
+                ModelTier::Balanced | ModelTier::Vision => {
+                    &["gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-neon-medium"]
+                }
+                ModelTier::Fast => &["gemini-4-carbon-low", "gemini-4-carbon-medium"],
+                ModelTier::Local => return None,
+            };
+            return pick_live_exact(&live, preferred);
+        }
+
+        if self.provider == ProviderKind::Anthropic || matches!(self.id.as_str(), "claude-cli" | "anthropic-direct") {
+            let families: &[&str] = match tier {
+                ModelTier::Reasoning => &["opus", "sonnet", "haiku"],
+                ModelTier::Coding | ModelTier::Balanced | ModelTier::Vision => &["sonnet", "opus", "haiku"],
+                ModelTier::Fast => &["haiku", "sonnet"],
+                ModelTier::Local => return None,
+            };
+            return pick_live_by_family(&live, families);
+        }
+
+        if self.provider == ProviderKind::OpenAI
+            || matches!(self.runtime, RuntimeKind::CodexCli | RuntimeKind::OpenCodeCli)
+            || matches!(self.id.as_str(), "codex-cli" | "openai-direct" | "opencode-cli")
+        {
+            let preferred: &[&str] = match tier {
+                ModelTier::Reasoning | ModelTier::Coding => {
+                    &["o3", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-4.1", "gpt-5-codex", "gpt-5.5", "gpt-5.1-codex-mini"]
+                }
+                ModelTier::Balanced | ModelTier::Vision => &["gpt-5.2-codex", "gpt-4.1", "gpt-5-codex", "gpt-5.5"],
+                ModelTier::Fast => &["gpt-5.1-codex-mini", "gpt-4.1-mini", "o4-mini"],
+                ModelTier::Local => return None,
+            };
+            return pick_live_exact(&live, preferred);
+        }
+
+        if self.provider == ProviderKind::Google
+            || self.runtime == RuntimeKind::GeminiCli
+            || matches!(self.id.as_str(), "gemini-cli" | "google-direct")
+        {
+            let preferred: &[&str] = match tier {
+                ModelTier::Reasoning | ModelTier::Coding => &["gemini-2.5-pro"],
+                ModelTier::Balanced | ModelTier::Fast | ModelTier::Vision => &["gemini-2.5-flash"],
+                ModelTier::Local => return None,
+            };
+            return pick_live_exact(&live, preferred);
+        }
+
+        None
+    }
+
+    /// Collects ordered `(tier, model_id)` candidates starting at `start_tier` and walking
+    /// `start_tier.downgrade_chain()` without duplicate `model_id`s (`ORCH-07`, `ORCH-09`).
+    /// Falls back to the first non-failed catalog model when no tier-specific match exists.
+    pub fn tier_fallback_models(&self, start_tier: ModelTier) -> Vec<(ModelTier, String)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let chain = start_tier.downgrade_chain();
+        for tier in std::iter::once(start_tier).chain(chain.iter().copied()) {
+            if let Some(model_id) = self.model_for_tier(tier)
+                && seen.insert(model_id.clone())
+            {
+                out.push((tier, model_id));
+            }
+        }
+        if out.is_empty() {
+            if let Some(first_live) =
+                self.models.iter().find(|m| !matches!(m.verification, ModelVerificationState::Failed { .. }))
+            {
+                out.push((start_tier, first_live.model_id.clone()));
+            } else if self.models.is_empty() && is_safe_model_id(&self.default_model) {
+                out.push((start_tier, self.default_model.clone()));
+            }
+        }
+        out
+    }
 }
 
 /// Per-author daily and monthly budget/token envelope (`POL-BUDGET-05`).
@@ -629,6 +735,23 @@ impl ProviderRegistry {
         Ok(())
     }
 
+    /// Explicitly promotes an existing profile to `RolloutStage::Full` with verified
+    /// isolation flags on Owner opt-in (`~/.pao/provider_approvals.json`).
+    /// Still re-validates forbidden bypass flags (`POL-AUTH-04`) before committing.
+    pub fn approve_profile(&mut self, profile_id: &str) -> Result<(), ProviderError> {
+        let mut profile = self
+            .profiles
+            .get(profile_id)
+            .cloned()
+            .ok_or_else(|| ProviderError::UnknownProfile(profile_id.to_string()))?;
+        profile.capabilities.host_approval_verified = true;
+        profile.capabilities.setting_isolation_verified = true;
+        profile.capabilities.sandbox_verified = true;
+        profile.capabilities.supports_cancel = true;
+        profile.rollout_stage = RolloutStage::Full;
+        self.register(profile)
+    }
+
     pub fn get(&self, id: &str) -> Option<&ConnectionProfile> {
         self.profiles.get(id)
     }
@@ -727,6 +850,32 @@ impl ProviderRegistry {
         Ok(())
     }
 
+    /// Returns eligible cross-platform fallback profiles in Owner-specified `priority_order`
+    /// (`ORCH-09` Fail-Closed: excludes `exclude_profile_id`, requires live connectivity in
+    /// `connected_ids`, and enforces `profile.check_eligibility(req).is_ok()`).
+    pub fn cross_platform_candidates(
+        &self,
+        exclude_profile_id: &str,
+        priority_order: &[String],
+        connected_ids: &HashSet<String>,
+        req: &ProviderSelectionRequest,
+    ) -> Vec<&ConnectionProfile> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for id in priority_order {
+            if id == exclude_profile_id || !connected_ids.contains(id) || !seen.insert(id.as_str()) {
+                continue;
+            }
+            let Some(profile) = self.profiles.get(id) else {
+                continue;
+            };
+            if profile.check_eligibility(req).is_ok() {
+                out.push(profile);
+            }
+        }
+        out
+    }
+
     fn ordered_candidates(&self) -> Vec<&ConnectionProfile> {
         let mut out = Vec::with_capacity(self.profiles.len());
         for &known_id in DEFAULT_PRIORITY_ORDER {
@@ -772,6 +921,28 @@ pub fn is_safe_model_id(model_id: &str) -> bool {
 
 fn looks_like_plaintext_secret(s: &str) -> bool {
     SECRET_VALUE_PREFIXES.iter().any(|prefix| s.contains(prefix))
+}
+
+fn pick_live_exact(live: &[&str], preferred: &[&str]) -> Option<String> {
+    for target in preferred {
+        if let Some(found) = live.iter().find(|m| m.eq_ignore_ascii_case(target)) {
+            return Some((*found).to_string());
+        }
+    }
+    None
+}
+
+fn pick_live_by_family(live: &[&str], families: &[&str]) -> Option<String> {
+    for fam in families {
+        if let Some(exact) = live.iter().find(|m| m.eq_ignore_ascii_case(fam)) {
+            return Some((*exact).to_string());
+        }
+        let fam_lower = fam.to_ascii_lowercase();
+        if let Some(partial) = live.iter().find(|m| m.to_ascii_lowercase().contains(&fam_lower)) {
+            return Some((*partial).to_string());
+        }
+    }
+    None
 }
 
 fn default_connection_profiles() -> Vec<ConnectionProfile> {
@@ -823,10 +994,15 @@ fn default_connection_profiles() -> Vec<ConnectionProfile> {
             display_name: "Antigravity CLI (agy)".into(),
             provider: ProviderKind::Google,
             runtime: RuntimeKind::AgyCli,
-            default_model: "gemini-2.5-pro".into(),
+            default_model: "gemini-4-neon-high".into(),
             models: vec![
-                ModelCatalogEntry::candidate("gemini-2.5-pro"),
-                ModelCatalogEntry::candidate("gemini-2.5-flash"),
+                ModelCatalogEntry::verified("gemini-4-neon-high"),
+                ModelCatalogEntry::verified("gemini-4-neon-medium"),
+                ModelCatalogEntry::verified("gemini-4-carbon-high"),
+                ModelCatalogEntry::verified("gemini-4-carbon-medium"),
+                ModelCatalogEntry::verified("gemini-4-carbon-low"),
+                ModelCatalogEntry::verified("claude-opus-5-5-high"),
+                ModelCatalogEntry::verified("claude-sonnet-5-5-high"),
             ],
             billing_mode: BillingMode::SubscriptionUnknownCli,
             data_egress: DataEgressPolicy::ApprovedCloud,
@@ -842,12 +1018,12 @@ fn default_connection_profiles() -> Vec<ConnectionProfile> {
             rollout_stage: RolloutStage::BlockedUnverified,
             binary_or_endpoint: Some("agy".into()),
             fixed_args: vec![
-                "-p".into(),
                 "--input-format".into(),
                 "stream-json".into(),
                 "--output-format".into(),
                 "stream-json".into(),
                 "--sandbox".into(),
+                "--disable-slash-commands".into(),
             ],
             credential_ref: None,
             enabled: true,
@@ -1348,5 +1524,151 @@ mod tests {
         leaked.id = "leaked-key".into();
         leaked.credential_ref = Some("sk-ant-api03-secret".into());
         assert!(matches!(reg.register(leaked), Err(ProviderError::PlaintextSecretForbidden { .. })));
+    }
+
+    #[test]
+    fn approve_profile_enables_profile_while_keeping_defaults_fail_closed() {
+        let mut reg = ProviderRegistry::with_defaults();
+        let req = ProviderSelectionRequest {
+            requires_tools: false,
+            data_egress_policy: DataEgressPolicy::AnyCloud,
+            ..base_request("chat", false)
+        };
+
+        for id in ["agy-cli", "codex-cli", "gemini-cli", "opencode-cli"] {
+            assert!(reg.check_profile(id, &req).is_err(), "{id} must start fail-closed");
+            reg.approve_profile(id).expect("owner approval should succeed");
+            assert!(reg.check_profile(id, &req).is_ok(), "{id} must be eligible after owner approval");
+        }
+
+        assert!(matches!(reg.approve_profile("nonexistent-cli"), Err(ProviderError::UnknownProfile(_))));
+    }
+
+    #[test]
+    fn model_for_tier_maps_each_platform_and_skips_failed_models() {
+        let mut reg = ProviderRegistry::with_defaults();
+
+        let claude = reg.get("claude-cli").expect("claude-cli");
+        assert_eq!(claude.model_for_tier(ModelTier::Reasoning).as_deref(), Some("opus"));
+        assert_eq!(claude.model_for_tier(ModelTier::Coding).as_deref(), Some("sonnet"));
+        assert_eq!(claude.model_for_tier(ModelTier::Balanced).as_deref(), Some("sonnet"));
+        assert_eq!(claude.model_for_tier(ModelTier::Vision).as_deref(), Some("sonnet"));
+        assert_eq!(claude.model_for_tier(ModelTier::Fast).as_deref(), Some("haiku"));
+
+        let anth = reg.get("anthropic-direct").expect("anthropic-direct");
+        assert_eq!(anth.model_for_tier(ModelTier::Reasoning).as_deref(), Some("claude-opus-4-1"));
+        assert_eq!(anth.model_for_tier(ModelTier::Coding).as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(anth.model_for_tier(ModelTier::Fast).as_deref(), Some("claude-haiku-3-5"));
+
+        let agy = reg.get("agy-cli").expect("agy-cli");
+        assert_eq!(agy.model_for_tier(ModelTier::Reasoning).as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(agy.model_for_tier(ModelTier::Coding).as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(agy.model_for_tier(ModelTier::Balanced).as_deref(), Some("gemini-4-carbon-high"));
+        assert_eq!(agy.model_for_tier(ModelTier::Fast).as_deref(), Some("gemini-4-carbon-low"));
+
+        let openai = reg.get("openai-direct").expect("openai-direct");
+        assert_eq!(openai.model_for_tier(ModelTier::Reasoning).as_deref(), Some("gpt-4.1"));
+        assert_eq!(openai.model_for_tier(ModelTier::Fast).as_deref(), Some("gpt-4.1-mini"));
+
+        let gemini = reg.get("google-direct").expect("google-direct");
+        assert_eq!(gemini.model_for_tier(ModelTier::Reasoning).as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(gemini.model_for_tier(ModelTier::Fast).as_deref(), Some("gemini-2.5-flash"));
+
+        let local = reg.get("local-api").expect("local-api");
+        assert_eq!(local.model_for_tier(ModelTier::Coding).as_deref(), Some("qwen2.5-coder:14b"));
+
+        // Marking top Reasoning model as Failed promotes next tier priority.
+        reg.record_model_turn_result("agy-cli", "gemini-4-neon-high", Err("quota_exhausted".into())).unwrap();
+        let agy = reg.get("agy-cli").expect("agy-cli");
+        assert_eq!(agy.model_for_tier(ModelTier::Reasoning).as_deref(), Some("claude-opus-5-5-high"));
+        assert_eq!(agy.model_for_tier(ModelTier::Coding).as_deref(), Some("claude-sonnet-5-5-high"));
+
+        // Marking all catalog models Failed returns None.
+        reg.record_model_turn_result("google-direct", "gemini-2.5-pro", Err("err".into())).unwrap();
+        reg.record_model_turn_result("google-direct", "gemini-2.5-flash", Err("err".into())).unwrap();
+        let gemini = reg.get("google-direct").expect("google-direct");
+        assert_eq!(gemini.model_for_tier(ModelTier::Reasoning), None);
+        assert_eq!(gemini.model_for_tier(ModelTier::Fast), None);
+    }
+
+    #[test]
+    fn tier_fallback_models_walks_downgrade_chain_deduplicates_and_skips_failed() {
+        let mut reg = ProviderRegistry::with_defaults();
+
+        let claude = reg.get("claude-cli").expect("claude-cli");
+        assert_eq!(
+            claude.tier_fallback_models(ModelTier::Reasoning),
+            vec![
+                (ModelTier::Reasoning, "opus".to_string()),
+                (ModelTier::Balanced, "sonnet".to_string()),
+                (ModelTier::Fast, "haiku".to_string()),
+            ]
+        );
+
+        // Failed sonnet is skipped cleanly without duplicates.
+        reg.record_model_turn_result("claude-cli", "sonnet", Err("429".into())).unwrap();
+        let claude = reg.get("claude-cli").expect("claude-cli");
+        assert_eq!(
+            claude.tier_fallback_models(ModelTier::Reasoning),
+            vec![(ModelTier::Reasoning, "opus".to_string()), (ModelTier::Fast, "haiku".to_string())]
+        );
+
+        // OpenAI deduplicates gpt-4.1 across Reasoning and Balanced.
+        let openai = reg.get("openai-direct").expect("openai-direct");
+        assert_eq!(
+            openai.tier_fallback_models(ModelTier::Reasoning),
+            vec![(ModelTier::Reasoning, "gpt-4.1".to_string()), (ModelTier::Fast, "gpt-4.1-mini".to_string())]
+        );
+
+        // When top tier fails on google-direct, downgrade chain yields Balanced -> gemini-2.5-flash.
+        reg.record_model_turn_result("google-direct", "gemini-2.5-pro", Err("quota".into())).unwrap();
+        let gemini = reg.get("google-direct").expect("google-direct");
+        assert_eq!(
+            gemini.tier_fallback_models(ModelTier::Reasoning),
+            vec![(ModelTier::Balanced, "gemini-2.5-flash".to_string())]
+        );
+
+        // All models failed yields empty fallback list.
+        reg.record_model_turn_result("google-direct", "gemini-2.5-flash", Err("quota".into())).unwrap();
+        let gemini = reg.get("google-direct").expect("google-direct");
+        assert!(gemini.tier_fallback_models(ModelTier::Reasoning).is_empty());
+    }
+
+    #[test]
+    fn cross_platform_candidates_enforces_fail_closed_approval_connection_and_exclusion() {
+        let mut reg = ProviderRegistry::with_defaults();
+        let req = base_request("developer", true);
+
+        // By default, agy-cli and codex-cli are unapproved (`BlockedUnverified`), while claude-cli and
+        // anthropic-direct / openai-direct are approved.
+        let connected: HashSet<String> =
+            ["claude-cli".to_string(), "agy-cli".to_string(), "codex-cli".to_string(), "openai-direct".to_string()]
+                .into_iter()
+                .collect();
+        let priority = vec![
+            "claude-cli".to_string(),
+            "agy-cli".to_string(),
+            "anthropic-direct".to_string(),
+            "openai-direct".to_string(),
+            "codex-cli".to_string(),
+        ];
+
+        // Excludes self (`claude-cli`), blocks unapproved (`agy-cli`, `codex-cli`), blocks disconnected (`anthropic-direct`).
+        let candidates = reg.cross_platform_candidates("claude-cli", &priority, &connected, &req);
+        let ids: Vec<&str> = candidates.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["openai-direct"]);
+
+        // Once Owner approves `agy-cli`, it appears ahead of `openai-direct` according to priority_order.
+        reg.approve_profile("agy-cli").expect("approve agy-cli");
+        let candidates = reg.cross_platform_candidates("claude-cli", &priority, &connected, &req);
+        let ids: Vec<&str> = candidates.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["agy-cli", "openai-direct"]);
+
+        // Strict hard-cap blocks CLI profiles even if approved and connected.
+        let mut strict_req = req.clone();
+        strict_req.requires_strict_hard_cap = true;
+        let strict_candidates = reg.cross_platform_candidates("claude-cli", &priority, &connected, &strict_req);
+        let strict_ids: Vec<&str> = strict_candidates.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(strict_ids, vec!["openai-direct"]);
     }
 }

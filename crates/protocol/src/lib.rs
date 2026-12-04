@@ -88,6 +88,10 @@ pub enum Query {
     },
     /// Lists registered provider profiles and fail-closed gate readiness.
     Providers,
+    /// Probes live CLI/API quota snapshots on demand (`UX-06`, no background polling).
+    RefreshProviderQuotas,
+    /// Reads persisted runtime auto-routing preferences (`ORCH-09`, `ORCH-10`).
+    RoutingPreferences,
     /// Lists pending uncertain publish intents requiring manual verification.
     UncertainPublishes,
 }
@@ -104,6 +108,7 @@ pub enum QueryResult {
     Artifact { artifact: ArtifactContent },
     PromptFavorites { favorites: Vec<PromptFavoriteWire> },
     Providers { providers: Vec<ProviderStatusWire> },
+    RoutingPreferences { preferences: RoutingPreferencesWire },
     UncertainPublishes { publishes: Vec<UncertainPublishWire> },
     Error { message: String },
 }
@@ -118,6 +123,14 @@ pub struct PromptFavoriteWire {
     pub shared: bool,
 }
 
+/// Reserved per-platform model selector value enabling runtime Auto routing (`ORCH-07`).
+pub const AUTO_MODEL_ID: &str = "auto";
+
+/// Returns `true` when `model` requests platform-scoped automatic role/model routing.
+pub fn is_auto_model(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case(AUTO_MODEL_ID)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderModelWire {
     pub model_id: String,
@@ -126,6 +139,39 @@ pub struct ProviderModelWire {
     pub verification: String,
     #[serde(default)]
     pub failure_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderQuotaBucketWire {
+    pub label: String,
+    pub window: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProviderQuotaStatusWire {
+    pub supported: bool,
+    pub summary: String,
+    #[serde(default)]
+    pub buckets: Vec<ProviderQuotaBucketWire>,
+    #[serde(default)]
+    pub pao_input_tokens: u64,
+    #[serde(default)]
+    pub pao_output_tokens: u64,
+    /// Cumulative PAO-recorded cost in micro-USD (1 USD = 1_000_000).
+    #[serde(default)]
+    pub pao_cost_micros: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl ProviderQuotaStatusWire {
+    pub fn pao_cost_usd(&self) -> f64 {
+        self.pao_cost_micros as f64 / 1_000_000.0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +189,69 @@ pub struct ProviderStatusWire {
     pub default_model: String,
     #[serde(default)]
     pub models: Vec<ProviderModelWire>,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<ProviderQuotaStatusWire>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Owner-configured runtime auto-routing preferences (`ORCH-09`, `ORCH-10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingPreferencesWire {
+    /// When `true` (default), complex multi-step tasks propose a plan card for approval first.
+    #[serde(default = "default_true")]
+    pub complex_plan_confirm: bool,
+    /// Opt-in cross-platform auto fallback when a platform exhausts all tiers. Default `false`.
+    #[serde(default)]
+    pub cross_platform_fallback: bool,
+    /// Explicit priority list of approved profile IDs allowed for cross-platform fallback.
+    #[serde(default)]
+    pub cross_platform_priority: Vec<String>,
+}
+
+impl Default for RoutingPreferencesWire {
+    fn default() -> Self {
+        Self { complex_plan_confirm: true, cross_platform_fallback: false, cross_platform_priority: Vec::new() }
+    }
+}
+
+/// Attribution metadata showing which role/model is handling or handled a turn (`ORCH-07`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteAttributionWire {
+    pub role_id: String,
+    pub role_label: String,
+    pub tier: String,
+    pub profile_id: String,
+    pub model: String,
+    /// `"auto"` | `"manual"`
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downgraded_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_fallback_from: Option<String>,
+}
+
+/// Proposed step in a complex Auto workflow plan (`ORCH-10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedStepWire {
+    pub id: String,
+    pub role_id: String,
+    pub role_label: String,
+    pub tier: String,
+    pub profile_id: String,
+    pub model: String,
+    pub parallel_group: usize,
+    pub summary: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +391,16 @@ pub enum Command {
     CancelWorkflow {
         workflow_id: WorkflowId,
     },
+    /// Updates runtime auto-routing preferences (`ORCH-09`, `ORCH-10`).
+    UpdateRoutingPreferences {
+        preferences: RoutingPreferencesWire,
+    },
+    /// Approves or cancels a proposed complex Auto workflow plan (`ORCH-10`).
+    RespondWorkflowPlan {
+        session_id: SessionId,
+        plan_id: String,
+        approve: bool,
+    },
 }
 
 pub type WorkflowId = Uuid;
@@ -323,6 +442,14 @@ pub struct StepSpec {
     pub isolate: bool,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentKind>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -491,6 +618,22 @@ pub enum EventBody {
         skill_id: String,
         version: String,
         allowed_tools: Vec<String>,
+    },
+    /// Records the assigned role, tier, model, and current activity for a turn (`ORCH-07`).
+    RouteAssigned {
+        attribution: RouteAttributionWire,
+    },
+    /// Proposes a multi-step plan before running a complex Auto request (`ORCH-10`).
+    WorkflowPlanProposed {
+        plan_id: String,
+        title: String,
+        steps: Vec<PlannedStepWire>,
+        requires_confirmation: bool,
+    },
+    /// Records Owner confirmation or cancellation of a proposed workflow plan (`ORCH-10`).
+    WorkflowPlanResolved {
+        plan_id: String,
+        approved: bool,
     },
 }
 
