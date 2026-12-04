@@ -453,7 +453,7 @@ async fn query_result(ctx: &Gateway, role: &Role, scope: &OwnershipScope, query:
             }
         }
         Query::Providers => {
-            let reg = pao_agents::providers::ProviderRegistry::with_defaults();
+            let reg = crate::engine::load_provider_registry(&ctx.data_dir);
             let req = pao_agents::providers::ProviderSelectionRequest {
                 role_id: "default".into(),
                 allows_side_effects: false,

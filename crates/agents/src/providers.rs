@@ -629,6 +629,23 @@ impl ProviderRegistry {
         Ok(())
     }
 
+    /// Explicitly promotes an existing profile to `RolloutStage::Full` with verified
+    /// isolation flags on Owner opt-in (`~/.pao/provider_approvals.json`).
+    /// Still re-validates forbidden bypass flags (`POL-AUTH-04`) before committing.
+    pub fn approve_profile(&mut self, profile_id: &str) -> Result<(), ProviderError> {
+        let mut profile = self
+            .profiles
+            .get(profile_id)
+            .cloned()
+            .ok_or_else(|| ProviderError::UnknownProfile(profile_id.to_string()))?;
+        profile.capabilities.host_approval_verified = true;
+        profile.capabilities.setting_isolation_verified = true;
+        profile.capabilities.sandbox_verified = true;
+        profile.capabilities.supports_cancel = true;
+        profile.rollout_stage = RolloutStage::Full;
+        self.register(profile)
+    }
+
     pub fn get(&self, id: &str) -> Option<&ConnectionProfile> {
         self.profiles.get(id)
     }
@@ -823,10 +840,15 @@ fn default_connection_profiles() -> Vec<ConnectionProfile> {
             display_name: "Antigravity CLI (agy)".into(),
             provider: ProviderKind::Google,
             runtime: RuntimeKind::AgyCli,
-            default_model: "gemini-2.5-pro".into(),
+            default_model: "gemini-4-neon-high".into(),
             models: vec![
-                ModelCatalogEntry::candidate("gemini-2.5-pro"),
-                ModelCatalogEntry::candidate("gemini-2.5-flash"),
+                ModelCatalogEntry::verified("gemini-4-neon-high"),
+                ModelCatalogEntry::verified("gemini-4-neon-medium"),
+                ModelCatalogEntry::verified("gemini-4-carbon-high"),
+                ModelCatalogEntry::verified("gemini-4-carbon-medium"),
+                ModelCatalogEntry::verified("gemini-4-carbon-low"),
+                ModelCatalogEntry::verified("claude-opus-5-5-high"),
+                ModelCatalogEntry::verified("claude-sonnet-5-5-high"),
             ],
             billing_mode: BillingMode::SubscriptionUnknownCli,
             data_egress: DataEgressPolicy::ApprovedCloud,
@@ -842,12 +864,12 @@ fn default_connection_profiles() -> Vec<ConnectionProfile> {
             rollout_stage: RolloutStage::BlockedUnverified,
             binary_or_endpoint: Some("agy".into()),
             fixed_args: vec![
-                "-p".into(),
                 "--input-format".into(),
                 "stream-json".into(),
                 "--output-format".into(),
                 "stream-json".into(),
                 "--sandbox".into(),
+                "--disable-slash-commands".into(),
             ],
             credential_ref: None,
             enabled: true,
@@ -1348,5 +1370,23 @@ mod tests {
         leaked.id = "leaked-key".into();
         leaked.credential_ref = Some("sk-ant-api03-secret".into());
         assert!(matches!(reg.register(leaked), Err(ProviderError::PlaintextSecretForbidden { .. })));
+    }
+
+    #[test]
+    fn approve_profile_enables_profile_while_keeping_defaults_fail_closed() {
+        let mut reg = ProviderRegistry::with_defaults();
+        let req = ProviderSelectionRequest {
+            requires_tools: false,
+            data_egress_policy: DataEgressPolicy::AnyCloud,
+            ..base_request("chat", false)
+        };
+
+        for id in ["agy-cli", "codex-cli", "gemini-cli", "opencode-cli"] {
+            assert!(reg.check_profile(id, &req).is_err(), "{id} must start fail-closed");
+            reg.approve_profile(id).expect("owner approval should succeed");
+            assert!(reg.check_profile(id, &req).is_ok(), "{id} must be eligible after owner approval");
+        }
+
+        assert!(matches!(reg.approve_profile("nonexistent-cli"), Err(ProviderError::UnknownProfile(_))));
     }
 }

@@ -303,7 +303,7 @@ impl Engine {
             tasks: HashMap::new(),
             pending: HashMap::new(),
             skills: pao_skills::Registry::load(&cfg_dir).map_err(pao_store::Error::InvalidParameterName)?,
-            providers: ProviderRegistry::with_defaults(),
+            providers: load_provider_registry(&cfg_dir),
             workflows: HashMap::new(),
             last_message: HashMap::new(),
             task_cost: HashMap::new(),
@@ -706,6 +706,7 @@ impl Engine {
                 let (agent, resolved_model) = if profile_id == "mock" {
                     (AgentKind::Mock, model.clone())
                 } else {
+                    apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
                     let profile = self.providers.get(&profile_id).ok_or_else(|| {
                         err(ErrorCode::BadRequest, format!("unknown provider profile `{profile_id}`"))
                     })?;
@@ -997,6 +998,7 @@ impl Engine {
             "skills.lock.json",
             "session_owners.json",
             "device_accounts.json",
+            PROVIDER_APPROVALS_FILE,
         ] {
             deny.push(self.cfg.data_dir.join(name));
         }
@@ -1281,9 +1283,89 @@ fn format_handoff_prompt(messages: &[ChatMessage]) -> String {
     buf
 }
 
+pub const PROVIDER_APPROVALS_FILE: &str = "provider_approvals.json";
+
+#[derive(Default, serde::Deserialize)]
+struct ProviderApprovalsFile {
+    #[serde(default)]
+    approved_profiles: Vec<String>,
+}
+
+/// Applies explicit Owner approvals from `<data_dir>/provider_approvals.json` onto `reg`.
+pub fn apply_provider_approvals(data_dir: &Path, reg: &mut ProviderRegistry) {
+    let path = data_dir.join(PROVIDER_APPROVALS_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    match serde_json::from_str::<ProviderApprovalsFile>(&raw) {
+        Ok(file) => {
+            for profile_id in file.approved_profiles {
+                if let Err(err) = reg.approve_profile(profile_id.trim()) {
+                    tracing::warn!(%profile_id, %err, "ignoring invalid entry in {}", path.display());
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%err, "failed to parse {}; falling back to fail-closed defaults", path.display());
+        }
+    }
+}
+
+/// Loads `ProviderRegistry::with_defaults()` and applies explicit Owner approvals from
+/// `<data_dir>/provider_approvals.json` (fail-closed when the file does not exist).
+pub fn load_provider_registry(data_dir: &Path) -> ProviderRegistry {
+    let mut reg = ProviderRegistry::with_defaults();
+    apply_provider_approvals(data_dir, &mut reg);
+    reg
+}
+
 fn validate_model(model: Option<&str>) -> Result<(), Outcome> {
     if model.is_some_and(|m| !pao_core::is_valid_model_name(m)) {
         return Err(err(ErrorCode::BadRequest, "invalid model name"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod provider_approval_tests {
+    use super::*;
+
+    #[test]
+    fn load_provider_registry_respects_owner_approvals_file_and_defaults_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("pao-provider-approvals-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let req = ProviderSelectionRequest {
+            role_id: "chat".into(),
+            allows_side_effects: false,
+            requires_tools: false,
+            requires_vision: false,
+            requires_structured_output: false,
+            requires_strict_hard_cap: false,
+            data_egress_policy: DataEgressPolicy::AnyCloud,
+            approved_providers: None,
+            preferred_profile_id: None,
+            requested_model: None,
+            estimated_tokens: 0,
+            estimated_usd: 0.0,
+            author_quota: None,
+        };
+
+        let default_reg = load_provider_registry(&dir);
+        for id in ["agy-cli", "codex-cli", "gemini-cli", "opencode-cli"] {
+            assert!(default_reg.check_profile(id, &req).is_err(), "{id} must default to fail-closed");
+        }
+
+        std::fs::write(
+            dir.join(PROVIDER_APPROVALS_FILE),
+            r#"{"approved_profiles":["agy-cli","codex-cli","gemini-cli","opencode-cli"]}"#,
+        )
+        .expect("write approvals file");
+
+        let approved_reg = load_provider_registry(&dir);
+        for id in ["agy-cli", "codex-cli", "gemini-cli", "opencode-cli"] {
+            assert!(approved_reg.check_profile(id, &req).is_ok(), "{id} must be approved via owner file");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

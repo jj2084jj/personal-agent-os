@@ -63,10 +63,15 @@ const CLAUDE_MODELS: &[(&str, Option<&str>)] = &[
 
 const AGY_MODELS: &[(&str, Option<&str>)] = &[
     ("기본", None),
+    ("Gemini 4 Neon (High)", Some("gemini-4-neon-high")),
+    ("Gemini 4 Neon (Medium)", Some("gemini-4-neon-medium")),
+    ("Gemini 4 Carbon (High)", Some("gemini-4-carbon-high")),
+    ("Gemini 4 Carbon (Medium)", Some("gemini-4-carbon-medium")),
+    ("Gemini 4 Carbon (Low)", Some("gemini-4-carbon-low")),
+    ("Claude Opus 5.5 (High)", Some("claude-opus-5-5-high")),
+    ("Claude Sonnet 5.5 (High)", Some("claude-sonnet-5-5-high")),
     ("Gemini 2.5 Pro", Some("gemini-2.5-pro")),
     ("Gemini 2.5 Flash", Some("gemini-2.5-flash")),
-    ("Sonnet 4.5", Some("claude-sonnet-4-5")),
-    ("Opus 4.1", Some("claude-opus-4-1")),
 ];
 
 const CODEX_MODELS: &[(&str, Option<&str>)] = &[
@@ -183,12 +188,12 @@ pub struct ChatApp {
     scroll: ScrollHandle,
     composer_scroll: ScrollHandle,
     theme: DesignTokens,
-    /// Phone layout: the session list replaces the main area until a session is picked.
-    show_sessions: bool,
     /// Phone layout: model picker collapses into a compact header pill until tapped.
     show_model_picker: bool,
     /// Left navigation aside drawer open/closed state (`UX-03`).
     aside_open: bool,
+    /// Tracks viewport compact-mode transitions so resizing desktop -> mobile auto-closes the drawer.
+    was_compact: bool,
     /// Currently open floating select popover key (mutually exclusive across all selects).
     open_select: Option<&'static str>,
     /// Small tools button popover for saved prompt/skill favorites above the composer.
@@ -555,6 +560,7 @@ impl ChatApp {
         window.focus(&composer.read(cx).focus_handle(cx), cx);
         let facade = AppFacade::new(None);
         let initial_agent = facade.user_preferences().default_agent;
+        let initial_compact = window.viewport_size().width < px(720.);
         let mut this = Self {
             facade,
             connector,
@@ -571,9 +577,9 @@ impl ChatApp {
             scroll: ScrollHandle::new(),
             composer_scroll: ScrollHandle::new(),
             theme: DesignTokens::for_window_appearance(window.appearance()),
-            show_sessions: false,
             show_model_picker: false,
-            aside_open: false,
+            aside_open: !initial_compact,
+            was_compact: initial_compact,
             open_select: None,
             show_favorites_tray: false,
             auto_follow_bottom: true,
@@ -771,7 +777,6 @@ impl ChatApp {
 
     fn open_home(&mut self, cx: &mut Context<Self>) {
         self.view = View::Home;
-        self.show_sessions = false;
         self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Home));
         cx.notify();
@@ -779,7 +784,6 @@ impl ChatApp {
 
     fn open_approvals(&mut self, cx: &mut Context<Self>) {
         self.view = View::Approvals;
-        self.show_sessions = false;
         self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Approvals));
         let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::UncertainPublishes));
@@ -788,7 +792,6 @@ impl ChatApp {
 
     fn open_browser_view(&mut self, cx: &mut Context<Self>) {
         self.view = View::BrowserView;
-        self.show_sessions = false;
         self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::BrowserView));
         cx.notify();
@@ -796,7 +799,6 @@ impl ChatApp {
 
     fn open_artifacts(&mut self, cx: &mut Context<Self>) {
         self.view = View::Artifacts;
-        self.show_sessions = false;
         self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Artifacts));
         if let Some(s) = self.facade.snapshot().active_session
@@ -818,7 +820,6 @@ impl ChatApp {
             self.previous_view = self.view;
         }
         self.view = View::Settings;
-        self.show_sessions = false;
         self.open_select = None;
         self.favorite_error = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Settings));
@@ -873,8 +874,9 @@ impl ChatApp {
         let _ = self.facade.create_session_with_mode(agent, model, workspace, mode);
         self.view = View::Chat;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
-        self.show_sessions = false;
-        self.aside_open = false;
+        if self.was_compact {
+            self.aside_open = false;
+        }
         self.open_select = None;
         self.auto_follow_bottom = true;
         cx.notify();
@@ -931,7 +933,7 @@ impl ChatApp {
         if self.open_select.take().is_some() {
             return cx.notify();
         }
-        if self.aside_open {
+        if self.was_compact && self.aside_open {
             self.aside_open = false;
             return cx.notify();
         }
@@ -1104,7 +1106,6 @@ impl ChatApp {
     fn open_admin(&mut self, tab: AdminTab, cx: &mut Context<Self>) {
         self.view = View::Admin;
         self.admin_tab = tab;
-        self.show_sessions = false;
         self.open_select = None;
         self.facade.set_admin_error(None);
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Admin));
@@ -1721,7 +1722,6 @@ impl ChatApp {
             View::Home => this.open_home(cx),
             View::Chat => {
                 this.view = View::Chat;
-                this.show_sessions = false;
                 this.open_select = None;
                 let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                 cx.notify();
@@ -1735,276 +1735,6 @@ impl ChatApp {
             }
             View::Settings => this.open_settings(cx),
         })
-    }
-    fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let overview = self.facade.overview();
-        let status_color = if overview.connected { t.status_ok } else { t.status_warn };
-        let status = if overview.status.is_empty() { "연결 중…".to_string() } else { overview.status.clone() };
-        let pending_count = overview.pending_approvals.len();
-        let uncertain_count = self.facade.uncertain_publishes().len();
-        let inbox_badge = pending_count + uncertain_count;
-
-        let busy_only = self.facade.session_busy_only();
-        let filtered = self.facade.filtered_sessions();
-
-        div()
-            .when(compact, |d| d.w_full())
-            .when(!compact, |d| d.w(px(286.)).flex_none())
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_3()
-            .bg(t.surface_panel)
-            .border_r_1()
-            .border_color(t.border_subtle)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(t.text_secondary)
-                    .child(div().size_2().flex_none().rounded_full().bg(status_color))
-                    .child(div().flex_1().min_w_0().truncate().child(status))
-                    .when(compact, |d| {
-                        d.child(self.btn_secondary(compact, "close-list", "닫기", cx, |this, _, cx| {
-                            this.show_sessions = false;
-                            cx.notify();
-                        }))
-                    }),
-            )
-            .when(inbox_badge > 0, |d| {
-                let alert_text = if uncertain_count > 0 && pending_count > 0 {
-                    format!("결과 불명 {uncertain_count}건 · 승인 대기 {pending_count}건 →")
-                } else if uncertain_count > 0 {
-                    format!("결과 불명 발행 {uncertain_count}건 확인 →")
-                } else {
-                    format!("승인 대기 {pending_count}건 →")
-                };
-                d.child(self.btn_status_pill(
-                    compact,
-                    "inbox",
-                    if uncertain_count > 0 { t.status_danger } else { t.status_warn },
-                    &alert_text,
-                    cx,
-                    |this, _, cx| this.open_approvals(cx),
-                ))
-            })
-            .child(self.btn_primary(compact, "new", "+ 새 세션 만들기", cx, |this, _, cx| this.create_session(cx)))
-            .child(div().text_xs().text_color(t.text_muted).mt_2().child("세션 목록"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_1()
-                    .rounded(px(RADIUS_PILL))
-                    .border_1()
-                    .border_color(t.border_subtle)
-                    .bg(t.surface_strong)
-                    .text_sm()
-                    .text_color(t.text_primary)
-                    .overflow_hidden()
-                    .child(div().flex_1().min_w_0().child(self.session_search_input.clone()))
-                    .when(!self.session_search_input.read(cx).text().is_empty(), |d| {
-                        d.child(
-                            div()
-                                .id("session-search-clear")
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(compact, |el| el.w(px(32.)).h(px(32.)))
-                                .when(!compact, |el| el.p_1())
-                                .rounded_full()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.surface_elevated))
-                                .active(|s| s.opacity(0.72))
-                                .child(lucide_icon(LucideIcon::X, 14.0, t.text_secondary))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.session_search_input.update(cx, |inp, cx| inp.set_text("", window, cx));
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(self.chip(compact, "filter-all", "전체", !busy_only, cx, |this, _, cx| {
-                        let query = this.facade.session_query().to_string();
-                        let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
-                            query,
-                            mode_filter: None,
-                            busy_only: false,
-                        });
-                        cx.notify();
-                    }))
-                    .child(self.chip(compact, "filter-busy", "진행중", busy_only, cx, |this, _, cx| {
-                        let query = this.facade.session_query().to_string();
-                        let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
-                            query,
-                            mode_filter: None,
-                            busy_only: true,
-                        });
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("sessions")
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when(filtered.is_empty(), |d| {
-                        d.child(div().py_2().text_xs().text_color(t.text_muted).child("표시할 세션이 없습니다."))
-                    })
-                    .children(filtered.iter().rev().map(|s| {
-                        let id = s.id;
-                        let active = self.facade.selected_session() == Some(id)
-                            && matches!(self.view, View::Chat | View::Artifacts);
-                        let badge = if s.pending_approvals > 0 {
-                            " · 승인 대기"
-                        } else if s.busy {
-                            " · 실행 중"
-                        } else {
-                            ""
-                        };
-                        let name = session_display_name(s);
-                        let name_for_edit = s.title.clone().unwrap_or_default();
-                        let is_renaming = self.renaming_session == Some(id);
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(RADIUS_INPUT_MD))
-                            .when(active, |d| d.bg(t.surface_strong))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(id.to_string()))
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .truncate()
-                                            .cursor_pointer()
-                                            .child(format!("[{}] {name}{badge}", agent_short_label(s.agent)))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let _ = this.facade.dispatch(AppIntent::SelectSession(id));
-                                                this.view = View::Chat;
-                                                this.open_select = None;
-                                                let _ =
-                                                    this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
-                                                this.show_sessions = false;
-                                                this.auto_follow_bottom = true;
-                                                this.scroll.scroll_to_bottom();
-                                                #[cfg(target_os = "ios")]
-                                                let _ = window;
-                                                #[cfg(not(target_os = "ios"))]
-                                                window.focus(&this.composer.read(cx).focus_handle(cx), cx);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .when(active && !is_renaming, |d| {
-                                        d.child(
-                                            div()
-                                                .id(SharedString::from(format!("rename-btn-{id}")))
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .when(compact, |el| el.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_2())
-                                                .when(!compact, |el| el.px_1())
-                                                .text_xs()
-                                                .text_color(t.text_secondary)
-                                                .cursor_pointer()
-                                                .hover(move |st| st.text_color(t.text_accent))
-                                                .active(|s| s.opacity(0.72))
-                                                .child("이름")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.renaming_session = Some(id);
-                                                    this.rename_input
-                                                        .update(cx, |i, cx| i.set_text(&name_for_edit, window, cx));
-                                                    window.focus(&this.rename_input.read(cx).focus_handle(cx), cx);
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    }),
-                            )
-                            .when(is_renaming, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .min_w_0()
-                                        .child(div().flex_1().min_w_0().child(self.field(&self.rename_input)))
-                                        .child(self.chip(
-                                            compact,
-                                            format!("rename-ok-{id}"),
-                                            "확인",
-                                            true,
-                                            cx,
-                                            |this, _, cx| this.commit_rename_session(cx),
-                                        ))
-                                        .child(self.chip(
-                                            compact,
-                                            format!("rename-cancel-{id}"),
-                                            "취소",
-                                            false,
-                                            cx,
-                                            |this, _, cx| {
-                                                this.renaming_session = None;
-                                                cx.notify();
-                                            },
-                                        )),
-                                )
-                            })
-                    })),
-            )
-            .child(self.btn_secondary(
-                compact,
-                "sidebar-settings-bottom",
-                "내 설정 (화면·프롬프트·알림)",
-                cx,
-                |this, _, cx| this.open_settings(cx),
-            ))
-            .child(self.btn_secondary(
-                compact,
-                "admin",
-                "관리 (기기·계정·스킬·통계)",
-                cx,
-                |this, _, cx| {
-                    let tab = this.admin_tab;
-                    this.open_admin(tab, cx)
-                },
-            ))
-            .child(self.confirm_danger_btn(
-                compact,
-                "stop",
-                "긴급 중지 (모든 작업 취소)",
-                "정말 전체 중지",
-                ConfirmAction::EmergencyStop,
-                cx,
-                |this, _, cx| {
-                    let _ = this.facade.dispatch(AppIntent::EmergencyStop);
-                    this.show_toast("모든 작업에 긴급 중지를 요청했습니다", cx);
-                },
-            ))
     }
 
     // ------------------------------------------------------------ chat
@@ -2549,17 +2279,6 @@ impl ChatApp {
                         } else {
                             t.status_warn
                         }))
-                        .child(self.btn_secondary(
-                            compact,
-                            "menu",
-                            "목록",
-                            cx,
-                            |this, _, cx| {
-                                this.show_sessions = true;
-                                this.open_select = None;
-                                cx.notify();
-                            },
-                        ))
                     })
                     .child(
                         div()
@@ -2571,7 +2290,8 @@ impl ChatApp {
                             .font_weight(FontWeight::MEDIUM)
                             .when(compact, |d| {
                                 d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_sessions = true;
+                                    this.aside_open = true;
+                                    this.open_select = None;
                                     cx.notify();
                                 }))
                             })
@@ -3324,7 +3044,6 @@ impl ChatApp {
         let is_dark = self.theme.is_dark;
         let show_native_composer = self.view == View::Chat
             && !self.aside_open
-            && !self.show_sessions
             && self.open_select.is_none()
             && !self.show_favorites_tray
             && self.facade.has_transport();
@@ -3631,7 +3350,6 @@ impl ChatApp {
                         let _ = this.facade.dispatch(AppIntent::SelectSession(id));
                         this.view = View::Chat;
                         let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
-                        this.show_sessions = false;
                         this.scroll.scroll_to_bottom();
                         cx.notify();
                     }))
@@ -4777,16 +4495,24 @@ impl ChatApp {
                 .iter()
                 .map(|acc| {
                     div()
+                        .id(SharedString::from(format!("settings-account-row-{}", acc.id)))
+                        .w_full()
+                        .min_w_0()
                         .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .py_1()
+                        .flex_col()
+                        .gap_0p5()
+                        .py_1p5()
                         .border_b_1()
                         .border_color(t.border_subtle)
-                        .min_w_0()
-                        .child(div().font_weight(FontWeight::MEDIUM).child(format!("{} · {}", acc.service, acc.alias)))
-                        .child(div().text_xs().text_color(t.text_muted).truncate().child(format!(
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!("{} · {}", acc.service, acc.alias)),
+                        )
+                        .child(div().w_full().min_w_0().text_xs().text_color(t.text_muted).child(format!(
                             "용도: {} · 허용 Origin: {}",
                             acc.purpose,
                             acc.allowed_origins.join(", ")
@@ -4803,33 +4529,44 @@ impl ChatApp {
             ],
         };
 
-        let connection_card =
-            card_box()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("5. 연결 · 허용 계정 요약 (읽기 전용)"))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_sm()
-                        .child(div().size_2().flex_none().rounded_full().bg(if overview.connected {
-                            t.status_ok
-                        } else {
-                            t.status_warn
-                        }))
-                        .child(format!("연결 상태: {conn_label}")),
-                )
-                .child(div().text_xs().text_color(t.text_secondary).child(format!("현재 실행 권한: {role_summary}")))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .mt_1()
-                        .child(div().flex_1().min_w_0().text_xs().text_color(t.text_muted).child(
-                            "허용 계정 별칭 (비밀번호는 Mac Host vault.enc에만 보관되며 단말에 노출되지 않습니다)",
-                        ))
-                        .child(self.btn_secondary(
+        let connection_card = card_box()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("5. 연결 · 허용 계정 요약 (읽기 전용)"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().size_2().flex_none().rounded_full().bg(if overview.connected {
+                        t.status_ok
+                    } else {
+                        t.status_warn
+                    }))
+                    .child(format!("연결 상태: {conn_label}")),
+            )
+            .child(div().text_xs().text_color(t.text_secondary).child(format!("현재 실행 권한: {role_summary}")))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .when(compact, |d| d.flex_col().items_stretch())
+                    .when(!compact, |d| d.items_center())
+                    .gap_2()
+                    .mt_1()
+                    .child(
+                        div()
+                            .when(compact, |d| d.w_full())
+                            .when(!compact, |d| d.flex_1())
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child(
+                                "허용 계정 별칭 (비밀번호는 Mac Host vault.enc에만 보관되며 단말에 노출되지 않습니다)",
+                            ),
+                    )
+                    .child(
+                        self.btn_secondary(
                             compact,
                             "refresh-settings-accounts",
                             "계정 새로고침",
@@ -4837,9 +4574,11 @@ impl ChatApp {
                             |this, _, _| {
                                 let _ = this.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Accounts));
                             },
-                        )),
-                )
-                .children(accounts_list);
+                        )
+                        .when(compact, |b| b.w_full()),
+                    ),
+            )
+            .children(accounts_list);
 
         div()
             .id("settings")
@@ -5759,7 +5498,15 @@ impl ChatApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
-        let drawer_w = if compact { 268.0 } else { 220.0 };
+        let drawer_w = if compact { 280.0 } else { 276.0 };
+        let overview = self.facade.overview();
+        let status_color = if overview.connected { t.status_ok } else { t.status_warn };
+        let status = if overview.status.is_empty() { "연결 중…".to_string() } else { overview.status.clone() };
+        let pending_count = overview.pending_approvals.len();
+        let uncertain_count = self.facade.uncertain_publishes().len();
+        let busy_only = self.facade.session_busy_only();
+        let filtered = self.facade.filtered_sessions();
+
         let items: [(View, &str, LucideIcon, Option<usize>); 7] = [
             (View::Home, "홈", LucideIcon::Home, None),
             (View::Chat, "대화", LucideIcon::MessageSquare, None),
@@ -5769,139 +5516,401 @@ impl ChatApp {
             (View::Admin, "관리", LucideIcon::Sliders, None),
             (View::Settings, "내설정", LucideIcon::Settings, None),
         ];
+
+        let sessions_section = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .mt_2()
+            .pt_3()
+            .border_t_1()
+            .border_color(t.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(t.text_secondary)
+                    .child(div().size_2().flex_none().rounded_full().bg(status_color))
+                    .child(div().flex_1().min_w_0().truncate().child(status)),
+            )
+            .when(inbox_badge > 0, |d| {
+                let alert_text = if uncertain_count > 0 && pending_count > 0 {
+                    format!("결과 불명 {uncertain_count}건 · 승인 대기 {pending_count}건 →")
+                } else if uncertain_count > 0 {
+                    format!("결과 불명 발행 {uncertain_count}건 확인 →")
+                } else {
+                    format!("승인 대기 {pending_count}건 →")
+                };
+                d.child(
+                    self.btn_status_pill(
+                        compact,
+                        "inbox",
+                        if uncertain_count > 0 { t.status_danger } else { t.status_warn },
+                        &alert_text,
+                        cx,
+                        move |this, _, cx| {
+                            if compact {
+                                this.aside_open = false;
+                            }
+                            this.open_approvals(cx);
+                        },
+                    )
+                    .w_full(),
+                )
+            })
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child("세션 목록"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(RADIUS_PILL))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_strong)
+                    .text_sm()
+                    .text_color(t.text_primary)
+                    .overflow_hidden()
+                    .child(div().flex_1().min_w_0().child(self.session_search_input.clone()))
+                    .when(!self.session_search_input.read(cx).text().is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("session-search-clear")
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(compact, |el| el.w(px(32.)).h(px(32.)))
+                                .when(!compact, |el| el.p_1())
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.surface_elevated))
+                                .active(|s| s.opacity(0.72))
+                                .child(lucide_icon(LucideIcon::X, 14.0, t.text_secondary))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.session_search_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(self.chip(compact, "filter-all", "전체", !busy_only, cx, |this, _, cx| {
+                        let query = this.facade.session_query().to_string();
+                        let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
+                            query,
+                            mode_filter: None,
+                            busy_only: false,
+                        });
+                        cx.notify();
+                    }))
+                    .child(self.chip(compact, "filter-busy", "진행중", busy_only, cx, |this, _, cx| {
+                        let query = this.facade.session_query().to_string();
+                        let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
+                            query,
+                            mode_filter: None,
+                            busy_only: true,
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("sessions")
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(filtered.is_empty(), |d| {
+                        d.child(div().py_2().text_xs().text_color(t.text_muted).child("표시할 세션이 없습니다."))
+                    })
+                    .children(filtered.iter().rev().map(|s| {
+                        let id = s.id;
+                        let active = self.facade.selected_session() == Some(id)
+                            && matches!(self.view, View::Chat | View::Artifacts);
+                        let badge = if s.pending_approvals > 0 {
+                            " · 승인 대기"
+                        } else if s.busy {
+                            " · 실행 중"
+                        } else {
+                            ""
+                        };
+                        let name = session_display_name(s);
+                        let name_for_edit = s.title.clone().unwrap_or_default();
+                        let is_renaming = self.renaming_session == Some(id);
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .when(active, |d| d.bg(t.surface_strong))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(id.to_string()))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .when(compact, |el| el.py_1p5())
+                                            .text_sm()
+                                            .truncate()
+                                            .cursor_pointer()
+                                            .child(format!("[{}] {name}{badge}", agent_short_label(s.agent)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let _ = this.facade.dispatch(AppIntent::SelectSession(id));
+                                                this.view = View::Chat;
+                                                this.open_select = None;
+                                                let _ =
+                                                    this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                                                if compact {
+                                                    this.aside_open = false;
+                                                }
+                                                this.auto_follow_bottom = true;
+                                                this.scroll.scroll_to_bottom();
+                                                #[cfg(target_os = "ios")]
+                                                let _ = window;
+                                                #[cfg(not(target_os = "ios"))]
+                                                window.focus(&this.composer.read(cx).focus_handle(cx), cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(active && !is_renaming, |d| {
+                                        d.child(
+                                            div()
+                                                .id(SharedString::from(format!("rename-btn-{id}")))
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .when(compact, |el| el.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_2())
+                                                .when(!compact, |el| el.px_1())
+                                                .text_xs()
+                                                .text_color(t.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(move |st| st.text_color(t.text_accent))
+                                                .active(|s| s.opacity(0.72))
+                                                .child("이름")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.renaming_session = Some(id);
+                                                    this.rename_input
+                                                        .update(cx, |i, cx| i.set_text(&name_for_edit, window, cx));
+                                                    window.focus(&this.rename_input.read(cx).focus_handle(cx), cx);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .when(is_renaming, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .child(div().flex_1().min_w_0().child(self.field(&self.rename_input)))
+                                        .child(self.chip(
+                                            compact,
+                                            format!("rename-ok-{id}"),
+                                            "확인",
+                                            true,
+                                            cx,
+                                            |this, _, cx| this.commit_rename_session(cx),
+                                        ))
+                                        .child(self.chip(
+                                            compact,
+                                            format!("rename-cancel-{id}"),
+                                            "취소",
+                                            false,
+                                            cx,
+                                            |this, _, cx| {
+                                                this.renaming_session = None;
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                            })
+                    })),
+            )
+            .child(div().w_full().pt_2().mt_1().border_t_1().border_color(t.border_subtle).flex().flex_col().child(
+                self.confirm_danger_btn(
+                    compact,
+                    "stop",
+                    "긴급 중지 (모든 작업 취소)",
+                    "정말 전체 중지",
+                    ConfirmAction::EmergencyStop,
+                    cx,
+                    |this, _, cx| {
+                        let _ = this.facade.dispatch(AppIntent::EmergencyStop);
+                        this.show_toast("모든 작업에 긴급 중지를 요청했습니다", cx);
+                    },
+                ),
+            ));
+
         div()
             .id("aside-nav")
             .w(px(drawer_w))
             .h_full()
             .flex_none()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .when_some(safe_insets, |d, (safe_top, safe_bottom, safe_left)| {
-                d.pt(safe_top + px(12.)).pb(safe_bottom + px(12.)).pl(safe_left + px(12.)).pr_3()
-            })
-            .when(safe_insets.is_none(), |d| d.p_3())
+            .overflow_y_scroll()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(t.surface_panel)
             .border_r_1()
             .border_color(t.border_subtle)
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .pb_3()
-                    .mb_2()
-                    .border_b_1()
-                    .border_color(t.border_subtle)
-                    .child(self.btn_primary(
-                        compact,
-                        "aside-new-session",
-                        "+ 새 세션 만들기",
-                        cx,
-                        |this, _, cx| {
-                            this.create_session(cx);
-                        },
-                    ))
+                    .gap_1()
+                    .when_some(safe_insets, |d, (safe_top, safe_bottom, safe_left)| {
+                        d.pt(safe_top + px(12.)).pb(safe_bottom + px(12.)).pl(safe_left + px(12.)).pr_3()
+                    })
+                    .when(safe_insets.is_none(), |d| d.p_3())
                     .child(
                         div()
+                            .w_full()
                             .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .px_1()
-                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.text_secondary).child(
-                                format!(
-                                    "{} · {}",
-                                    agent_short_label(self.draft_agent),
-                                    model_display_label(self.draft_model.as_deref())
-                                ),
-                            ))
-                            .child(self.btn_secondary(
+                            .flex_col()
+                            .gap_2()
+                            .pb_3()
+                            .mb_2()
+                            .border_b_1()
+                            .border_color(t.border_subtle)
+                            .child(self.btn_primary(
                                 compact,
-                                "aside-session-settings",
-                                "세션 설정",
+                                "aside-new-session",
+                                "+ 새 세션 만들기",
                                 cx,
-                                move |this, _, cx| {
-                                    if compact {
-                                        this.aside_open = false;
-                                    }
-                                    this.open_settings(cx);
+                                |this, _, cx| {
+                                    this.create_session(cx);
                                 },
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .py_2()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_secondary)
-                    .child("탐색"),
-            )
-            .children(items.into_iter().enumerate().map(|(idx, (target, label, icon, badge))| {
-                let active = self.view == target;
-                let icon_color = if active { t.text_accent } else { t.text_secondary };
-                div()
-                    .id(format!("aside-item-{idx}"))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
-                    .when(!compact, |d| d.py_2())
-                    .rounded(px(RADIUS_INPUT_MD))
-                    .bg(if active { t.surface_strong } else { t.surface_panel })
-                    .text_color(if active { t.text_primary } else { t.text_secondary })
-                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.surface_strong))
-                    .active(|s| s.opacity(0.75))
-                    .child(lucide_icon(icon, 16.0, icon_color))
-                    .child(div().flex_1().min_w_0().child(label))
-                    .when_some(badge, |d, n| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(RADIUS_PILL))
-                                .border_1()
-                                .border_color(t.border_strong)
-                                .bg(t.surface_strong)
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text_warn)
-                                .child(div().size_1p5().flex_none().rounded_full().bg(t.status_warn))
-                                .child(n.to_string()),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if compact {
-                            this.aside_open = false;
-                        }
-                        match target {
-                            View::Chat => {
-                                this.view = View::Chat;
-                                this.show_sessions = false;
-                                this.open_select = None;
-                                let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
-                                cx.notify();
-                            }
-                            View::Approvals => this.open_approvals(cx),
-                            View::BrowserView => this.open_browser_view(cx),
-                            View::Artifacts => this.open_artifacts(cx),
-                            View::Admin => this.open_admin(this.admin_tab, cx),
-                            View::Settings => this.open_settings(cx),
-                            View::Home => this.open_home(cx),
-                        }
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .px_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .child(format!(
+                                                "{} · {}",
+                                                agent_short_label(self.draft_agent),
+                                                model_display_label(self.draft_model.as_deref())
+                                            )),
+                                    )
+                                    .child(self.btn_secondary(
+                                        compact,
+                                        "aside-session-settings",
+                                        "세션 설정",
+                                        cx,
+                                        move |this, _, cx| {
+                                            if compact {
+                                                this.aside_open = false;
+                                            }
+                                            this.open_settings(cx);
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_2()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_secondary)
+                            .child("탐색"),
+                    )
+                    .children(items.into_iter().enumerate().map(|(idx, (target, label, icon, badge))| {
+                        let active = self.view == target;
+                        let icon_color = if active { t.text_accent } else { t.text_secondary };
+                        div()
+                            .id(format!("aside-item-{idx}"))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
+                            .when(!compact, |d| d.py_2())
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .bg(if active { t.surface_strong } else { t.surface_panel })
+                            .text_color(if active { t.text_primary } else { t.text_secondary })
+                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.surface_strong))
+                            .active(|s| s.opacity(0.75))
+                            .child(lucide_icon(icon, 16.0, icon_color))
+                            .child(div().flex_1().min_w_0().child(label))
+                            .when_some(badge, |d, n| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(RADIUS_PILL))
+                                        .border_1()
+                                        .border_color(t.border_strong)
+                                        .bg(t.surface_strong)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_warn)
+                                        .child(div().size_1p5().flex_none().rounded_full().bg(t.status_warn))
+                                        .child(n.to_string()),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if compact {
+                                    this.aside_open = false;
+                                }
+                                match target {
+                                    View::Chat => {
+                                        this.view = View::Chat;
+                                        this.open_select = None;
+                                        let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                                        cx.notify();
+                                    }
+                                    View::Approvals => this.open_approvals(cx),
+                                    View::BrowserView => this.open_browser_view(cx),
+                                    View::Artifacts => this.open_artifacts(cx),
+                                    View::Admin => this.open_admin(this.admin_tab, cx),
+                                    View::Settings => this.open_settings(cx),
+                                    View::Home => this.open_home(cx),
+                                }
+                            }))
                     }))
-            }))
+                    .child(sessions_section),
+            )
             .into_any_element()
     }
 }
@@ -5914,6 +5923,10 @@ impl Render for ChatApp {
         let sel_bg = t.selection_bg();
         self.composer.update(cx, |inp, _| inp.set_theme_colors(t.accent_primary, sel_bg));
         let compact = window.viewport_size().width < px(720.);
+        if compact && !self.was_compact {
+            self.aside_open = false;
+        }
+        self.was_compact = compact;
         // Notch/status bar, home indicator, and the on-screen keyboard (iOS).
         let insets = window.insets();
         let keyboard_open = insets.ime.bottom > px(1.);
@@ -5939,6 +5952,13 @@ impl Render for ChatApp {
             .pb(bottom)
             .pl(insets.safe_area.left)
             .pr(insets.safe_area.right)
+            .capture_any_mouse_down(cx.listener(|_this, _, window, cx| {
+                if native_ios_input::is_focused() {
+                    native_ios_input::blur();
+                    window.blur(cx);
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
                 this.handle_escape(cx);
             }))
@@ -5953,7 +5973,7 @@ impl Render for ChatApp {
                 this.create_session(cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.show_sessions = true;
+                this.aside_open = true;
                 window.focus(&this.session_search_input.read(cx).focus_handle(cx), cx);
                 cx.notify();
             }))
@@ -5966,12 +5986,7 @@ impl Render for ChatApp {
             native_ios_input::hide();
             return root.child(self.onboarding(compact, cx));
         }
-        if self.view != View::Chat
-            || self.aside_open
-            || self.show_sessions
-            || self.open_select.is_some()
-            || self.show_favorites_tray
-        {
+        if self.view != View::Chat || self.aside_open || self.open_select.is_some() || self.show_favorites_tray {
             native_ios_input::hide();
         }
         let mut snap = self.facade.snapshot();
@@ -6125,14 +6140,11 @@ impl Render for ChatApp {
         });
         if !compact {
             root.when(self.aside_open, |d| d.child(self.aside_nav(false, inbox_badge, None, cx)))
-                .child(self.sidebar(false, cx))
                 .child(main)
                 .children(dim_backdrop)
         } else {
-            let content =
-                if self.show_sessions { self.sidebar(true, cx).into_any_element() } else { main.into_any_element() };
             let drawer_insets = Some((insets.safe_area.top, insets.safe_area.bottom, insets.safe_area.left));
-            root.child(content).children(dim_backdrop).when(self.aside_open, |d| {
+            root.child(main).children(dim_backdrop).when(self.aside_open, |d| {
                 d.child(
                     deferred(
                         div()
@@ -6147,7 +6159,7 @@ impl Render for ChatApp {
                                     .flex_none()
                                     .child(self.aside_nav(true, inbox_badge, drawer_insets, cx))
                                     .with_spring("aside-drawer-spring", motion::spring_drawer(), |el, v| {
-                                        el.ml(px(-268.0 * (1.0 - v)))
+                                        el.ml(px(-280.0 * (1.0 - v)))
                                     }),
                             )
                             .child(
@@ -6430,5 +6442,110 @@ mod tests {
         for forbidden in ["composer-apply-custom-model", "새 세션 기본 모드:"] {
             assert!(!lib_src.contains(forbidden), "removed UI element `{forbidden}` regressed into lib.rs");
         }
+    }
+
+    #[test]
+    fn settings_accounts_card_uses_two_line_layout_and_mobile_full_width_refresh() {
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+
+        let sec5_idx =
+            lib_src.find("// 5. 연결 · 허용 계정 요약 (읽기 전용)").expect("missing section 5 in settings_view");
+        let sec5_end =
+            lib_src[sec5_idx..].find(".children(accounts_list)").expect("missing accounts_list in section 5");
+        let sec5 = &lib_src[sec5_idx..sec5_idx + sec5_end + 30];
+
+        // 1) Each account item in section 5 must render in a vertical 2-line column (`flex_col()`), not a single wrapping row.
+        assert!(
+            sec5.contains("settings-account-row-") && sec5.contains(".flex_col()"),
+            "section 5 account row must use a 2-line vertical flex_col() layout"
+        );
+        let purpose_idx = sec5.find("용도: {} · 허용 Origin: {}").expect("missing account purpose/origin line");
+        let detail_start = sec5[..purpose_idx].rfind(".child(").expect("missing account detail child");
+        let purpose_prefix = &sec5[detail_start..purpose_idx];
+        assert!(
+            !purpose_prefix.contains(".truncate()"),
+            "section 5 account detail line must not force single-line .truncate() overflow"
+        );
+
+        // 2) On compact (mobile), the refresh button row stacks vertically and the refresh button takes full width.
+        let refresh_start = sec5.find("현재 실행 권한:").expect("missing role summary before refresh row");
+        let refresh_window = &sec5[refresh_start..];
+        assert!(
+            refresh_window.contains("\"refresh-settings-accounts\""),
+            "missing refresh-settings-accounts button in section 5"
+        );
+        assert!(
+            refresh_window.contains("flex_col().items_stretch()"),
+            "section 5 refresh header must stack vertically on compact width"
+        );
+        assert!(
+            refresh_window.contains(".when(compact, |b| b.w_full())"),
+            "section 5 refresh accounts button must span full width on compact width"
+        );
+    }
+
+    #[test]
+    fn session_list_moved_from_header_menu_into_aside_nav_below_settings() {
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+
+        // 1) Header must no longer render the compact "목록" button or separate show_sessions state.
+        assert!(!lib_src.contains("\"목록\","), "header compact '목록' button must be removed");
+        assert!(!lib_src.contains("show_sessions"), "obsolete show_sessions toggle must be removed");
+
+        // 2) aside_nav must be scrollable, occluded, stop scroll propagation, and render the session list below "내설정".
+        let aside_idx = lib_src.find("fn aside_nav(").expect("missing aside_nav");
+        let render_idx = lib_src[aside_idx..].find("impl Render for ChatApp").expect("missing Render impl");
+        let aside_src = &lib_src[aside_idx..aside_idx + render_idx];
+
+        assert!(aside_src.contains(".overflow_y_scroll()"), "aside_nav must scroll vertically");
+        assert!(aside_src.contains(".occlude()"), "aside_nav must occlude pointer/scroll behind drawer");
+        assert!(aside_src.contains(".on_scroll("), "aside_nav must stop scroll propagation");
+
+        let settings_item_idx = aside_src.find("\"내설정\"").expect("missing 내설정 nav item in aside_nav");
+        let after_settings = &aside_src[settings_item_idx..];
+        for needle in [
+            "\"세션 목록\"",
+            "session_search_input",
+            "\"filter-all\"",
+            "\"filter-busy\"",
+            ".id(\"sessions\")",
+            "\"긴급 중지 (모든 작업 취소)\"",
+        ] {
+            assert!(after_settings.contains(needle), "aside_nav must render `{needle}` below the 내설정 menu item");
+        }
+    }
+
+    #[test]
+    fn clicking_outside_focused_input_blurs_text_input_and_ios_keyboard() {
+        let input_full = include_str!("input.rs");
+        let input_src = input_full.split("#[cfg(test)]").next().unwrap_or(input_full);
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+
+        assert!(
+            input_src.contains("fn on_mouse_down_out("),
+            "TextInput must define on_mouse_down_out to blur when clicking other elements"
+        );
+        assert!(
+            input_src.contains(".on_mouse_down_out(cx.listener(Self::on_mouse_down_out))"),
+            "TextInput::render must bind .on_mouse_down_out"
+        );
+        let blur_idx = input_src.find("fn on_mouse_down_out(").unwrap();
+        let blur_end = input_src[blur_idx..].find("fn on_mouse_up(").expect("missing on_mouse_up");
+        let blur_body = &input_src[blur_idx..blur_idx + blur_end];
+        assert!(
+            blur_body.contains("self.focus_handle.is_focused(window)") && blur_body.contains("window.blur(cx)"),
+            "TextInput::on_mouse_down_out must guard focus and call window.blur(cx)"
+        );
+
+        let root_idx = lib_src.find(".id(\"pao-root\")").expect("missing pao-root");
+        let root_end = lib_src[root_idx..].find(".on_action(").expect("missing on_action on pao-root");
+        let root_slice = &lib_src[root_idx..root_idx + root_end];
+        assert!(
+            root_slice.contains(".capture_any_mouse_down(") && root_slice.contains("native_ios_input::blur()"),
+            "pao-root must capture taps outside native iOS input to dismiss the keyboard/cursor"
+        );
     }
 }

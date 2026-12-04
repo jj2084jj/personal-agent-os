@@ -53,3 +53,13 @@
 - 보이는 곳: `crates/ui/src/lib.rs`, `crates/client/src/facade.rs`, `crates/protocol/src/lib.rs`, `docs/UI_SPEC.md`
 - 바뀐 기록:
   - 개정 1 (2026-12-04, D-011): 처음 정한 뜻
+
+### UX-06 채팅창 연결 AI 전용 노출 및 관리 화면 CLI 잔여 토큰·쿼터 조회
+- 상태: 확정 · 개정 1
+- 무엇: 채팅창 모델 선택 드롭다운에는 호스트에서 현재 CLI 또는 API 연결이 확인된 AI 플랫폼만 표시한다. 관리의 프로바이더 화면에서는 전체 AI 플랫폼의 연결 상태와 함께 연결된 CLI별 잔여 토큰·쿼터를 표시하되, 잔여량 조회를 지원하는 CLI는 실측 잔여량을 보여 주고 미지원 CLI는 PAO 누적 사용량과 미지원 표기를 함께 보여 준다. 잔여 토큰·쿼터 조회는 관리 화면 진입과 수동 새로고침 시에만 실행한다.
+- 왜: 소유자가 관리 화면에서 연결된 CLI 기준으로 남은 토큰량을 확인하고, 채팅창에서는 현재 연결되지 않은 AI가 보이지 않도록 요구했다.
+- 예시: Mac에 `agy`와 `codex`만 연결되어 있고 `gemini`가 미설치이면 채팅창 모델 드롭다운에는 연결된 플랫폼만 나타난다. 관리 > 프로바이더 화면에 들어가거나 새로고침을 누르면 `agy`의 실측 잔여 %와 `claude`의 PAO 누적 사용량·미지원 표기가 표시된다. 미연결 AI가 채팅창 드롭다운에 그대로 노출되거나 백그라운드 타이머로 잔여량을 반복 폴링하면 규칙 위반이다.
+- 근거: D-017
+- 보이는 곳: `apps/host/src/server.rs`, `crates/agents/src/providers.rs`, `crates/protocol/src/lib.rs`, `crates/client/src/facade.rs`, `crates/ui/src/lib.rs`, `docs/UI_SPEC.md`
+- 바뀐 기록:
+  - 개정 1 (2026-12-04, D-017): 처음 정한 뜻
