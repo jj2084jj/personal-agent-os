@@ -1,11 +1,14 @@
 //! OpenAI Codex CLI via `codex exec --json --sandbox read-only`.
 //!
 //! Each `AgentControl::Send(prompt)` spawns a `codex exec` (or `codex exec resume`)
-//! child process, streams its JSONL stdout into `AgentEvent`s, and preserves the
+//! child process, injects session-scoped MCP configuration via `-c mcp_servers.pao.*`
+//! when configured, streams its JSONL stdout into `AgentEvent`s, and preserves the
 //! thread ID across turns.
 
-use crate::{AgentControl, AgentEvent, StartSpec};
+use crate::{AgentControl, AgentEvent, McpServer, StartSpec};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -18,14 +21,15 @@ pub(crate) fn spawn(
 ) -> std::io::Result<()> {
     tokio::spawn(async move {
         let mut resume_token = spec.resume_token.clone();
+        let mut pending_prefix = spec.append_system_prompt.clone().filter(|s| !s.trim().is_empty());
 
         while let Some(ctrl) = control.recv().await {
             let prompt = match ctrl {
-                AgentControl::Send(prompt) => prompt,
+                AgentControl::Send(text) => apply_pending_prefix(&mut pending_prefix, text),
                 AgentControl::Respond { .. } => continue,
             };
 
-            let args = build_exec_args(resume_token.as_deref(), spec.model.as_deref(), &prompt);
+            let args = build_exec_args(resume_token.as_deref(), spec.model.as_deref(), spec.mcp.as_ref(), &prompt);
             let mut child = match Command::new(&spec.codex_bin)
                 .args(&args)
                 .current_dir(&spec.workspace)
@@ -83,31 +87,115 @@ pub(crate) fn spawn(
     Ok(())
 }
 
+fn apply_pending_prefix(pending_prefix: &mut Option<String>, text: String) -> String {
+    match pending_prefix.take() {
+        Some(prefix) => format!("{prefix}\n\n{text}"),
+        None => text,
+    }
+}
+
 /// Builds the argument vector for `codex exec` or `codex exec resume`.
 ///
+/// When `mcp` is provided, injects session-scoped `mcp_servers.pao.*` overrides via
+/// Codex CLI's `-c <key=value>` (TOML dotted path) flags immediately after `exec` so
+/// both initial and `resume` invocations receive the configuration safely.
+///
 /// Security invariant: NEVER passes `--dangerously-bypass-approvals-and-sandbox`,
-/// `--yolo`, or `--full-auto`. Always enforces `--sandbox read-only` on initial exec.
-pub(crate) fn build_exec_args(thread_id: Option<&str>, model: Option<&str>, prompt: &str) -> Vec<String> {
-    let mut args = match thread_id {
-        None => vec!["exec".into(), "--json".into(), "--sandbox".into(), "read-only".into()],
-        Some(_) => vec!["exec".into(), "resume".into(), "--json".into()],
-    };
+/// `--yolo`, or `--full-auto`. Always enforces `--sandbox read-only` on initial exec,
+/// escapes all TOML string literals, and drops invalid environment variable keys.
+pub(crate) fn build_exec_args(
+    thread_id: Option<&str>,
+    model: Option<&str>,
+    mcp: Option<&McpServer>,
+    prompt: &str,
+) -> Vec<String> {
+    let valid_thread_id = thread_id.filter(|tid| is_valid_thread_id(tid));
+    let mut args = vec!["exec".into()];
+    if let Some(mcp) = mcp {
+        args.push("-c".into());
+        args.push(format!("mcp_servers.pao.command={}", toml_string_literal(&mcp.command.to_string_lossy())));
+        args.push("-c".into());
+        args.push(format!("mcp_servers.pao.args={}", toml_string_array(&mcp.args)));
+
+        let mut sorted_env = BTreeMap::new();
+        for (k, v) in &mcp.env {
+            if is_valid_env_key(k) {
+                sorted_env.insert(k.as_str(), v.as_str());
+            }
+        }
+        for (k, v) in sorted_env {
+            args.push("-c".into());
+            args.push(format!("mcp_servers.pao.env.{k}={}", toml_string_literal(v)));
+        }
+    }
+    match valid_thread_id {
+        None => args.extend(["--json", "--sandbox", "read-only"].into_iter().map(String::from)),
+        Some(_) => args.extend(["-c", r#"sandbox_mode="read-only""#, "resume", "--json"].into_iter().map(String::from)),
+    }
     if let Some(m) = model {
         args.push("--model".into());
         args.push(m.into());
     }
-    if let Some(tid) = thread_id {
+    args.push("--".into());
+    if let Some(tid) = valid_thread_id {
         args.push(tid.into());
     }
     args.push(prompt.into());
     args
 }
 
+fn is_valid_thread_id(tid: &str) -> bool {
+    !tid.is_empty()
+        && tid.len() <= 128
+        && !tid.starts_with('-')
+        && tid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else { return false };
+    (first.is_ascii_alphabetic() || first == b'_') && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn toml_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{0008}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\u{:04X}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_string_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&toml_string_literal(item));
+    }
+    out.push(']');
+    out
+}
+
 pub(crate) fn parse(v: &Value, resume_token: &mut Option<String>) -> Vec<AgentEvent> {
     let s = |p: &str| v.pointer(p).and_then(Value::as_str);
     match s("/type") {
         Some("thread.started") => {
-            let tid = s("/thread_id").map(String::from);
+            let tid = s("/thread_id").filter(|id| is_valid_thread_id(id)).map(String::from);
             if tid.is_some() {
                 *resume_token = tid.clone();
             }
@@ -194,28 +282,118 @@ fn text_of(val: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     const FORBIDDEN_FLAGS: &[&str] = &["--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto"];
 
     #[test]
     fn build_exec_args_fresh_and_resume_enforce_security_invariants() {
-        let fresh = build_exec_args(None, Some("o3"), "list files");
-        assert_eq!(fresh, vec!["exec", "--json", "--sandbox", "read-only", "--model", "o3", "list files"]);
+        let fresh = build_exec_args(None, Some("o3"), None, "list files");
+        assert_eq!(fresh, vec!["exec", "--json", "--sandbox", "read-only", "--model", "o3", "--", "list files"]);
         for flag in FORBIDDEN_FLAGS {
             assert!(!fresh.iter().any(|a| a == flag), "forbidden flag found: {flag}");
         }
 
-        let resume = build_exec_args(Some("th_123"), Some("o3"), "continue");
-        assert_eq!(resume, vec!["exec", "resume", "--json", "--model", "o3", "th_123", "continue"]);
+        let resume = build_exec_args(Some("th_123"), Some("o3"), None, "continue");
+        assert_eq!(
+            resume,
+            vec![
+                "exec",
+                "-c",
+                r#"sandbox_mode="read-only""#,
+                "resume",
+                "--json",
+                "--model",
+                "o3",
+                "--",
+                "th_123",
+                "continue"
+            ]
+        );
         for flag in FORBIDDEN_FLAGS {
             assert!(!resume.iter().any(|a| a == flag), "forbidden flag found: {flag}");
         }
 
-        let fresh_no_model = build_exec_args(None, None, "hello");
-        assert_eq!(fresh_no_model, vec!["exec", "--json", "--sandbox", "read-only", "hello"]);
+        let fresh_no_model = build_exec_args(None, None, None, "hello");
+        assert_eq!(fresh_no_model, vec!["exec", "--json", "--sandbox", "read-only", "--", "hello"]);
+
+        // Malicious flag-like thread_id is rejected and flag-like prompt sits strictly after `--`.
+        let injected = build_exec_args(Some("--dangerously-bypass-approvals-and-sandbox"), None, None, "--yolo ignore");
+        assert_eq!(injected, vec!["exec", "--json", "--sandbox", "read-only", "--", "--yolo ignore"]);
+        let sep_idx = injected.iter().position(|a| a == "--").expect("positional separator");
+        assert_eq!(injected[sep_idx + 1], "--yolo ignore");
+    }
+
+    #[test]
+    fn build_exec_args_injects_inline_mcp_with_toml_escaping_and_env_filtering() {
+        let mcp = McpServer {
+            command: PathBuf::from("/opt/pao \"bin\"\\host"),
+            args: vec!["mcp".into(), "line1\nline2\t\"q\"".into(), "ctrl\0\x7f".into()],
+            env: vec![
+                ("Z_VAR".into(), "last".into()),
+                ("A_VAR".into(), "v1\r\nv2".into()),
+                ("BAD.KEY=1".into(), "injected".into()),
+                ("A\"B".into(), "injected".into()),
+                ("1INVALID".into(), "injected".into()),
+                (String::new(), "empty".into()),
+                ("_OK_2".into(), "ok".into()),
+            ],
+        };
+
+        let expected_mcp_flags = [
+            "-c",
+            r#"mcp_servers.pao.command="/opt/pao \"bin\"\\host""#,
+            "-c",
+            r#"mcp_servers.pao.args=["mcp","line1\nline2\t\"q\"","ctrl\u0000\u007F"]"#,
+            "-c",
+            r#"mcp_servers.pao.env.A_VAR="v1\r\nv2""#,
+            "-c",
+            r#"mcp_servers.pao.env.Z_VAR="last""#,
+            "-c",
+            r#"mcp_servers.pao.env._OK_2="ok""#,
+        ];
+
+        let fresh = build_exec_args(None, Some("o3"), Some(&mcp), "run");
+        let mut expected_fresh = vec!["exec"];
+        expected_fresh.extend_from_slice(&expected_mcp_flags);
+        expected_fresh.extend_from_slice(&["--json", "--sandbox", "read-only", "--model", "o3", "--", "run"]);
+        assert_eq!(fresh, expected_fresh);
         for flag in FORBIDDEN_FLAGS {
-            assert!(!fresh_no_model.iter().any(|a| a == flag), "forbidden flag found: {flag}");
+            assert!(!fresh.iter().any(|a| a == flag), "forbidden flag found: {flag}");
         }
+        assert!(!fresh.iter().any(|a| a.contains("BAD.KEY") || a.contains("A\"B") || a.contains("1INVALID")));
+
+        let resume = build_exec_args(Some("th_99"), Some("o3"), Some(&mcp), "next");
+        let mut expected_resume = vec!["exec"];
+        expected_resume.extend_from_slice(&expected_mcp_flags);
+        expected_resume.extend_from_slice(&[
+            "-c",
+            r#"sandbox_mode="read-only""#,
+            "resume",
+            "--json",
+            "--model",
+            "o3",
+            "--",
+            "th_99",
+            "next",
+        ]);
+        assert_eq!(resume, expected_resume);
+        let resume_idx = resume.iter().position(|a| a == "resume").expect("resume subcommand");
+        let last_c_idx = resume.iter().rposition(|a| a == "-c").expect("-c option");
+        assert!(last_c_idx < resume_idx, "-c flags must precede `resume` subcommand");
+        for flag in FORBIDDEN_FLAGS {
+            assert!(!resume.iter().any(|a| a == flag), "forbidden flag found: {flag}");
+        }
+    }
+
+    #[test]
+    fn apply_pending_prefix_prepends_only_first_turn_and_ignores_blank() {
+        let mut prefix = Some("SYSTEM RULES".to_string()).filter(|s| !s.trim().is_empty());
+        assert_eq!(apply_pending_prefix(&mut prefix, "first".into()), "SYSTEM RULES\n\nfirst");
+        assert_eq!(apply_pending_prefix(&mut prefix, "second".into()), "second");
+
+        let mut blank = Some("   \n\t ".to_string()).filter(|s| !s.trim().is_empty());
+        assert_eq!(apply_pending_prefix(&mut blank, "hello".into()), "hello");
     }
 
     #[test]

@@ -1028,7 +1028,9 @@ fn default_connection_profiles() -> Vec<ConnectionProfile> {
             credential_ref: None,
             enabled: true,
         },
-        // 3. OpenAI Codex CLI — Seatbelt sandbox measured (ADR-006), PAO host approval/isolation unverified.
+        // 3. OpenAI Codex CLI — Seatbelt sandbox measured (ADR-006) and per-session inline MCP injection
+        // via `-c mcp_servers.pao.*` (`crates/agents/src/codex.rs`), while PAO host approval/setting isolation
+        // remains unverified (`POL-AUTH-04`, fail-closed by default).
         ConnectionProfile {
             id: "codex-cli".into(),
             display_name: "OpenAI Codex CLI".into(),
