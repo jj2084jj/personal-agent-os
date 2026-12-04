@@ -206,6 +206,8 @@ mod tests {
             deny_read: vec![PathBuf::from("/var/lib/pao")],
             mcp: None,
             append_system_prompt: None,
+            api: None,
+            handoff_messages: vec![],
         }
     }
 

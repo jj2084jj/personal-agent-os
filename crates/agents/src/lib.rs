@@ -1,7 +1,8 @@
-//! AI CLI adapters. Each runs the CLI as a child process and normalizes its
-//! stream into `AgentEvent`s. The host answers every tool permission request.
+//! AI CLI & Direct/Local API adapters. Each normalizes its stream into
+//! `AgentEvent`s. The host answers every tool permission request.
 
 mod agy;
+pub mod api;
 mod claude;
 mod codex;
 mod mock;
@@ -61,6 +62,21 @@ pub enum AgentControl {
     Respond { native_id: String, allow: bool, input: Value, reason: String },
 }
 
+/// Role/content pair used for cross-provider context handoff (`ADR-028`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// Configuration for `RuntimeKind::DirectApi` / `RuntimeKind::LocalApi` sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectApiConfig {
+    pub provider: ProviderKind,
+    pub endpoint: String,
+    pub api_key: Option<String>,
+}
+
 pub struct StartSpec {
     pub kind: AgentKind,
     pub model: Option<String>,
@@ -76,8 +92,12 @@ pub struct StartSpec {
     pub deny_read: Vec<PathBuf>,
     /// The host's MCP server (browser/account/skill tools), if enabled.
     pub mcp: Option<McpServer>,
-    /// Appended to the agent's system prompt (the skill index).
+    /// Appended to the agent's system prompt (the skill index + optional handoff context).
     pub append_system_prompt: Option<String>,
+    /// When set, executes through the Host-mediated Direct/Local HTTP API adapter (`ADR-028`).
+    pub api: Option<DirectApiConfig>,
+    /// Recent conversation history handed off when switching across providers (`ADR-028`).
+    pub handoff_messages: Vec<ChatMessage>,
 }
 
 #[derive(Clone)]
@@ -95,11 +115,15 @@ pub struct AgentHandle {
 /// Must be called inside a Tokio runtime.
 pub fn start(spec: StartSpec, events: UnboundedSender<AgentEvent>) -> std::io::Result<AgentHandle> {
     let (tx, rx) = unbounded_channel();
-    match spec.kind {
-        AgentKind::Claude => claude::spawn(spec, rx, events)?,
-        AgentKind::Agy => agy::spawn(spec, rx, events)?,
-        AgentKind::Codex => codex::spawn(spec, rx, events)?,
-        AgentKind::Mock => mock::spawn(spec, rx, events),
+    if spec.api.is_some() {
+        api::spawn(spec, rx, events)?;
+    } else {
+        match spec.kind {
+            AgentKind::Claude => claude::spawn(spec, rx, events)?,
+            AgentKind::Agy => agy::spawn(spec, rx, events)?,
+            AgentKind::Codex => codex::spawn(spec, rx, events)?,
+            AgentKind::Mock => mock::spawn(spec, rx, events),
+        }
     }
     Ok(AgentHandle { control: tx })
 }

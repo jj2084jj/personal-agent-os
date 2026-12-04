@@ -482,6 +482,25 @@ async fn query_result(ctx: &Gateway, role: &Role, scope: &OwnershipScope, query:
                         pao_agents::providers::DataEgressPolicy::ApprovedCloud => "approved_cloud",
                         pao_agents::providers::DataEgressPolicy::AnyCloud => "any_cloud",
                     };
+                    let models = profile
+                        .models
+                        .iter()
+                        .map(|m| {
+                            let (verification, failure_reason) = match &m.verification {
+                                pao_agents::ModelVerificationState::Candidate => ("candidate".to_string(), None),
+                                pao_agents::ModelVerificationState::Verified => ("verified".to_string(), None),
+                                pao_agents::ModelVerificationState::Failed { reason } => {
+                                    ("failed".to_string(), Some(reason.clone()))
+                                }
+                            };
+                            ProviderModelWire {
+                                model_id: m.model_id.clone(),
+                                label: m.model_id.clone(),
+                                verification,
+                                failure_reason,
+                            }
+                        })
+                        .collect();
                     ProviderStatusWire {
                         id: profile.id.clone(),
                         provider: profile.provider.as_str().to_string(),
@@ -490,6 +509,9 @@ async fn query_result(ctx: &Gateway, role: &Role, scope: &OwnershipScope, query:
                         egress: egress.to_string(),
                         gate_ready,
                         gate_reason,
+                        display_name: profile.display_name.clone(),
+                        default_model: profile.default_model.clone(),
+                        models,
                     }
                 })
                 .collect();

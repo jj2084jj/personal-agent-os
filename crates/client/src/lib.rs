@@ -321,6 +321,7 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
     pub id: SessionId,
+    pub profile_id: Option<String>,
     pub agent: AgentKind,
     pub model: Option<String>,
     pub workspace: PathBuf,
@@ -482,6 +483,7 @@ impl State {
             if self.session(e.session_id).is_none() {
                 self.sessions.push(Session {
                     id: e.session_id,
+                    profile_id: None,
                     agent: *agent,
                     model: model.clone(),
                     workspace: workspace.clone(),
@@ -501,6 +503,21 @@ impl State {
         if let EventBody::ModelChanged { model } = &e.body {
             if let Some(s) = self.session_mut(e.session_id) {
                 s.model = model.clone();
+            }
+            return;
+        }
+        if let EventBody::ProviderChanged { profile_id, agent, model, handoff_messages } = &e.body {
+            if let Some(s) = self.session_mut(e.session_id) {
+                s.profile_id = Some(profile_id.clone());
+                s.agent = *agent;
+                s.model = model.clone();
+                let model_text = model.as_deref().unwrap_or("기본");
+                let note = if *handoff_messages > 0 {
+                    format!("런타임 전환됨 → {profile_id} ({model_text}, 이전 대화 {handoff_messages}건 이어받음)")
+                } else {
+                    format!("런타임 전환됨 → {profile_id} ({model_text})")
+                };
+                s.items.push(Item::Notice(note));
             }
             return;
         }

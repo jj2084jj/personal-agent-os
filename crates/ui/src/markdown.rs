@@ -104,11 +104,11 @@ fn render_code_block(
     div()
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .rounded(px(RADIUS_INPUT_MD))
         .border_1()
         .border_color(c.border)
         .bg(c.code_bg)
-        .overflow_hidden()
         .flex()
         .flex_col()
         .child(
@@ -140,7 +140,7 @@ fn render_code_block(
                         }),
                 ),
         )
-        .child(div().w_full().min_w_0().px_3().py_2().text_sm().font_family(c.mono).child(body_el))
+        .child(div().w_full().min_w_0().flex_shrink_0().px_3().py_2().text_sm().font_family(c.mono).child(body_el))
         .into_any_element()
 }
 
@@ -184,7 +184,7 @@ fn render_internal(
         if !para.is_empty() {
             let joined = para.join("\n");
             let child = mk_inline(seq, &joined, window, cx);
-            out.push(div().w_full().min_w_0().child(child).into_any_element());
+            out.push(div().w_full().min_w_0().flex_shrink_0().child(child).into_any_element());
             para.clear();
         }
     };
@@ -220,7 +220,17 @@ fn render_internal(
         {
             flush(&mut para, &mut out, &mut seq, &mut window, &mut cx);
             let child = mk_inline(&mut seq, h, &mut window, &mut cx);
-            out.push(div().mt_1().font_weight(FontWeight::BOLD).text_size(px(17.)).child(child).into_any_element());
+            out.push(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .mt_1()
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(17.))
+                    .child(child)
+                    .into_any_element(),
+            );
         } else if let Some(quote) = trimmed.strip_prefix("> ") {
             flush(&mut para, &mut out, &mut seq, &mut window, &mut cx);
             let child = mk_inline(&mut seq, quote, &mut window, &mut cx);
@@ -228,6 +238,7 @@ fn render_internal(
                 div()
                     .w_full()
                     .min_w_0()
+                    .flex_shrink_0()
                     .pl_3()
                     .border_l_2()
                     .border_color(c.border)
@@ -240,6 +251,9 @@ fn render_internal(
             let child = mk_inline(&mut seq, item, &mut window, &mut cx);
             out.push(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .gap_2()
                     .pl_2()
@@ -254,6 +268,9 @@ fn render_internal(
             let child = mk_inline(&mut seq, item, &mut window, &mut cx);
             out.push(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .gap_2()
                     .pl_2()

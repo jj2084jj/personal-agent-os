@@ -18,6 +18,7 @@
 | 기획·명세 | 열린 질문 | `docs/open-questions.md` | 아직 답이 없는 기획 질문 | 비어 있음 |
 | 참고 분석 | 발견 목록 | `docs/baseline/findings.md` | 참고 원본에서 읽은 사실, 증거, 대조 질문, 처리 | 비어 있음 |
 | 아키텍처 | 아키텍처 | `docs/ARCHITECTURE.md` | 시스템 구조, 크레이트 경계, 데이터 흐름 | 있음 |
+| 아키텍처 | 모델·프로바이더 전환 설계 | `docs/MODEL_SWITCHING_ARCHITECTURE.md` | 대화 모델 변경 현황 진단, ProviderRegistry 단일 원천화, 타사(GPT·Gemini·Claude) 전환 및 컨텍스트 핸드오프 설계 | 있음 |
 | 기획·명세 | 통합 제품 기획서 | `docs/PRD.md` | PAO v2.1 통합 제품 기획서 및 마일스톤 | 있음 |
 | 기획·명세 | 통합 정책서 | `docs/POLICY.md` | 규범적 통합 보안·운영 정책서 | 있음 |
 | 기획·명세 | 화면설계서 | `docs/UI_SPEC.md` | AppFacade 계약 기반 저결합 화면설계서 | 있음 |

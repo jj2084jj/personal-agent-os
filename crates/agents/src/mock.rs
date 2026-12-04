@@ -80,6 +80,12 @@ pub(crate) fn spawn(
                     n += 1;
                     let _ = events.send(ask(n, &steps.pop().expect("non-empty")));
                 }
+                AgentControl::Send(text) if text == "model?" => {
+                    let model = spec.model.as_deref().unwrap_or("default");
+                    let handoff = spec.handoff_messages.len();
+                    let _ = events.send(AgentEvent::Message(format!("model={model} handoff={handoff}")));
+                    let _ = events.send(AgentEvent::TurnEnded { ok: true, error: None });
+                }
                 AgentControl::Send(text) => {
                     let _ = events.send(AgentEvent::TextDelta(text.clone()));
                     let _ = events.send(AgentEvent::Message(format!("echo: {text}")));

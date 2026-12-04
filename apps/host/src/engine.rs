@@ -2,7 +2,10 @@
 //! SQLite, applied to the in-memory projection, then broadcast. Boot = replay.
 
 use crate::memory_bridge::HostMemory;
-use pao_agents::{AgentControl, AgentEvent, AgentHandle, StartSpec};
+use pao_agents::{
+    AgentControl, AgentEvent, AgentHandle, ChatMessage, DataEgressPolicy, DirectApiConfig, ModelVerificationState,
+    ProviderKind, ProviderRegistry, ProviderSelectionRequest, RuntimeKind, StartSpec,
+};
 use pao_core::{ApprovalError, Decision, PolicyCtx};
 use pao_protocol::*;
 use pao_store::{Store, now_ms};
@@ -225,6 +228,7 @@ impl EngineHandle {
 }
 
 struct Session {
+    profile_id: String,
     agent: AgentKind,
     model: Option<String>,
     workspace: PathBuf,
@@ -236,6 +240,8 @@ struct Session {
     allowed: HashSet<String>,
     /// Tools allowed by the skill active in the current turn.
     skill_tools: Option<Vec<String>>,
+    /// True after a cross-provider switch so the next spawn receives prior conversation context (`ADR-028`).
+    pending_handoff: bool,
     closed: bool,
 }
 
@@ -255,6 +261,7 @@ pub struct Engine {
     tasks: HashMap<TaskId, (SessionId, TaskState)>,
     pending: HashMap<ApprovalId, Pending>,
     skills: pao_skills::Registry,
+    providers: ProviderRegistry,
     workflows: HashMap<WorkflowId, workflow::Run>,
     /// Last agent message per task (context handed to dependent workflow steps).
     last_message: HashMap<TaskId, String>,
@@ -296,6 +303,7 @@ impl Engine {
             tasks: HashMap::new(),
             pending: HashMap::new(),
             skills: pao_skills::Registry::load(&cfg_dir).map_err(pao_store::Error::InvalidParameterName)?,
+            providers: ProviderRegistry::with_defaults(),
             workflows: HashMap::new(),
             last_message: HashMap::new(),
             task_cost: HashMap::new(),
@@ -408,6 +416,7 @@ impl Engine {
                 self.sessions.insert(
                     ev.session_id,
                     Session {
+                        profile_id: default_profile_for_agent(*agent).to_string(),
                         agent: *agent,
                         model: model.clone(),
                         workspace: workspace.clone(),
@@ -417,6 +426,7 @@ impl Engine {
                         current_task: None,
                         allowed: HashSet::new(),
                         skill_tools: None,
+                        pending_handoff: false,
                         closed: false,
                     },
                 );
@@ -452,6 +462,15 @@ impl Engine {
             EventBody::ModelChanged { model } => {
                 if let Some(s) = self.sessions.get_mut(&ev.session_id) {
                     s.model = model.clone();
+                }
+            }
+            EventBody::ProviderChanged { profile_id, agent, model, .. } => {
+                if let Some(s) = self.sessions.get_mut(&ev.session_id) {
+                    s.profile_id = profile_id.clone();
+                    s.agent = *agent;
+                    s.model = model.clone();
+                    s.resume_token = None;
+                    s.allowed.clear();
                 }
             }
             EventBody::AgentMessage { text } => {
@@ -654,10 +673,85 @@ impl Engine {
             Command::SetModel { session_id, model } => {
                 self.require_session_access(scope, session_id)?;
                 validate_model(model.as_deref())?;
-                let s =
-                    self.sessions.get_mut(&session_id).ok_or_else(|| err(ErrorCode::NotFound, "no such session"))?;
-                s.model = model.clone();
+                if !self.sessions.contains_key(&session_id) {
+                    return Err(err(ErrorCode::NotFound, "no such session"));
+                }
+                if self.live_task(session_id).is_some() {
+                    return Err(err(ErrorCode::InvalidState, "cannot change model while a task is running"));
+                }
+                // Validate against failed catalog entries when the profile is registered (`ADR-009`).
+                let profile_id = self.sessions[&session_id].profile_id.clone();
+                if let (Some(profile), Some(target)) = (self.providers.get(&profile_id), model.as_deref())
+                    && let Some(entry) = profile.models.iter().find(|m| m.model_id == target)
+                    && let ModelVerificationState::Failed { reason } = &entry.verification
+                {
+                    return Err(err(ErrorCode::BadRequest, format!("model `{target}` unavailable: {reason}")));
+                }
+                if let Some(s) = self.sessions.get_mut(&session_id) {
+                    s.model = model.clone();
+                    // Drop the idle handle while preserving `resume_token` so the next turn
+                    // respawns with the updated `--model` flag (`ADR-028`).
+                    s.agent_handle = None;
+                }
                 self.emit(session_id, None, EventBody::ModelChanged { model }).map_err(db)?;
+                Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
+            }
+            Command::SwitchProvider { session_id, profile_id, model } => {
+                self.require_session_access(scope, session_id)?;
+                validate_model(model.as_deref())?;
+                let closed =
+                    self.sessions.get(&session_id).ok_or_else(|| err(ErrorCode::NotFound, "no such session"))?.closed;
+                if closed {
+                    return Err(err(ErrorCode::InvalidState, "session is closed"));
+                }
+                if self.live_task(session_id).is_some() {
+                    return Err(err(ErrorCode::InvalidState, "cannot switch provider while a task is running"));
+                }
+                let (agent, resolved_model) = if profile_id == "mock" {
+                    (AgentKind::Mock, model.clone())
+                } else {
+                    let profile = self.providers.get(&profile_id).ok_or_else(|| {
+                        err(ErrorCode::BadRequest, format!("unknown provider profile `{profile_id}`"))
+                    })?;
+                    let req = ProviderSelectionRequest {
+                        role_id: "chat".into(),
+                        allows_side_effects: false,
+                        requires_tools: false,
+                        requires_vision: false,
+                        requires_structured_output: false,
+                        requires_strict_hard_cap: false,
+                        data_egress_policy: DataEgressPolicy::AnyCloud,
+                        approved_providers: None,
+                        preferred_profile_id: Some(profile_id.clone()),
+                        requested_model: model.clone(),
+                        estimated_tokens: 0,
+                        estimated_usd: 0.0,
+                        author_quota: None,
+                    };
+                    let chosen_model = profile.check_eligibility(&req).map_err(|reason| {
+                        err(ErrorCode::BadRequest, format!("provider `{profile_id}` blocked by policy: {reason:?}"))
+                    })?;
+                    (agent_kind_for_profile(profile.runtime, profile.provider), Some(chosen_model))
+                };
+                let handoff_count = self.build_handoff_messages(session_id).len() as u32;
+                if let Some(s) = self.sessions.get_mut(&session_id) {
+                    s.agent_handle = None;
+                    s.resume_token = None;
+                    s.allowed.clear();
+                    s.skill_tools = None;
+                    s.pending_handoff = handoff_count > 0;
+                }
+                self.emit(
+                    session_id,
+                    None,
+                    EventBody::ProviderChanged {
+                        profile_id,
+                        agent,
+                        model: resolved_model,
+                        handoff_messages: handoff_count,
+                    },
+                )
+                .map_err(db)?;
                 Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
             }
             Command::DeleteArtifact { session_id, path } => {
@@ -839,12 +933,26 @@ impl Engine {
                 ("PAO_EGO_BIN".into(), ego.display().to_string()),
             ],
         });
-        let workspace = self.sessions[&session_id].workspace.clone();
-        let deny_read = self.session_deny_read(&workspace);
-        let s = self.sessions.get_mut(&session_id).expect("checked by caller");
-        if s.agent_handle.is_some() {
+        if self.sessions[&session_id].agent_handle.is_some() {
             return Ok(());
         }
+        let workspace = self.sessions[&session_id].workspace.clone();
+        let profile_id = self.sessions[&session_id].profile_id.clone();
+        let needs_handoff = self.sessions[&session_id].pending_handoff;
+        let api = self.resolve_direct_api_config(&profile_id);
+        let handoff_messages =
+            if needs_handoff || api.is_some() { self.build_handoff_messages(session_id) } else { vec![] };
+        let deny_read = self.session_deny_read(&workspace);
+        let mut system_parts = Vec::new();
+        if self.cfg.mcp.is_some() {
+            system_parts.push(skill_index);
+        }
+        if needs_handoff && api.is_none() && !handoff_messages.is_empty() {
+            system_parts.push(format_handoff_prompt(&handoff_messages));
+        }
+        let append_system_prompt = (!system_parts.is_empty()).then(|| system_parts.join("\n\n"));
+        let s = self.sessions.get_mut(&session_id).expect("checked by caller");
+        s.pending_handoff = false;
         s.generation += 1;
         let generation = s.generation;
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -857,8 +965,10 @@ impl Engine {
             agy_bin,
             codex_bin,
             deny_read,
-            append_system_prompt: self.cfg.mcp.is_some().then_some(skill_index),
+            append_system_prompt,
             mcp,
+            api,
+            handoff_messages,
         };
         s.agent_handle = Some(pao_agents::start(spec, ev_tx).map_err(|e| format!("failed to start agent: {e}"))?);
         tokio::spawn(async move {
@@ -965,8 +1075,19 @@ impl Engine {
                 self.emit(session_id, task, EventBody::Usage { input_tokens, output_tokens, cost_usd })?
             }
             AgentEvent::TurnEnded { ok, error } => {
-                if let Some(s) = self.sessions.get_mut(&session_id) {
-                    s.skill_tools = None;
+                let (profile_id, model_id) = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .map(|s| {
+                        s.skill_tools = None;
+                        (s.profile_id.clone(), s.model.clone())
+                    })
+                    .unwrap_or_default();
+                if profile_id != "mock"
+                    && let Some(m) = model_id
+                {
+                    let outcome = if ok { Ok(()) } else { Err(error.clone().unwrap_or_default()) };
+                    let _ = self.providers.record_model_turn_result(&profile_id, &m, outcome);
                 }
                 if let Some(t) = task {
                     self.abandon_pending(t)?;
@@ -1074,6 +1195,94 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// Collects recent user/assistant turns from `events.db` for cross-provider handoff (`ADR-028`).
+    fn build_handoff_messages(&self, session_id: SessionId) -> Vec<ChatMessage> {
+        const MAX_MESSAGES: usize = 16;
+        const MAX_CHARS: usize = 12_000;
+        let Ok(events) = self.store.events_after(0) else {
+            return Vec::new();
+        };
+        let mut raw = Vec::new();
+        for ev in events {
+            if ev.session_id != session_id {
+                continue;
+            }
+            match ev.body {
+                EventBody::TaskCreated { text } => raw.push(ChatMessage { role: "user".into(), content: text }),
+                EventBody::AgentMessage { text } => raw.push(ChatMessage { role: "assistant".into(), content: text }),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        let mut total_chars = 0usize;
+        for msg in raw.into_iter().rev().take(MAX_MESSAGES) {
+            let len = msg.content.chars().count();
+            if total_chars + len > MAX_CHARS && !out.is_empty() {
+                break;
+            }
+            total_chars += len;
+            out.push(msg);
+        }
+        out.reverse();
+        out
+    }
+
+    fn resolve_direct_api_config(&self, profile_id: &str) -> Option<DirectApiConfig> {
+        let profile = self.providers.get(profile_id)?;
+        if !profile.runtime.is_api() {
+            return None;
+        }
+        let endpoint = profile.binary_or_endpoint.clone()?;
+        let api_key = profile
+            .credential_ref
+            .as_deref()
+            .and_then(|cred_ref| {
+                let account = cred_ref.strip_prefix("keychain:").unwrap_or(cred_ref);
+                pao_vault::get_secret(&self.cfg.data_dir, account).ok().filter(|v| !v.trim().is_empty())
+            })
+            .or_else(|| {
+                let env_key = match profile.provider {
+                    ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
+                    ProviderKind::OpenAI => "OPENAI_API_KEY",
+                    ProviderKind::Google => "GOOGLE_API_KEY",
+                    ProviderKind::Local => return None,
+                };
+                std::env::var(env_key).ok().filter(|v| !v.trim().is_empty())
+            });
+        Some(DirectApiConfig { provider: profile.provider, endpoint, api_key })
+    }
+}
+
+fn default_profile_for_agent(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Claude => "claude-cli",
+        AgentKind::Agy => "agy-cli",
+        AgentKind::Codex => "codex-cli",
+        AgentKind::Mock => "mock",
+    }
+}
+
+fn agent_kind_for_profile(runtime: RuntimeKind, provider: ProviderKind) -> AgentKind {
+    match runtime {
+        RuntimeKind::ClaudeCli => AgentKind::Claude,
+        RuntimeKind::AgyCli | RuntimeKind::GeminiCli => AgentKind::Agy,
+        RuntimeKind::CodexCli | RuntimeKind::OpenCodeCli => AgentKind::Codex,
+        RuntimeKind::DirectApi | RuntimeKind::LocalApi => match provider {
+            ProviderKind::Anthropic => AgentKind::Claude,
+            ProviderKind::Google => AgentKind::Agy,
+            ProviderKind::OpenAI | ProviderKind::Local => AgentKind::Codex,
+        },
+    }
+}
+
+fn format_handoff_prompt(messages: &[ChatMessage]) -> String {
+    let mut buf = String::from("[Context Handoff — prior turns in this session]\n");
+    for m in messages {
+        let speaker = if m.role == "assistant" { "Assistant" } else { "User" };
+        buf.push_str(&format!("{speaker}: {}\n", m.content));
+    }
+    buf
 }
 
 fn validate_model(model: Option<&str>) -> Result<(), Outcome> {
