@@ -87,6 +87,14 @@ fn v21_additive_query_and_result_round_trip() {
                     egress: "approved_cloud".into(),
                     gate_ready: true,
                     gate_reason: None,
+                    display_name: "Claude Code CLI".into(),
+                    default_model: "sonnet".into(),
+                    models: vec![pao_protocol::ProviderModelWire {
+                        model_id: "sonnet".into(),
+                        label: "Sonnet".into(),
+                        verification: "verified".into(),
+                        failure_reason: None,
+                    }],
                 },
                 ProviderStatusWire {
                     id: "agy-cli".into(),
@@ -96,6 +104,9 @@ fn v21_additive_query_and_result_round_trip() {
                     egress: "approved_cloud".into(),
                     gate_ready: false,
                     gate_reason: Some("UnverifiedHostApproval".into()),
+                    display_name: "Antigravity CLI (agy)".into(),
+                    default_model: "gemini-2.5-pro".into(),
+                    models: vec![],
                 },
             ],
         },
@@ -114,4 +125,22 @@ fn v21_additive_query_and_result_round_trip() {
         assert_eq!(parsed, r);
         assert_eq!(serde_json::to_value(&parsed).unwrap(), json);
     }
+
+    let sid = pao_protocol::Uuid::now_v7();
+    let switch_cmd = pao_protocol::Command::SwitchProvider {
+        session_id: sid,
+        profile_id: "openai-direct".into(),
+        model: Some("gpt-4.1".into()),
+    };
+    let switch_json = serde_json::to_value(&switch_cmd).unwrap();
+    assert_eq!(serde_json::from_value::<pao_protocol::Command>(switch_json).unwrap(), switch_cmd);
+
+    let switched_ev = pao_protocol::EventBody::ProviderChanged {
+        profile_id: "openai-direct".into(),
+        agent: pao_protocol::AgentKind::Codex,
+        model: Some("gpt-4.1".into()),
+        handoff_messages: 4,
+    };
+    let ev_json = serde_json::to_value(&switched_ev).unwrap();
+    assert_eq!(serde_json::from_value::<pao_protocol::EventBody>(ev_json).unwrap(), switched_ev);
 }

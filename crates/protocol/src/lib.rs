@@ -119,6 +119,16 @@ pub struct PromptFavoriteWire {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModelWire {
+    pub model_id: String,
+    pub label: String,
+    /// `"candidate"` | `"verified"` | `"failed"` (`ADR-009`).
+    pub verification: String,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderStatusWire {
     pub id: String,
     pub provider: String,
@@ -127,6 +137,12 @@ pub struct ProviderStatusWire {
     pub egress: String,
     pub gate_ready: bool,
     pub gate_reason: Option<String>,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub models: Vec<ProviderModelWire>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +262,12 @@ pub enum Command {
     /// Changes the model for an existing session. Takes effect on the next message.
     SetModel {
         session_id: SessionId,
+        model: Option<String>,
+    },
+    /// Switches an existing session to a different provider profile/runtime (`ADR-028`).
+    SwitchProvider {
+        session_id: SessionId,
+        profile_id: String,
         model: Option<String>,
     },
     /// Deletes a file the session produced. Only files inside its workspace.
@@ -438,6 +460,14 @@ pub enum EventBody {
     /// Model changed for an existing session.
     ModelChanged {
         model: Option<String>,
+    },
+    /// Provider profile / runtime switched for an existing session (`ADR-028`).
+    ProviderChanged {
+        profile_id: String,
+        agent: AgentKind,
+        model: Option<String>,
+        #[serde(default)]
+        handoff_messages: u32,
     },
     /// `requested` is the path as the client knew it, `path` the resolved one.
     ArtifactDeleted {

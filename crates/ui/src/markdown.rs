@@ -263,11 +263,11 @@ fn render_code_block(
     div()
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .rounded(px(RADIUS_INPUT_MD))
         .border_1()
         .border_color(c.border)
         .bg(c.code_bg)
-        .overflow_hidden()
         .flex()
         .flex_col()
         .child(
@@ -359,6 +359,7 @@ fn render_table(
         .id(scroll_id)
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .overflow_x_scroll()
         .rounded(px(RADIUS_INPUT_MD))
         .border_1()
@@ -424,6 +425,7 @@ fn render_internal(
                     heading
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .font_weight(FontWeight::BOLD)
                         .line_height(relative(1.35))
                         .child(child)
@@ -432,7 +434,9 @@ fn render_internal(
             }
             Block::Paragraph(text) => {
                 let child = mk_inline(&mut seq, &text, &mut window, &mut cx);
-                out.push(div().w_full().min_w_0().line_height(relative(1.5)).child(child).into_any_element());
+                out.push(
+                    div().w_full().min_w_0().flex_shrink_0().line_height(relative(1.5)).child(child).into_any_element(),
+                );
             }
             Block::Blockquote(text) => {
                 let child = mk_inline(&mut seq, &text, &mut window, &mut cx);
@@ -440,6 +444,7 @@ fn render_internal(
                     div()
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .pl_3()
                         .border_l_2()
                         .border_color(c.border)
@@ -455,6 +460,7 @@ fn render_internal(
                     div()
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .flex()
                         .gap_2()
                         .pl_2()
@@ -470,6 +476,7 @@ fn render_internal(
                     div()
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .flex()
                         .gap_2()
                         .pl_2()

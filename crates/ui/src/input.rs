@@ -183,6 +183,8 @@ pub struct TextInput {
     caret_visible: bool,
     blink_epoch: u64,
     _blink_task: Option<Task<()>>,
+    /// When true, shrinks width to fit content (up to available width) instead of stretching full-width.
+    fit_content: bool,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     selection_bg: Hsla,
     caret_color: Hsla,
@@ -212,6 +214,7 @@ impl TextInput {
             caret_visible: true,
             blink_epoch: 0,
             _blink_task: None,
+            fit_content: false,
             highlights: Vec::new(),
             selection_bg: default_selection_bg(),
             caret_color: default_caret_color(),
@@ -246,6 +249,7 @@ impl TextInput {
             caret_visible: true,
             blink_epoch: 0,
             _blink_task: None,
+            fit_content: false,
             highlights,
             selection_bg,
             caret_color: default_caret_color(),
@@ -688,6 +692,7 @@ impl TextInput {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
         self.is_selecting = true;
         self.preferred_x = None;
         window.focus(&self.focus_handle, cx);
@@ -717,7 +722,7 @@ impl TextInput {
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
         self.is_selecting = false;
     }
 
@@ -1154,18 +1159,30 @@ impl Element for TextElement {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
         let wraps = !input.single_line;
+        let fit_content = input.fit_content;
         let mut layout_style = Style::default();
-        layout_style.size.width = relative(1.).into();
+        if !fit_content {
+            layout_style.size.width = relative(1.).into();
+        }
         // Height = wrapped text height at the width we are given (grows with content).
         let id = window.request_measured_layout(layout_style, move |known, available, window, _cx| {
-            let width = known.width.or(match available.width {
+            let max_width = known.width.or(match available.width {
                 gpui::AvailableSpace::Definite(w) => Some(w),
                 _ => None,
             });
-            let (lines, _) = shape(window, &display, &runs, font_size, width.filter(|_| wraps));
+            let (lines, _) = shape(window, &display, &runs, font_size, max_width.filter(|_| wraps));
             let height = lines.iter().map(|l| l.size(line_height).height).fold(px(0.), |a, b| a + b).max(line_height);
             let natural_width = lines.iter().map(|l| l.size(line_height).width).fold(px(0.), |a, b| a.max(b));
-            size(width.unwrap_or(natural_width), height)
+            let out_w = if fit_content {
+                let natural = natural_width.ceil() + px(4.);
+                match max_width {
+                    Some(limit) => natural.min(limit),
+                    None => natural,
+                }
+            } else {
+                max_width.unwrap_or(natural_width)
+            };
+            size(out_w, height)
         });
         (id, ())
     }
@@ -1285,12 +1302,11 @@ impl Render for TextInput {
         } else if self._blink_task.is_some() || !self.caret_visible {
             self.stop_caret_blink();
         }
-        div()
-            .flex()
-            .w_full()
-            .min_w_0()
-            .when(self.single_line, |d| d.overflow_hidden())
-            .key_context("TextInput")
+        let mut root = div().flex().flex_col().flex_shrink_0().min_w_0();
+        if !self.fit_content {
+            root = root.w_full();
+        }
+        root.key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
@@ -1354,6 +1370,29 @@ pub fn selectable_text(
         TextInput::new_selectable(cx, text.clone(), highlights.clone(), selection_bg)
     });
     entity.update(cx, |inp, cx| {
+        inp.sync_selectable(&text, highlights, selection_bg, cx);
+    });
+    entity
+}
+
+/// Same as `selectable_text`, but sizes itself to the natural width of its text (fit-content)
+/// so short user bubbles don't stretch to full width.
+pub fn selectable_text_fit(
+    id: impl Into<ElementId>,
+    text: impl Into<String>,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    selection_bg: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<TextInput> {
+    let text = text.into();
+    let entity = window.use_keyed_state(id, cx, |_window, cx| {
+        let mut inp = TextInput::new_selectable(cx, text.clone(), highlights.clone(), selection_bg);
+        inp.fit_content = true;
+        inp
+    });
+    entity.update(cx, |inp, cx| {
+        inp.fit_content = true;
         inp.sync_selectable(&text, highlights, selection_bg, cx);
     });
     entity
