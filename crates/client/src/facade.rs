@@ -626,7 +626,7 @@ pub struct AppFacade<T: CommandTransport = Connection> {
     selected_session: Option<SessionId>,
     pending_create: Option<CommandId>,
     pending_create_mode: Option<SessionMode>,
-    pending_send_sessions: HashMap<SessionId, bool>,
+    pending_send_sessions: HashMap<SessionId, (CommandId, bool)>,
     section: AppSection,
     user_preferences: UserPreferencesVm,
     prompt_favorites: Vec<PromptFavoriteVm>,
@@ -689,28 +689,26 @@ impl<T: CommandTransport> AppFacade<T> {
             }
             ClientEvent::Disconnected { .. } => {
                 self.pending_send_sessions.clear();
+                self.pending_create = None;
+                self.pending_create_mode = None;
             }
             ClientEvent::Host(HostMsg::Event(Event {
                 session_id,
-                body: EventBody::TaskCreated { .. } | EventBody::TaskStateChanged { .. },
+                task_id,
+                body: EventBody::TaskCreated { .. },
                 ..
             })) => {
-                let pending_cancel = self.pending_send_sessions.remove(session_id).unwrap_or(false);
-                if pending_cancel
-                    && let EventBody::TaskCreated { .. } = &match event {
-                        ClientEvent::Host(HostMsg::Event(ev)) => &ev.body,
-                        _ => unreachable!(),
-                    }
-                    && let Event { task_id: Some(tid), .. } = match event {
-                        ClientEvent::Host(HostMsg::Event(ev)) => ev,
-                        _ => unreachable!(),
-                    }
-                {
+                let pending_cancel = self.pending_send_sessions.remove(session_id).is_some_and(|(_, cancel)| cancel);
+                if pending_cancel && let Some(tid) = task_id {
                     let _ = self.send_cmd(Command::Cancel { task_id: *tid });
                 }
             }
-            ClientEvent::Host(HostMsg::CommandResult { outcome: Outcome::Err { .. }, .. }) => {
-                self.pending_send_sessions.clear();
+            ClientEvent::Host(HostMsg::CommandResult { cmd_id, outcome: Outcome::Err { .. } }) => {
+                if self.pending_create == Some(*cmd_id) {
+                    self.pending_create = None;
+                    self.pending_create_mode = None;
+                }
+                self.pending_send_sessions.retain(|_, (pending_cmd_id, _)| pending_cmd_id != cmd_id);
             }
             ClientEvent::Host(HostMsg::Event(Event { session_id, body: EventBody::SessionClosed, .. })) => {
                 self.session_modes.remove(session_id);
@@ -809,7 +807,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 }
                 let session_id = self.selected_session.ok_or(FacadeError::NoActiveSession)?;
                 let id = self.send_cmd(Command::SendMessage { session_id, text: trimmed.to_string() })?;
-                self.pending_send_sessions.insert(session_id, false);
+                self.pending_send_sessions.insert(session_id, (id, false));
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::SetModel { model } => {
@@ -835,7 +833,7 @@ impl<T: CommandTransport> AppFacade<T> {
                     self.pending_send_sessions.remove(&session_id);
                     let id = self.send_cmd(Command::Cancel { task_id })?;
                     Ok(DispatchAck::CommandSent(id))
-                } else if let Some(pending_cancel) = self.pending_send_sessions.get_mut(&session_id) {
+                } else if let Some((_, pending_cancel)) = self.pending_send_sessions.get_mut(&session_id) {
                     *pending_cancel = true;
                     Ok(DispatchAck::LocalStateChanged)
                 } else {
@@ -2114,10 +2112,31 @@ mod tests {
         assert!(app.snapshot().active_session.unwrap().summary.busy);
         assert_eq!(app.dispatch(AppIntent::CancelActiveTask), Ok(DispatchAck::LocalStateChanged));
 
+        // Unrelated command errors must NOT wipe a queued cold-spawn cancel.
+        let unrelated_cmd = Uuid::now_v7();
+        app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
+            cmd_id: unrelated_cmd,
+            outcome: Outcome::Err { code: ErrorCode::Internal, message: "unrelated".into() },
+        }));
+        assert!(app.snapshot().active_session.unwrap().summary.busy);
+
         // When TaskCreated arrives from Host, the queued cancel automatically sends Command::Cancel { task_id }.
         let tid = Uuid::now_v7();
         app.on_event(&host_ev(2, sid, Some(tid), EventBody::TaskCreated { text: "테스트 질문".into() }));
         let sent = app.transport.as_ref().unwrap().commands.borrow();
         assert!(sent.iter().any(|(_, cmd)| matches!(cmd, Command::Cancel { task_id } if *task_id == tid)));
+        drop(sent);
+
+        // A failing SendMessage command matching its own CommandId clears the pending busy flag.
+        let send_cmd_id = match app.dispatch(AppIntent::SendMessage { text: "실패할 전송".into() }).unwrap() {
+            DispatchAck::CommandSent(id) => id,
+            other => panic!("expected CommandSent, got {other:?}"),
+        };
+        assert!(app.snapshot().active_session.unwrap().summary.busy);
+        app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
+            cmd_id: send_cmd_id,
+            outcome: Outcome::Err { code: ErrorCode::Internal, message: "boom".into() },
+        }));
+        assert!(!app.snapshot().active_session.unwrap().summary.busy);
     }
 }

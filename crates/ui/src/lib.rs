@@ -83,9 +83,6 @@ fn models_for_agent(agent: AgentKind) -> &'static [(&'static str, Option<&'stati
     }
 }
 
-const SESSION_MODES: &[SessionMode] =
-    &[SessionMode::Orchestration, SessionMode::BrowserTask, SessionMode::GeneralChat, SessionMode::BlogPost];
-
 /// Creates a connection from a pairing invite (the phone's onboarding).
 pub type Connector = Box<dyn Fn(&str) -> Result<(Connection, UnboundedReceiver<ClientEvent>), String>>;
 
@@ -168,9 +165,7 @@ pub struct ChatApp {
     renaming_session: Option<SessionId>,
     fav_label_input: Entity<TextInput>,
     fav_body_input: Entity<TextInput>,
-    new_fav_mode: SessionMode,
     favorite_error: Option<String>,
-    draft_session_mode: SessionMode,
     draft_agent: AgentKind,
     draft_model: Option<String>,
     scroll: ScrollHandle,
@@ -184,8 +179,8 @@ pub struct ChatApp {
     aside_open: bool,
     /// Composer right-side model menu-select open/closed state (`UX-01`).
     show_composer_model_menu: bool,
-    /// Clarification prompt shown when Orchestration mode detects an ambiguous request (`ORCH-05`).
-    orchestration_ask_back: Option<String>,
+    /// Currently open `select_dropdown` menu key (at most one dropdown open at a time).
+    open_select: Option<&'static str>,
     /// Whether incoming streaming events should auto-scroll to the bottom (`UX-05`).
     auto_follow_bottom: bool,
     /// Throttle guard for reverse history pagination (`UX-05`).
@@ -452,7 +447,6 @@ impl ChatApp {
         #[cfg(not(target_os = "ios"))]
         window.focus(&composer.read(cx).focus_handle(cx), cx);
         let facade = AppFacade::new(None);
-        let initial_mode = facade.user_preferences().default_session_mode;
         let initial_agent = facade.user_preferences().default_agent;
         let mut this = Self {
             facade,
@@ -464,9 +458,7 @@ impl ChatApp {
             renaming_session: None,
             fav_label_input,
             fav_body_input,
-            new_fav_mode: SessionMode::BrowserTask,
             favorite_error: None,
-            draft_session_mode: initial_mode,
             draft_agent: initial_agent,
             draft_model: None,
             scroll: ScrollHandle::new(),
@@ -476,7 +468,7 @@ impl ChatApp {
             show_model_picker: false,
             aside_open: false,
             show_composer_model_menu: false,
-            orchestration_ask_back: None,
+            open_select: None,
             auto_follow_bottom: true,
             last_loaded_total: None,
             expanded_approvals: HashSet::new(),
@@ -629,6 +621,7 @@ impl ChatApp {
             _ if trimmed.eq_ignore_ascii_case("artifacts") || trimmed == "결과물" => self.open_artifacts(cx),
             _ => {
                 self.view = View::Chat;
+                self.open_select = None;
                 let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                 cx.notify();
             }
@@ -655,6 +648,7 @@ impl ChatApp {
     fn open_home(&mut self, cx: &mut Context<Self>) {
         self.view = View::Home;
         self.show_sessions = false;
+        self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Home));
         cx.notify();
     }
@@ -662,6 +656,7 @@ impl ChatApp {
     fn open_approvals(&mut self, cx: &mut Context<Self>) {
         self.view = View::Approvals;
         self.show_sessions = false;
+        self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Approvals));
         let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::UncertainPublishes));
         cx.notify();
@@ -670,6 +665,7 @@ impl ChatApp {
     fn open_browser_view(&mut self, cx: &mut Context<Self>) {
         self.view = View::BrowserView;
         self.show_sessions = false;
+        self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::BrowserView));
         cx.notify();
     }
@@ -677,6 +673,7 @@ impl ChatApp {
     fn open_artifacts(&mut self, cx: &mut Context<Self>) {
         self.view = View::Artifacts;
         self.show_sessions = false;
+        self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Artifacts));
         if let Some(s) = self.facade.snapshot().active_session
             && let Some(p) = s.artifacts.last().cloned()
@@ -698,6 +695,7 @@ impl ChatApp {
         }
         self.view = View::Settings;
         self.show_sessions = false;
+        self.open_select = None;
         self.favorite_error = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Settings));
         let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Accounts));
@@ -708,6 +706,7 @@ impl ChatApp {
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         let next = if self.previous_view == View::Settings { View::Chat } else { self.previous_view };
         self.view = next;
+        self.open_select = None;
         let section = match next {
             View::Home => AppSection::Home,
             View::Chat => AppSection::Chat,
@@ -731,12 +730,11 @@ impl ChatApp {
     }
 
     fn create_session(&mut self, cx: &mut Context<Self>) {
-        self.create_session_with_mode(self.draft_session_mode, cx);
+        self.create_session_with_mode(SessionMode::Orchestration, cx);
     }
 
     fn create_session_with_mode(&mut self, mode: SessionMode, cx: &mut Context<Self>) {
         let workspace = PathBuf::from(self.workspace.read(cx).text().trim());
-        self.draft_session_mode = mode;
         self.facade.set_last_error(None);
         let typed = self.draft_model_input.read(cx).text().trim().to_string();
         let model = if !typed.is_empty() {
@@ -746,7 +744,11 @@ impl ChatApp {
         };
         let agent = self.draft_agent;
         let _ = self.facade.create_session_with_mode(agent, model, workspace, mode);
+        self.view = View::Chat;
+        let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
         self.show_sessions = false;
+        self.aside_open = false;
+        self.open_select = None;
         self.auto_follow_bottom = true;
         cx.notify();
     }
@@ -773,7 +775,7 @@ impl ChatApp {
         let mut prefs = self.facade.user_preferences().clone();
         prefs.default_model = model.clone();
         let _ = self.facade.dispatch(AppIntent::UpdateUserPreferences(prefs));
-        if self.facade.selected_session().is_some() {
+        if self.facade.active_session().is_some_and(|s| s.agent == self.draft_agent) {
             let _ = self.facade.dispatch(AppIntent::SetModel { model });
         }
         self.show_toast(format!("기본 모델 설정: {label}"), cx);
@@ -788,6 +790,9 @@ impl ChatApp {
     }
 
     fn handle_escape(&mut self, cx: &mut Context<Self>) {
+        if self.open_select.take().is_some() {
+            return cx.notify();
+        }
         if self.aside_open {
             self.aside_open = false;
             return cx.notify();
@@ -798,10 +803,6 @@ impl ChatApp {
         }
         if self.show_model_picker {
             self.show_model_picker = false;
-            return cx.notify();
-        }
-        if self.orchestration_ask_back.is_some() {
-            self.orchestration_ask_back = None;
             return cx.notify();
         }
         if self.view == View::Settings {
@@ -822,7 +823,7 @@ impl ChatApp {
 
     fn save_composer_as_favorite(&mut self, cx: &mut Context<Self>) {
         let body = self.composer.read(cx).text().to_string();
-        let mode = self.facade.selected_session().map_or(self.draft_session_mode, |id| self.facade.session_mode(id));
+        let mode = SessionMode::Orchestration;
         match self.facade.dispatch(AppIntent::SavePromptFavorite {
             id: None,
             label: String::new(),
@@ -858,7 +859,7 @@ impl ChatApp {
             id: None,
             label,
             body,
-            mode: self.new_fav_mode,
+            mode: SessionMode::Orchestration,
             pinned: true,
         }) {
             Ok(_) => {
@@ -903,21 +904,12 @@ impl ChatApp {
         if draft.trim().is_empty() {
             return;
         }
-        let active_mode = self.facade.session_mode(sid);
-        if active_mode == SessionMode::Orchestration {
-            match classify_orchestration_intent(&draft) {
-                IntentClassification::Matched(mode) => {
-                    let _ = self.facade.dispatch(AppIntent::SetSessionMode { session_id: sid, mode });
-                    self.orchestration_ask_back = None;
-                }
-                IntentClassification::Ambiguous { question } => {
-                    self.orchestration_ask_back = Some(question);
-                    return cx.notify();
-                }
-            }
-        } else {
-            self.orchestration_ask_back = None;
-        }
+        // Internally auto-assign whether this turn is a task or general conversation; never block sending.
+        let inferred_mode = match classify_orchestration_intent(&draft) {
+            IntentClassification::Matched(mode) => mode,
+            IntentClassification::Ambiguous { .. } => SessionMode::GeneralChat,
+        };
+        let _ = self.facade.dispatch(AppIntent::SetSessionMode { session_id: sid, mode: inferred_mode });
         let text = self.composer.update(cx, |c, cx| c.take(window, cx));
         self.facade.set_last_error(None);
         self.auto_follow_bottom = true;
@@ -941,6 +933,7 @@ impl ChatApp {
         self.view = View::Admin;
         self.admin_tab = tab;
         self.show_sessions = false;
+        self.open_select = None;
         self.facade.set_admin_error(None);
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Admin));
         let resource = match tab {
@@ -1188,6 +1181,103 @@ impl ChatApp {
             .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
     }
 
+    /// Reusable dropdown select control for any selection group with 3+ options.
+    /// Keeps the interface compact and opens a clean vertical option list on click.
+    #[allow(clippy::too_many_arguments)]
+    fn select_dropdown<T: Clone + 'static>(
+        &self,
+        compact: bool,
+        key: &'static str,
+        prefix_label: &str,
+        current_label: &str,
+        options: Vec<(String, bool, T)>,
+        cx: &mut Context<Self>,
+        on_select: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + Clone + 'static,
+    ) -> AnyElement {
+        let t = self.theme;
+        let is_open = self.open_select == Some(key);
+        let trigger_text = if prefix_label.is_empty() {
+            current_label.to_string()
+        } else {
+            format!("{prefix_label}: {current_label}")
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w_0()
+            .child(
+                div()
+                    .id(SharedString::from(format!("select-{key}")))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .when(compact, |d| d.py_2())
+                    .when(!compact, |d| d.py_1())
+                    .rounded(px(RADIUS_INPUT_MD))
+                    .border_1()
+                    .border_color(if is_open { t.border_focus } else { t.border_strong })
+                    .bg(t.surface_elevated)
+                    .text_sm()
+                    .text_color(t.text_primary)
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(t.border_focus))
+                    .child(div().flex_1().min_w_0().truncate().child(trigger_text))
+                    .child(lucide_icon(LucideIcon::ChevronDown, 14.0, t.text_secondary))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_select = if this.open_select == Some(key) { None } else { Some(key) };
+                        cx.notify();
+                    })),
+            )
+            .when(is_open, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .p_1()
+                        .rounded(px(RADIUS_INPUT_MD))
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .bg(t.surface_elevated)
+                        .children(options.into_iter().enumerate().map(|(idx, (opt_label, active, val))| {
+                            let cb = on_select.clone();
+                            div()
+                                .id(SharedString::from(format!("select-{key}-opt-{idx}")))
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_3()
+                                .when(compact, |el| el.py_2())
+                                .when(!compact, |el| el.py_1())
+                                .rounded(px(RADIUS_INPUT_MD))
+                                .bg(if active { t.surface_strong } else { t.surface_elevated })
+                                .text_sm()
+                                .text_color(if active { t.accent_primary } else { t.text_primary })
+                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.surface_strong))
+                                .child(div().flex_1().min_w_0().truncate().child(opt_label))
+                                .when(active, |el| {
+                                    el.child(div().text_xs().text_color(t.accent_primary).child("선택됨"))
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_select = None;
+                                    cb(this, val.clone(), window, cx);
+                                }))
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
     fn offline_banner(&self) -> impl IntoElement {
         let t = self.theme;
         div()
@@ -1272,74 +1362,45 @@ impl ChatApp {
 
     // ------------------------------------------------------------ navigation & sidebar
 
-    fn nav_pills(&self, compact: bool, prefix: &str, badge_count: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn nav_pills(&self, compact: bool, id: &'static str, badge_count: usize, cx: &mut Context<Self>) -> AnyElement {
         let approvals_label =
             if badge_count > 0 { format!("승인함 {badge_count}") } else { "승인함".to_string() };
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .min_w_0()
-            .child(self.chip(compact, format!("{prefix}-home"), "홈", self.view == View::Home, cx, |this, _, cx| {
-                this.open_home(cx)
-            }))
-            .child(self.chip(
-                compact,
-                format!("{prefix}-chat"),
-                "대화",
-                self.view == View::Chat,
-                cx,
-                |this, _, cx| {
-                    this.view = View::Chat;
-                    this.show_sessions = false;
-                    let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
-                    cx.notify();
-                },
-            ))
-            .child(self.chip(
-                compact,
-                format!("{prefix}-approvals"),
-                &approvals_label,
-                self.view == View::Approvals,
-                cx,
-                |this, _, cx| this.open_approvals(cx),
-            ))
-            .child(self.chip(
-                compact,
-                format!("{prefix}-browser"),
-                "관전",
-                self.view == View::BrowserView,
-                cx,
-                |this, _, cx| this.open_browser_view(cx),
-            ))
-            .child(self.chip(
-                compact,
-                format!("{prefix}-artifacts"),
-                "결과물",
-                self.view == View::Artifacts,
-                cx,
-                |this, _, cx| this.open_artifacts(cx),
-            ))
-            .child(self.chip(
-                compact,
-                format!("{prefix}-admin"),
-                "관리",
-                self.view == View::Admin,
-                cx,
-                |this, _, cx| {
-                    let tab = this.admin_tab;
-                    this.open_admin(tab, cx)
-                },
-            ))
-            .child(self.chip(
-                compact,
-                format!("{prefix}-settings"),
-                "내 설정",
-                self.view == View::Settings,
-                cx,
-                |this, _, cx| this.open_settings(cx),
-            ))
+        let current_label = match self.view {
+            View::Home => "홈".to_string(),
+            View::Chat => "대화".to_string(),
+            View::Approvals => approvals_label.clone(),
+            View::BrowserView => "관전".to_string(),
+            View::Artifacts => "결과물".to_string(),
+            View::Admin => "관리".to_string(),
+            View::Settings => "내 설정".to_string(),
+        };
+        let options = vec![
+            ("홈".to_string(), self.view == View::Home, View::Home),
+            ("대화".to_string(), self.view == View::Chat, View::Chat),
+            (approvals_label, self.view == View::Approvals, View::Approvals),
+            ("관전".to_string(), self.view == View::BrowserView, View::BrowserView),
+            ("결과물".to_string(), self.view == View::Artifacts, View::Artifacts),
+            ("관리".to_string(), self.view == View::Admin, View::Admin),
+            ("내 설정".to_string(), self.view == View::Settings, View::Settings),
+        ];
+        self.select_dropdown(compact, id, "화면", &current_label, options, cx, |this, target, _, cx| match target {
+            View::Home => this.open_home(cx),
+            View::Chat => {
+                this.view = View::Chat;
+                this.show_sessions = false;
+                this.open_select = None;
+                let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                cx.notify();
+            }
+            View::Approvals => this.open_approvals(cx),
+            View::BrowserView => this.open_browser_view(cx),
+            View::Artifacts => this.open_artifacts(cx),
+            View::Admin => {
+                let tab = this.admin_tab;
+                this.open_admin(tab, cx);
+            }
+            View::Settings => this.open_settings(cx),
+        })
     }
 
     fn sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1352,7 +1413,6 @@ impl ChatApp {
         let inbox_badge = pending_count + uncertain_count;
 
         let busy_only = self.facade.session_busy_only();
-        let mode_filter = self.facade.session_mode_filter();
         let filtered = self.facade.filtered_sessions();
 
         div()
@@ -1400,59 +1460,6 @@ impl ChatApp {
                     |this, _, cx| this.open_approvals(cx),
                 ))
             })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(t.text_muted)
-                    .child(format!("새 세션 만들기 ({})", agent_display_label(self.draft_agent))),
-            )
-            .child(self.field(&self.workspace))
-            .child(div().flex().flex_wrap().gap_1().min_w_0().children(UI_AGENTS.iter().enumerate().map(
-                |(i, &(agent, _, short))| {
-                    self.chip(
-                        compact,
-                        format!("new-agent-{i}"),
-                        short,
-                        self.draft_agent == agent,
-                        cx,
-                        move |this, window, cx| {
-                            this.draft_agent = agent;
-                            this.draft_model = None;
-                            this.draft_model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
-                            cx.notify();
-                        },
-                    )
-                },
-            )))
-            .child(div().flex().flex_wrap().gap_1().min_w_0().children(SESSION_MODES.iter().enumerate().map(
-                |(i, mode)| {
-                    let mode = *mode;
-                    self.chip(
-                        compact,
-                        format!("new-mode-{i}"),
-                        mode.label(),
-                        self.draft_session_mode == mode,
-                        cx,
-                        move |this, _, cx| {
-                            this.draft_session_mode = mode;
-                            cx.notify();
-                        },
-                    )
-                },
-            )))
-            .child(div().flex().flex_wrap().gap_1().min_w_0().children({
-                let mut chips = vec![];
-                for (i, &(label, m)) in models_for_agent(self.draft_agent).iter().enumerate() {
-                    let active = self.draft_model.as_deref() == m;
-                    chips.push(self.chip(compact, format!("model{i}"), label, active, cx, move |this, window, cx| {
-                        this.draft_model = m.map(String::from);
-                        this.draft_model_input.update(cx, |inp, cx| inp.set_text(m.unwrap_or(""), window, cx));
-                        cx.notify();
-                    }));
-                }
-                chips
-            }))
-            .child(self.field(&self.draft_model_input))
             .child(self.btn_primary(compact, "new", "+ 새 세션 만들기", cx, |this, _, cx| this.create_session(cx)))
             .child(div().text_xs().text_color(t.text_muted).mt_2().child("세션 목록"))
             .child(
@@ -1471,25 +1478,17 @@ impl ChatApp {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .items_center()
                     .gap_1()
-                    .min_w_0()
-                    .child(self.chip(
-                        compact,
-                        "filter-all",
-                        "전체",
-                        !busy_only && mode_filter.is_none(),
-                        cx,
-                        |this, _, cx| {
-                            let query = this.facade.session_query().to_string();
-                            let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
-                                query,
-                                mode_filter: None,
-                                busy_only: false,
-                            });
-                            cx.notify();
-                        },
-                    ))
+                    .child(self.chip(compact, "filter-all", "전체", !busy_only, cx, |this, _, cx| {
+                        let query = this.facade.session_query().to_string();
+                        let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
+                            query,
+                            mode_filter: None,
+                            busy_only: false,
+                        });
+                        cx.notify();
+                    }))
                     .child(self.chip(compact, "filter-busy", "진행중", busy_only, cx, |this, _, cx| {
                         let query = this.facade.session_query().to_string();
                         let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
@@ -1498,39 +1497,7 @@ impl ChatApp {
                             busy_only: true,
                         });
                         cx.notify();
-                    }))
-                    .child(self.chip(
-                        compact,
-                        "filter-web",
-                        "웹작업",
-                        !busy_only && mode_filter == Some(SessionMode::BrowserTask),
-                        cx,
-                        |this, _, cx| {
-                            let query = this.facade.session_query().to_string();
-                            let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
-                                query,
-                                mode_filter: Some(SessionMode::BrowserTask),
-                                busy_only: false,
-                            });
-                            cx.notify();
-                        },
-                    ))
-                    .child(self.chip(
-                        compact,
-                        "filter-blog",
-                        "블로그",
-                        !busy_only && mode_filter == Some(SessionMode::BlogPost),
-                        cx,
-                        |this, _, cx| {
-                            let query = this.facade.session_query().to_string();
-                            let _ = this.facade.dispatch(AppIntent::SetSessionFilter {
-                                query,
-                                mode_filter: Some(SessionMode::BlogPost),
-                                busy_only: false,
-                            });
-                            cx.notify();
-                        },
-                    )),
+                    })),
             )
             .child(
                 div()
@@ -1580,14 +1547,11 @@ impl ChatApp {
                                             .text_sm()
                                             .truncate()
                                             .cursor_pointer()
-                                            .child(format!(
-                                                "[{} · {}] {name}{badge}",
-                                                s.mode.short_label(),
-                                                agent_short_label(s.agent)
-                                            ))
+                                            .child(format!("[{}] {name}{badge}", agent_short_label(s.agent)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let _ = this.facade.dispatch(AppIntent::SelectSession(id));
                                                 this.view = View::Chat;
+                                                this.open_select = None;
                                                 let _ =
                                                     this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                                                 this.show_sessions = false;
@@ -1676,10 +1640,12 @@ impl ChatApp {
 
     // ------------------------------------------------------------ chat
 
+    #[allow(clippy::too_many_arguments)]
     fn item(
         &self,
         compact: bool,
         connected: bool,
+        session_id: SessionId,
         i: usize,
         item: &Item,
         window: &mut Window,
@@ -1699,7 +1665,7 @@ impl ChatApp {
             Item::User(text) => {
                 let text_copy = text.clone();
                 let selectable = selectable_text(
-                    SharedString::from(format!("sel-user-{i}")),
+                    SharedString::from(format!("sel-user-{session_id}-{i}")),
                     text.clone(),
                     vec![],
                     sel_bg,
@@ -1707,10 +1673,14 @@ impl ChatApp {
                     cx,
                 );
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .justify_end()
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .items_end()
@@ -1726,13 +1696,13 @@ impl ChatApp {
                                     .text_color(t.text_primary)
                                     .child(selectable),
                             )
-                            .child(self.copy_button(format!("copy-user-{i}"), text_copy, cx)),
+                            .child(self.copy_button(format!("copy-user-{session_id}-{i}"), text_copy, cx)),
                     )
                     .into_any_element()
             }
             Item::Assistant(text) => {
                 let text_copy = text.clone();
-                let blocks = markdown::render_selectable(&format!("sel-asst-{i}"), text, &md, window, cx);
+                let blocks = markdown::render_selectable(&format!("sel-asst-{session_id}-{i}"), text, &md, window, cx);
                 div()
                     .w_full()
                     .min_w_0()
@@ -1742,7 +1712,7 @@ impl ChatApp {
                     .gap_2()
                     .children(blocks)
                     .child(div().flex().items_center().gap_2().child(self.copy_button(
-                        format!("copy-assistant-{i}"),
+                        format!("copy-assistant-{session_id}-{i}"),
                         text_copy,
                         cx,
                     )))
@@ -1750,7 +1720,7 @@ impl ChatApp {
             }
             Item::Notice(text) => {
                 let selectable = selectable_text(
-                    SharedString::from(format!("sel-notice-{i}")),
+                    SharedString::from(format!("sel-notice-{session_id}-{i}")),
                     text.clone(),
                     vec![],
                     sel_bg,
@@ -1767,7 +1737,7 @@ impl ChatApp {
                 };
                 let full_output = result.as_ref().map(|(_, o)| o.as_str()).unwrap_or("");
                 let total_chars = full_output.chars().count();
-                let tool_key = if call_id.is_empty() { format!("tool-{i}") } else { call_id.clone() };
+                let tool_key = if call_id.is_empty() { format!("tool-{session_id}-{i}") } else { call_id.clone() };
                 let is_expanded = self.expanded_tools.contains(&tool_key);
                 let is_truncated = total_chars > 400;
                 let displayed_output: String = if !is_truncated || is_expanded {
@@ -1783,7 +1753,7 @@ impl ChatApp {
                 let image_path = item_image(item);
                 let image = image_path.as_ref().and_then(|p| self.images.get(p).cloned().map(|im| (p.clone(), im)));
                 let cmd_sel = selectable_text(
-                    SharedString::from(format!("sel-tool-cmd-{i}")),
+                    SharedString::from(format!("sel-tool-cmd-{session_id}-{i}")),
                     format!("{name}  {input}"),
                     vec![],
                     sel_bg,
@@ -1792,7 +1762,7 @@ impl ChatApp {
                 );
                 let out_sel = (!displayed_output.is_empty() && image_path.is_none()).then(|| {
                     selectable_text(
-                        SharedString::from(format!("sel-tool-out-{i}-{is_expanded}")),
+                        SharedString::from(format!("sel-tool-out-{session_id}-{i}-{is_expanded}")),
                         displayed_output.clone(),
                         vec![],
                         sel_bg,
@@ -2165,7 +2135,6 @@ impl ChatApp {
             .when_some(session_id.filter(|_| in_session_view && !(compact && keyboard_open)), |d, sid| {
                 let session_agent = session.map(|s| s.summary.agent).unwrap_or(self.draft_agent);
                 let session_model = session.and_then(|s| s.summary.model.as_deref());
-                let active_mode = session.map(|s| s.summary.mode).unwrap_or(self.draft_session_mode);
                 let model_pill = format!(
                     "{} · {} {}",
                     agent_short_label(session_agent),
@@ -2182,6 +2151,7 @@ impl ChatApp {
                         .min_w_0()
                         .child(self.chip(compact, "tab-chat", "대화", self.view == View::Chat, cx, |this, _, cx| {
                             this.view = View::Chat;
+                            this.open_select = None;
                             let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                             cx.notify();
                         }))
@@ -2193,22 +2163,6 @@ impl ChatApp {
                             cx,
                             |this, _, cx| this.open_artifacts(cx),
                         ))
-                        .children(SESSION_MODES.iter().enumerate().map(|(idx, m)| {
-                            let m = *m;
-                            self.chip(
-                                compact,
-                                format!("header-mode-{idx}"),
-                                m.label(),
-                                active_mode == m,
-                                cx,
-                                move |this, _, cx| {
-                                    this.orchestration_ask_back = None;
-                                    let _ =
-                                        this.facade.dispatch(AppIntent::SetSessionMode { session_id: sid, mode: m });
-                                    this.show_toast(format!("작업 모드: {}", m.label()), cx);
-                                },
-                            )
-                        }))
                         .child(self.chip(
                             compact,
                             "toggle-model-picker",
@@ -2217,6 +2171,9 @@ impl ChatApp {
                             cx,
                             |this, _, cx| {
                                 this.show_model_picker = !this.show_model_picker;
+                                if !this.show_model_picker {
+                                    this.open_select = None;
+                                }
                                 cx.notify();
                             },
                         ))
@@ -2241,42 +2198,29 @@ impl ChatApp {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_2()
                             .mt_1()
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(t.text_muted)
-                                            .child(format!("런타임 · 모델: {} /", agent_display_label(session_agent))),
-                                    )
-                                    .children(models_for_agent(session_agent).iter().enumerate().map(
-                                        |(i, &(label, m))| {
-                                            let active = session_model == m;
-                                            self.chip(
-                                                compact,
-                                                format!("session-model{i}"),
-                                                label,
-                                                active,
-                                                cx,
-                                                move |this, window, cx| {
-                                                    let val = m.unwrap_or("");
-                                                    this.model_input.update(cx, |input, cx| {
-                                                        input.set_text(val, window, cx);
-                                                    });
-                                                    let model = m.map(String::from);
-                                                    let _ = this.facade.dispatch(AppIntent::SetModel { model });
-                                                    this.show_toast(format!("모델 변경: {label}"), cx);
-                                                },
-                                            )
-                                        },
-                                    )),
+                                self.select_dropdown(
+                                    compact,
+                                    "header-model",
+                                    &format!("{} 모델", agent_display_label(session_agent)),
+                                    &model_display_label(session_model),
+                                    models_for_agent(session_agent)
+                                        .iter()
+                                        .map(|&(label, m)| (label.to_string(), session_model == m, (label, m)))
+                                        .collect(),
+                                    cx,
+                                    |this, (label, m), window, cx| {
+                                        let val = m.unwrap_or("");
+                                        this.model_input.update(cx, |input, cx| {
+                                            input.set_text(val, window, cx);
+                                        });
+                                        let model = m.map(String::from);
+                                        let _ = this.facade.dispatch(AppIntent::SetModel { model });
+                                        this.show_toast(format!("모델 변경: {label}"), cx);
+                                    },
+                                ),
                             )
                             .child(
                                 div()
@@ -2312,19 +2256,19 @@ impl ChatApp {
                 })
             })
             .when(admin, |d| {
-                let mut chips = vec![];
-                for (tab, en, label) in ADMIN_TABS {
-                    let tab = *tab;
-                    chips.push(self.chip(
-                        compact,
-                        format!("admin-{en}"),
-                        label,
-                        self.admin_tab == tab,
-                        cx,
-                        move |this, _, cx| this.open_admin(tab, cx),
-                    ));
-                }
-                d.child(div().flex().flex_wrap().gap_1().min_w_0().children(chips))
+                let current_admin_label = ADMIN_TABS
+                    .iter()
+                    .find_map(|&(tab, _, label)| (tab == self.admin_tab).then_some(label))
+                    .unwrap_or("기기");
+                d.child(self.select_dropdown(
+                    compact,
+                    "admin-tab",
+                    "관리 항목",
+                    current_admin_label,
+                    ADMIN_TABS.iter().map(|&(tab, _, label)| (label.to_string(), self.admin_tab == tab, tab)).collect(),
+                    cx,
+                    |this, tab, _, cx| this.open_admin(tab, cx),
+                ))
             })
     }
 
@@ -2349,12 +2293,20 @@ impl ChatApp {
         };
         let items: Vec<AnyElement> = session
             .map(|s| {
-                s.items.iter().enumerate().map(|(i, it)| self.item(compact, connected, i, it, window, cx)).collect()
+                let sid = s.summary.id;
+                let base_idx = s.total_items.saturating_sub(s.items.len());
+                s.items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| self.item(compact, connected, sid, base_idx + i, it, window, cx))
+                    .collect()
             })
             .unwrap_or_default();
         let streaming_blocks: Vec<AnyElement> = session
             .filter(|s| !s.streaming.is_empty())
-            .map(|s| markdown::render_selectable("sel-streaming", &s.streaming, &md, window, cx))
+            .map(|s| {
+                markdown::render_selectable(&format!("sel-streaming-{}", s.summary.id), &s.streaming, &md, window, cx)
+            })
             .unwrap_or_default();
         let running = session.is_some_and(|s| s.summary.busy);
         let agent_name = session.map(|s| agent_display_label(s.summary.agent)).unwrap_or("에이전트");
@@ -2430,7 +2382,7 @@ impl ChatApp {
                                         .child("작업 지시 또는 질문을 시작하세요"),
                                 )
                                 .child(div().text_sm().text_color(t.text_secondary).child(
-                                    "기본 오케스트레이션 모드가 요청을 분류하며, 우측 모델 셀렉트에서 CLI 런타임(Claude · agy · Codex)과 모델을 바로 전환할 수 있습니다.",
+                                    "질문이나 작업 지시를 자유롭게 입력하면 내부에서 대화와 작업을 자동으로 판단해 처리합니다. 모델 셀렉트에서 CLI 런타임(Claude · agy · Codex)과 모델을 바로 전환할 수 있습니다.",
                                 )),
                         )
                     })
@@ -2502,52 +2454,15 @@ impl ChatApp {
         let selected_sid = self.facade.selected_session();
         let active_session = self.facade.active_session();
         let active_agent = active_session.map(|s| s.agent).unwrap_or(self.draft_agent);
-        let active_mode = selected_sid.map_or(self.draft_session_mode, |id| self.facade.session_mode(id));
-        let active_model = active_session
-            .and_then(|s| s.model.as_deref())
-            .or(self.draft_model.as_deref())
-            .or_else(|| self.facade.user_preferences().default_model.as_deref());
+        let active_model = match active_session {
+            Some(s) => s.model.as_deref(),
+            None => self.draft_model.as_deref().or_else(|| self.facade.user_preferences().default_model.as_deref()),
+        };
         let active_model_label = model_display_label(active_model);
         let selector_badge_label = format!("{} · {}", agent_short_label(active_agent), active_model_label);
 
-        // Mode & CLI/Model bar above composer (`S3` clarity; hides while mobile keyboard is open).
+        // Favorite prompts & skills bar (`POL-UI-03`; hides while mobile keyboard is open).
         let show_top_bars = !(compact && keyboard_open);
-        let mut mode_bar_chips: Vec<AnyElement> = SESSION_MODES
-            .iter()
-            .enumerate()
-            .map(|(idx, m)| {
-                let m = *m;
-                self.chip(
-                    compact,
-                    format!("composer-mode-{idx}"),
-                    m.label(),
-                    active_mode == m,
-                    cx,
-                    move |this, _, cx| {
-                        this.orchestration_ask_back = None;
-                        if let Some(sid) = selected_sid {
-                            let _ = this.facade.dispatch(AppIntent::SetSessionMode { session_id: sid, mode: m });
-                        } else {
-                            this.draft_session_mode = m;
-                        }
-                        this.show_toast(format!("작업 모드: {}", m.label()), cx);
-                    },
-                )
-                .into_any_element()
-            })
-            .collect();
-        mode_bar_chips.push(
-            div()
-                .flex_none()
-                .px_3()
-                .py_1()
-                .rounded(px(RADIUS_PILL))
-                .bg(t.surface_strong)
-                .text_xs()
-                .text_color(t.text_secondary)
-                .child(format!("CLI: {} · 모델: {active_model_label}", agent_display_label(active_agent)))
-                .into_any_element(),
-        );
 
         // Favorite prompts & skills bar (`POL-UI-03`: click inserts into composer without auto-sending).
         let mut fav_chips: Vec<AnyElement> = self
@@ -2584,7 +2499,6 @@ impl ChatApp {
             .into_any_element(),
         );
 
-        let ask_back = self.orchestration_ask_back.clone();
         let model_menu = self.show_composer_model_menu.then(|| {
             let presets = models_for_agent(active_agent);
             div()
@@ -2602,39 +2516,46 @@ impl ChatApp {
                     div()
                         .flex()
                         .flex_wrap()
-                        .items_center()
-                        .gap_1()
+                        .items_start()
+                        .gap_2()
                         .min_w_0()
-                        .child(div().text_xs().text_color(t.text_muted).child("AI 런타임:"))
-                        .children(UI_AGENTS.iter().enumerate().map(|(idx, &(agent, label, _))| {
-                            let is_active = active_agent == agent;
-                            self.chip(
-                                compact,
-                                format!("composer-agent-opt-{idx}"),
-                                label,
-                                is_active,
-                                cx,
-                                move |this, window, cx| {
-                                    this.draft_agent = agent;
-                                    this.draft_model = None;
-                                    let mut prefs = this.facade.user_preferences().clone();
-                                    prefs.default_agent = agent;
-                                    prefs.default_model = None;
-                                    let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(prefs));
-                                    this.model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
-                                    if selected_sid.is_some() && active_agent != agent {
-                                        this.show_toast(
-                                            format!(
-                                                "기본 런타임: {label} (현재 세션은 유지되며 '+ 새 세션'부터 적용됩니다)"
-                                            ),
-                                            cx,
-                                        );
-                                    } else {
-                                        this.show_toast(format!("런타임: {label}"), cx);
-                                    }
-                                },
-                            )
-                        }))
+                        .child(
+                            div().flex_1().min_w(px(160.)).child(
+                                self.select_dropdown(
+                                    compact,
+                                    "composer-agent",
+                                    "AI 런타임",
+                                    agent_display_label(self.draft_agent),
+                                    UI_AGENTS
+                                        .iter()
+                                        .map(|&(agent, label, _)| {
+                                            (label.to_string(), self.draft_agent == agent, (agent, label))
+                                        })
+                                        .collect(),
+                                    cx,
+                                    move |this, (agent, label), window, cx| {
+                                        this.draft_agent = agent;
+                                        this.draft_model = None;
+                                        let mut prefs = this.facade.user_preferences().clone();
+                                        prefs.default_agent = agent;
+                                        prefs.default_model = None;
+                                        let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(prefs));
+                                        this.model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+                                        this.draft_model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+                                        if selected_sid.is_some() && active_agent != agent {
+                                            this.show_toast(
+                                        format!(
+                                            "기본 런타임: {label} (현재 세션은 유지되며 '+ 새 세션'부터 적용됩니다)"
+                                        ),
+                                        cx,
+                                    );
+                                        } else {
+                                            this.show_toast(format!("런타임: {label}"), cx);
+                                        }
+                                    },
+                                ),
+                            ),
+                        )
                         .when(selected_sid.is_some() && active_agent != self.draft_agent, |row| {
                             let target_agent = self.draft_agent;
                             row.child(self.btn_secondary(
@@ -2650,34 +2571,32 @@ impl ChatApp {
                         }),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .min_w_0()
-                        .child(div().text_xs().text_color(t.text_muted).child("추천 모델:"))
-                        .children(presets.iter().enumerate().map(|(idx, &(label, val))| {
-                            let selected = active_model == val || (val.is_none() && active_model.is_none());
-                            self.chip(
-                                compact,
-                                format!("composer-model-opt-{idx}"),
-                                label,
-                                selected,
-                                cx,
-                                move |this, window, cx| {
-                                    this.draft_model = val.map(str::to_string);
-                                    this.model_input.update(cx, |inp, cx| inp.set_text(val.unwrap_or(""), window, cx));
-                                    this.show_composer_model_menu = false;
-                                    if selected_sid.is_some() {
-                                        let _ = this
-                                            .facade
-                                            .dispatch(AppIntent::SetModel { model: val.map(str::to_string) });
-                                    }
-                                    this.show_toast(format!("모델: {label}"), cx);
-                                },
-                            )
-                        })),
+                    self.select_dropdown(
+                        compact,
+                        "composer-model-preset",
+                        "추천 모델",
+                        &active_model_label,
+                        presets
+                            .iter()
+                            .map(|&(label, val)| {
+                                let selected = active_model == val || (val.is_none() && active_model.is_none());
+                                (label.to_string(), selected, (label, val))
+                            })
+                            .collect(),
+                        cx,
+                        move |this, (label, val), window, cx| {
+                            if selected_sid.is_none() || active_agent == this.draft_agent {
+                                this.draft_model = val.map(str::to_string);
+                            }
+                            this.model_input.update(cx, |inp, cx| inp.set_text(val.unwrap_or(""), window, cx));
+                            this.show_composer_model_menu = false;
+                            this.open_select = None;
+                            if selected_sid.is_some() {
+                                let _ = this.facade.dispatch(AppIntent::SetModel { model: val.map(str::to_string) });
+                            }
+                            this.show_toast(format!("모델: {label}"), cx);
+                        },
+                    ),
                 )
                 .child(
                     div()
@@ -2734,6 +2653,37 @@ impl ChatApp {
                 .into_any_element()
         };
 
+        let make_model_select_btn = |cx: &mut Context<Self>| {
+            div()
+                .id("composer-model-select")
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_3()
+                .py_1p5()
+                .rounded(px(RADIUS_INPUT_MD))
+                .border_1()
+                .border_color(if self.show_composer_model_menu { t.border_focus } else { t.border_strong })
+                .bg(t.surface_panel)
+                .text_xs()
+                .text_color(t.text_primary)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.surface_strong))
+                .child(selector_badge_label.clone())
+                .child(lucide_icon(LucideIcon::ChevronDown, 12.0, t.text_secondary))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_composer_model_menu = !this.show_composer_model_menu;
+                    if !this.show_composer_model_menu {
+                        this.open_select = None;
+                    }
+                    cx.notify();
+                }))
+        };
+        let compact_model_bar = compact
+            .then(|| div().flex().items_center().justify_between().gap_2().min_w_0().child(make_model_select_btn(cx)));
+        let desktop_model_btn = (!compact).then(|| make_model_select_btn(cx));
+
         div()
             .flex_none()
             .flex()
@@ -2744,35 +2694,14 @@ impl ChatApp {
             .border_t_1()
             .border_color(t.border_subtle)
             .bg(t.surface_canvas)
-            .when_some(ask_back, |d, q| {
-                d.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(RADIUS_INPUT_MD))
-                        .border_1()
-                        .border_color(t.status_warn)
-                        .bg(t.surface_panel)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().text_xs().text_color(t.text_primary).child(q))
-                        .child(self.btn_secondary(compact, "dismiss-ask-back", "닫기", cx, |this, _, cx| {
-                            this.orchestration_ask_back = None;
-                            cx.notify();
-                        })),
-                )
-            })
             .when(show_top_bars, |d| {
-                d.child(div().flex().flex_wrap().items_center().gap_1().min_w_0().children(mode_bar_chips))
-                    .child(div().flex().flex_wrap().items_center().gap_1().min_w_0().children(fav_chips))
+                d.child(div().flex().flex_wrap().items_center().gap_1().min_w_0().children(fav_chips))
             })
+            .children(compact_model_bar)
             .children(model_menu)
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .items_end()
                     .gap_2()
@@ -2794,30 +2723,7 @@ impl ChatApp {
                             .text_color(t.text_primary)
                             .child(self.composer.clone()),
                     )
-                    .child(
-                        div()
-                            .id("composer-model-select")
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(RADIUS_INPUT_MD))
-                            .border_1()
-                            .border_color(if self.show_composer_model_menu { t.border_focus } else { t.border_strong })
-                            .bg(t.surface_panel)
-                            .text_xs()
-                            .text_color(t.text_primary)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.surface_strong))
-                            .child(selector_badge_label)
-                            .child(lucide_icon(LucideIcon::ChevronDown, 12.0, t.text_secondary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_composer_model_menu = !this.show_composer_model_menu;
-                                cx.notify();
-                            })),
-                    )
+                    .children(desktop_model_btn)
                     .child(action_btn),
             )
     }
@@ -2897,11 +2803,8 @@ impl ChatApp {
                     .items_center()
                     .gap_2()
                     .min_w_0()
-                    .child(self.btn_primary(compact, "home-new-chat", "+ 새 일반 대화", cx, |this, _, cx| {
-                        this.create_session_with_mode(SessionMode::GeneralChat, cx);
-                    }))
-                    .child(self.btn_secondary(compact, "home-new-web", "+ 새 웹 작업", cx, |this, _, cx| {
-                        this.create_session_with_mode(SessionMode::BrowserTask, cx);
+                    .child(self.btn_primary(compact, "home-new-chat", "+ 새 세션 시작", cx, |this, _, cx| {
+                        this.create_session(cx);
                     }))
                     .child(self.btn_secondary(
                         compact,
@@ -2940,7 +2843,7 @@ impl ChatApp {
                         .py_2()
                         .text_sm()
                         .text_color(t.text_muted)
-                        .child("표시할 세션이 없습니다. 위 버튼으로 새 일반 대화 또는 웹 작업을 시작하세요."),
+                        .child("표시할 세션이 없습니다. 위 버튼이나 왼쪽 메뉴에서 새 세션을 시작하세요."),
                 )
             })
             .children(filtered_sessions.iter().rev().map(|s| {
@@ -2991,7 +2894,7 @@ impl ChatApp {
                                     .bg(t.surface_strong)
                                     .text_xs()
                                     .text_color(t.text_secondary)
-                                    .child(s.mode.label()),
+                                    .child(agent_short_label(s.agent)),
                             )
                             .child(
                                 div()
@@ -3706,41 +3609,84 @@ impl ChatApp {
                 .bg(t.surface_elevated)
         };
 
+        // 0. 새 세션 만들기 (내 설정 최상단)
+        let session_create_card = card_box()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("새 세션 만들기 ({})", agent_display_label(self.draft_agent))),
+            )
+            .child(div().text_xs().text_color(t.text_muted).child("워크스페이스 경로"))
+            .child(self.field(&self.workspace))
+            .child(
+                self.select_dropdown(
+                    compact,
+                    "settings-new-agent",
+                    "AI 런타임",
+                    agent_display_label(self.draft_agent),
+                    UI_AGENTS
+                        .iter()
+                        .map(|&(agent, label, _)| (label.to_string(), self.draft_agent == agent, agent))
+                        .collect(),
+                    cx,
+                    |this, agent, window, cx| {
+                        this.draft_agent = agent;
+                        this.draft_model = None;
+                        this.draft_model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+                        cx.notify();
+                    },
+                ),
+            )
+            .child(
+                self.select_dropdown(
+                    compact,
+                    "settings-new-model",
+                    "모델",
+                    &model_display_label(self.draft_model.as_deref()),
+                    models_for_agent(self.draft_agent)
+                        .iter()
+                        .map(|&(label, m)| (label.to_string(), self.draft_model.as_deref() == m, m))
+                        .collect(),
+                    cx,
+                    |this, m, window, cx| {
+                        this.draft_model = m.map(String::from);
+                        this.draft_model_input.update(cx, |inp, cx| inp.set_text(m.unwrap_or(""), window, cx));
+                        cx.notify();
+                    },
+                ),
+            )
+            .child(self.field(&self.draft_model_input))
+            .child(self.btn_primary(
+                compact,
+                "settings-create-session",
+                "+ 새 세션 만들기",
+                cx,
+                |this, _, cx| {
+                    this.create_session(cx);
+                },
+            ));
+
         // 1. 화면 · 알림
         let appearance_card = {
             let p_notif = prefs.clone();
             card_box()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("1. 화면 · 알림"))
                 .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(div().text_sm().text_color(t.text_secondary).child("화면 테마:"))
-                        .children(
-                            [AppearanceMode::System, AppearanceMode::Light, AppearanceMode::Dark].into_iter().map(
-                                |mode| {
-                                    let id = match mode {
-                                        AppearanceMode::System => "pref-theme-system",
-                                        AppearanceMode::Light => "pref-theme-light",
-                                        AppearanceMode::Dark => "pref-theme-dark",
-                                    };
-                                    self.chip(
-                                        compact,
-                                        id,
-                                        mode.label(),
-                                        prefs.appearance == mode,
-                                        cx,
-                                        move |this, window, cx| {
-                                            this.set_appearance(mode, window, cx);
-                                            this.show_toast(format!("화면 테마: {}", mode.label()), cx);
-                                        },
-                                    )
-                                },
-                            ),
-                        ),
+                    self.select_dropdown(
+                        compact,
+                        "pref-theme",
+                        "화면 테마",
+                        prefs.appearance.label(),
+                        [AppearanceMode::System, AppearanceMode::Light, AppearanceMode::Dark]
+                            .into_iter()
+                            .map(|mode| (mode.label().to_string(), prefs.appearance == mode, mode))
+                            .collect(),
+                        cx,
+                        |this, mode, window, cx| {
+                            this.set_appearance(mode, window, cx);
+                            this.show_toast(format!("화면 테마: {}", mode.label()), cx);
+                        },
+                    ),
                 )
                 .child(
                     div()
@@ -3773,100 +3719,56 @@ impl ChatApp {
         };
 
         // 2. 기본 실행 설정
+        let p_agent = prefs.clone();
+        let p_model = prefs.clone();
         let execution_card = card_box()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("2. 기본 실행 설정 (런타임 · 모드 · 모델)"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("2. 기본 실행 설정 (런타임 · 모델)"))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(div().text_sm().text_color(t.text_secondary).child("새 세션 기본 모드:"))
-                    .children(SESSION_MODES.iter().enumerate().map(|(idx, mode)| {
-                        let mode = *mode;
-                        let p = prefs.clone();
-                        self.chip(
-                            compact,
-                            format!("pref-def-mode-{idx}"),
-                            mode.label(),
-                            prefs.default_session_mode == mode,
-                            cx,
-                            move |this, _, cx| {
-                                let mut next = p.clone();
-                                next.default_session_mode = mode;
-                                this.draft_session_mode = mode;
-                                let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next));
-                                this.show_toast(format!("기본 모드: {}", mode.label()), cx);
-                            },
-                        )
-                    })),
+                self.select_dropdown(
+                    compact,
+                    "pref-def-agent",
+                    "기본 AI 런타임",
+                    agent_display_label(prefs.default_agent),
+                    UI_AGENTS
+                        .iter()
+                        .map(|&(agent, label, _)| (label.to_string(), prefs.default_agent == agent, (agent, label)))
+                        .collect(),
+                    cx,
+                    move |this, (agent, label), window, cx| {
+                        let mut next = p_agent.clone();
+                        next.default_agent = agent;
+                        next.default_model = None;
+                        this.draft_agent = agent;
+                        this.draft_model = None;
+                        this.draft_model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+                        let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next));
+                        this.show_toast(format!("기본 런타임: {label}"), cx);
+                    },
+                ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(div().text_sm().text_color(t.text_secondary).child("기본 AI 런타임:"))
-                    .children(UI_AGENTS.iter().enumerate().map(|(idx, &(agent, label, _))| {
-                        let p = prefs.clone();
-                        let active = prefs.default_agent == agent;
-                        self.chip(
-                            compact,
-                            format!("pref-def-agent-{idx}"),
-                            label,
-                            active,
-                            cx,
-                            move |this, window, cx| {
-                                let mut next = p.clone();
-                                next.default_agent = agent;
-                                next.default_model = None;
-                                this.draft_agent = agent;
-                                this.draft_model = None;
-                                this.draft_model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
-                                let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next));
-                                this.show_toast(format!("기본 런타임: {label}"), cx);
-                            },
-                        )
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(t.text_secondary)
-                            .child(format!("기본 모델 ({}):", agent_display_label(prefs.default_agent))),
-                    )
-                    .children(models_for_agent(prefs.default_agent).iter().enumerate().map(|(idx, &(label, m))| {
-                        let p = prefs.clone();
-                        let active = prefs.default_model.as_deref() == m;
-                        self.chip(
-                            compact,
-                            format!("pref-def-model-{idx}"),
-                            label,
-                            active,
-                            cx,
-                            move |this, window, cx| {
-                                let mut next = p.clone();
-                                next.default_model = m.map(String::from);
-                                this.draft_model = m.map(String::from);
-                                this.draft_model_input.update(cx, |inp, cx| inp.set_text(m.unwrap_or(""), window, cx));
-                                let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next));
-                                if this.facade.selected_session().is_some() {
-                                    let _ = this.facade.dispatch(AppIntent::SetModel { model: m.map(String::from) });
-                                }
-                                this.show_toast(format!("기본 모델: {label}"), cx);
-                            },
-                        )
-                    })),
+                self.select_dropdown(
+                    compact,
+                    "pref-def-model",
+                    &format!("기본 모델 ({})", agent_display_label(prefs.default_agent)),
+                    &model_display_label(prefs.default_model.as_deref()),
+                    models_for_agent(prefs.default_agent)
+                        .iter()
+                        .map(|&(label, m)| (label.to_string(), prefs.default_model.as_deref() == m, (label, m)))
+                        .collect(),
+                    cx,
+                    move |this, (label, m), window, cx| {
+                        let mut next = p_model.clone();
+                        next.default_model = m.map(String::from);
+                        this.draft_model = m.map(String::from);
+                        this.draft_model_input.update(cx, |inp, cx| inp.set_text(m.unwrap_or(""), window, cx));
+                        let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next.clone()));
+                        if this.facade.active_session().is_some_and(|s| s.agent == next.default_agent) {
+                            let _ = this.facade.dispatch(AppIntent::SetModel { model: m.map(String::from) });
+                        }
+                        this.show_toast(format!("기본 모델: {label}"), cx);
+                    },
+                ),
             )
             .child(
                 div()
@@ -3931,22 +3833,8 @@ impl ChatApp {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
                             .min_w_0()
-                            .children(SESSION_MODES.iter().enumerate().map(|(idx, mode)| {
-                                let mode = *mode;
-                                self.chip(
-                                    compact,
-                                    format!("fav-new-mode-{idx}"),
-                                    mode.label(),
-                                    self.new_fav_mode == mode,
-                                    cx,
-                                    move |this, _, cx| {
-                                        this.new_fav_mode = mode;
-                                        cx.notify();
-                                    },
-                                )
-                            }))
                             .child(div().flex_1().min_w_0())
                             .child(self.btn_secondary(
                                 compact,
@@ -3988,17 +3876,6 @@ impl ChatApp {
                             .items_center()
                             .gap_2()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(t.surface_strong)
-                                    .text_xs()
-                                    .text_color(t.text_secondary)
-                                    .child(fav.mode.short_label()),
-                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -4216,6 +4093,7 @@ impl ChatApp {
                         |this, _, cx| this.close_settings(cx),
                     )),
             )
+            .child(session_create_card)
             .child(appearance_card)
             .child(execution_card)
             .child(favorites_card)
@@ -4247,7 +4125,14 @@ impl ChatApp {
                     Some(c) if c.text.is_some() => {
                         let full_text = c.text.clone().unwrap_or_default();
                         let copy_text = full_text.clone();
-                        let text_sel = selectable_text("sel-artifact-viewer", full_text, vec![], sel_bg, window, cx);
+                        let text_sel = selectable_text(
+                            SharedString::from(format!("sel-artifact-viewer-{}", p.display())),
+                            full_text,
+                            vec![],
+                            sel_bg,
+                            window,
+                            cx,
+                        );
                         div()
                             .flex()
                             .flex_col()
@@ -5032,7 +4917,8 @@ fn event_label(b: &EventBody) -> String {
 impl ChatApp {
     fn aside_nav(&self, compact: bool, inbox_badge: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let items: [(View, &str, LucideIcon, Option<usize>); 6] = [
+        let items: [(View, &str, LucideIcon, Option<usize>); 7] = [
+            (View::Home, "홈", LucideIcon::Home, None),
             (View::Chat, "대화", LucideIcon::MessageSquare, None),
             (View::Approvals, "승인함", LucideIcon::ShieldCheck, (inbox_badge > 0).then_some(inbox_badge)),
             (View::BrowserView, "관전", LucideIcon::Eye, None),
@@ -5052,6 +4938,53 @@ impl ChatApp {
             .bg(t.surface_panel)
             .border_r_1()
             .border_color(t.border_subtle)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pb_3()
+                    .mb_2()
+                    .border_b_1()
+                    .border_color(t.border_subtle)
+                    .child(self.btn_primary(
+                        compact,
+                        "aside-new-session",
+                        "+ 새 세션 만들기",
+                        cx,
+                        |this, _, cx| {
+                            this.create_session(cx);
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .px_1()
+                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.text_muted).child(
+                                format!(
+                                    "{} · {}",
+                                    agent_short_label(self.draft_agent),
+                                    model_display_label(self.draft_model.as_deref())
+                                ),
+                            ))
+                            .child(self.btn_secondary(
+                                compact,
+                                "aside-session-settings",
+                                "세션 설정",
+                                cx,
+                                move |this, _, cx| {
+                                    if compact {
+                                        this.aside_open = false;
+                                    }
+                                    this.open_settings(cx);
+                                },
+                            )),
+                    ),
+            )
             .child(
                 div().px_2().py_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child("탐색"),
             )
@@ -5094,6 +5027,7 @@ impl ChatApp {
                             View::Chat => {
                                 this.view = View::Chat;
                                 this.show_sessions = false;
+                                this.open_select = None;
                                 let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                                 cx.notify();
                             }

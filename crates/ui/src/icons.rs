@@ -7,6 +7,8 @@ use gpui::{Bounds, Hsla, IntoElement, PathBuilder, Pixels, Styled, canvas, point
 /// Lucide icon variants used across the PAO navigation, prompts, and chat controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LucideIcon {
+    /// Home (`home`).
+    Home,
     /// Hamburger menu (`menu`).
     Menu,
     /// Chat (`message-square`).
@@ -63,6 +65,11 @@ pub fn lucide_icon(icon: LucideIcon, size: f32, color: Hsla) -> impl IntoElement
             };
 
             match icon {
+                LucideIcon::Home => {
+                    draw_polyline(&[(3.0, 10.5), (12.0, 3.0), (21.0, 10.5)], false);
+                    draw_polyline(&[(5.0, 9.5), (5.0, 20.0), (19.0, 20.0), (19.0, 9.5)], false);
+                    draw_polyline(&[(9.5, 20.0), (9.5, 13.5), (14.5, 13.5), (14.5, 20.0)], false);
+                }
                 LucideIcon::Menu => {
                     draw_polyline(&[(4.0, 6.0), (20.0, 6.0)], false);
                     draw_polyline(&[(4.0, 12.0), (20.0, 12.0)], false);
