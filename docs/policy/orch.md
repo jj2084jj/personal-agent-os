@@ -143,3 +143,13 @@ Build Plane 오케스트레이션에서 순차 TODO를 티켓으로 분해하고
 - 보이는 곳: `apps/host/src/engine.rs`, `apps/host/src/server.rs`, `crates/store/src/lib.rs`, `crates/client/src/facade.rs`, `crates/ui/src/lib.rs`, `docs/POLICY.md`
 - 바뀐 기록:
   - 개정 1 (2026-12-05, D-023): 처음 정한 뜻
+
+### ORCH-15 기기별 AI 사무실 3단계 Opt-in 접근 권한 및 즉시 회수
+- 상태: 확정 · 개정 1
+- 무엇: 모바일 등 페어링된 원격 기기의 `AI 사무실` 접근 권한은 기본값 차단(Fail-Closed)으로 두고, Mac 소유자가 `AI 관리`의 기기 화면에서 기기별로 `차단`, `읽기 전용`, `관리 허용` 3단계 중 하나를 선택해 열거나 즉시 회수할 수 있게 한다. `읽기 전용` 기기는 `AI 사무실` 조회와 실시간 상태 수신만 가능하며 방·업무·체크리스트·정기 업무 변경 요청은 호스트에서 거부한다. `관리 허용` 기기에서도 호스트 데이터 디렉터리(`~/.pao`) 차단, 외부 공개 발행·저장된 비밀번호 자동 입력 확인, 예산 상한 등 하드 보안 경계는 유지하며, 차단된 기기에는 `AI 사무실` 실시간 상태 이벤트를 전달하지 않는다.
+- 왜: 소유자가 Mac에서 설정하면 모바일에서도 `AI 사무실`이 열리도록 요청했고, 지인 기기 격리를 유지하는 기기별 3단계(`차단`/`읽기 전용`/`관리 허용`) opt-in 방식에 승인했다.
+- 예시: Mac 소유자가 `AI 관리`의 기기 화면에서 본인 iPhone에 `관리 허용`을 설정하면 그 iPhone에서만 `AI 사무실`이 즉시 열리고, 아직 설정하지 않은 지인 기기는 기본값 `차단`으로 조회와 실시간 이벤트가 모두 막힌다. 반대로 Mac 소유자 설정 없이 모든 원격 기기에 `AI 사무실`이 열리거나, `차단`으로 되돌렸는데도 모바일이 `AI 사무실` 변경 요청을 통과시키면 규칙 위반이다.
+- 근거: D-024
+- 보이는 곳: `crates/protocol/src/lib.rs`, `apps/host/src/devices.rs`, `apps/host/src/server.rs`, `crates/client/src/facade.rs`, `crates/ui/src/lib.rs`, `crates/ui/src/office.rs`, `docs/POLICY.md`
+- 바뀐 기록:
+  - 개정 1 (2026-12-05, D-024): 처음 정한 뜻
