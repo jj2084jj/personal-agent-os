@@ -288,6 +288,8 @@ Host 사전 재검증 (PublishIntent · DraftRevision · expires_at · draft-rea
 
 ## 6. WebRTC 미디어, `BrowserLease` 및 민감 화면 정책 (`POL-MEDIA-*`)
 
+> **브라우저 관전에는 `UX-10@1`이 우선한다 (D-032, D-033, `ADR-032`).** 관전은 WebRTC가 아니라 기존 Noise 통로로 보내는 초당 3~5장 JPEG 프레임이다. 프레임의 AI 차단(`POL-MEDIA-05`의 보기 자체 LLM 호출 0)과 영구 로그 비저장(`POL-MEDIA-03`)은 그대로 지킨다. 반면 `POL-MEDIA-02`의 민감 화면 정지는 관전에 적용하지 않는다. 소유자 본인 기기에서 보는 화면이므로 로그인·2단계 인증·결제 화면도 그대로 중계한다(`UX-10@1`). 아래 WebRTC·`BrowserLease` 항목은 목표 기록으로 남긴다.
+
 ### 6.1 WebRTC 단계화 및 상태 모델
 - **목표 `MediaState` (`crates/media`, `[미구현·목표]`)**: `Idle | Negotiating | Streaming | PreviewFallback | PausedSensitive | HandedOff | Revoked | Failed`
 - **롤아웃 2단계 (`ADR-026`, `registry.json#distribution_defaults.webrtc_rollout`)**:

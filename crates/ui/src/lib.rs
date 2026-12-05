@@ -22,7 +22,7 @@ use icons::{LucideIcon, lucide_icon};
 use input::{EscapePressed, Submitted, TextInput, selectable_text, selectable_text_fit};
 use pao_client::facade::{
     ActiveSessionVm, AdminResource, AppFacade, AppIntent, AppSection, AppSnapshot, AppearanceMode,
-    DEFAULT_CHAT_PAGE_SIZE, DispatchAck, FacadeError, MediaViewState, SessionMode, SessionSummaryVm,
+    DEFAULT_CHAT_PAGE_SIZE, DispatchAck, FacadeError, MediaViewState, MediaViewVm, SessionMode, SessionSummaryVm,
     UnifiedWorkflowCardVm, agent_display_label, agent_short_label, auto_assign_session_mode, is_always_ask_tool,
 };
 use pao_client::{ClientEvent, Connection, Item, TurnMetrics};
@@ -224,6 +224,8 @@ pub struct ChatApp {
     admin_tab: AdminTab,
     /// Images shown inline or in the viewer, by the path they were requested with.
     images: HashMap<PathBuf, (Arc<Image>, Option<f32>)>,
+    /// Decoded live browser frame `(frame_seq, image, aspect)`; memory only (`UX-10@1`).
+    live_frame: Option<(u64, Arc<gpui::RenderImage>, Option<f32>)>,
     image_requests: HashMap<uuid::Uuid, PathBuf>,
     requested: HashSet<PathBuf>,
     artifact: Option<PathBuf>,
@@ -894,6 +896,7 @@ impl ChatApp {
             previous_view: View::Chat,
             admin_tab: AdminTab::Devices,
             images: HashMap::new(),
+            live_frame: None,
             image_requests: HashMap::new(),
             requested: HashSet::new(),
             artifact: None,
@@ -4883,28 +4886,43 @@ impl ChatApp {
 
     // ------------------------------------------------------------ S6 Live Browser Spectator
 
+    /// Decodes a new frame once and frees the previous one from the GPU atlas, so a
+    /// 4 frames/s stream doesn't pile up decoded images (`UX-10@1`).
+    // ponytail: decodes on the UI thread (~ms per 960px JPEG); move off-thread if it janks.
+    fn sync_live_frame(&mut self, mv: &MediaViewVm, window: &mut Window, cx: &mut Context<Self>) {
+        let want = mv.frame.as_ref().map(|_| mv.frame_seq);
+        if self.live_frame.as_ref().map(|f| f.0) == want {
+            return;
+        }
+        if let Some((_, old, _)) = self.live_frame.take() {
+            cx.drop_image(old, Some(window));
+        }
+        let Some(b64) = &mv.frame else { return };
+        use base64::Engine as _;
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) else { return };
+        let ratio = aspect_ratio(&bytes);
+        if let Ok(im) = Image::from_bytes(ImageFormat::Jpeg, bytes).to_image_data(cx.svg_renderer()) {
+            self.live_frame = Some((mv.frame_seq, im, ratio));
+        }
+    }
+
     fn browser_view(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let mv = &snap.media_view;
-        let state_dot = match mv.state {
-            MediaViewState::Streaming => t.status_ok,
-            MediaViewState::PreviewFallback | MediaViewState::Negotiating | MediaViewState::HandedOff => t.status_info,
-            MediaViewState::PausedSensitive => t.status_warn,
-            MediaViewState::Revoked | MediaViewState::Failed => t.status_danger,
-            MediaViewState::Idle => t.text_muted,
+        let frame = self.live_frame.as_ref().filter(|_| mv.state == MediaViewState::Streaming);
+        let state_dot = match (mv.state, frame) {
+            (MediaViewState::Streaming, Some(_)) => t.status_ok,
+            (MediaViewState::Connecting, _) | (MediaViewState::Streaming, None) => t.status_info,
+            (MediaViewState::Idle, _) => t.text_muted,
         };
-        let tab_label = if mv.tab_label.is_empty() { "활성 브라우저 탭 없음" } else { mv.tab_label.as_str() };
-        let sensitive_reason = mv
-            .sensitive_reason
-            .clone()
-            .unwrap_or_else(|| "로그인·2단계 인증·결제 또는 CAPTCHA 화면이 감지되어 영상 전송을 중단했습니다.".into());
+        let tab_label = if mv.tab_label.is_empty() { "관전 중인 탭 없음" } else { mv.tab_label.as_str() };
 
         let header_card = div()
             .w_full()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .p_4()
             .rounded(px(RADIUS_CARD_XL))
             .border_1()
@@ -4930,124 +4948,27 @@ impl ChatApp {
                             .bg(t.surface_strong)
                             .text_xs()
                             .text_color(t.text_secondary)
-                            .child(if mv.is_receive_only {
-                                "수신 전용 (단일 작업 탭 격리)"
-                            } else {
-                                "단일 작업 탭 격리"
-                            }),
-                    )
-                    .child(div().flex_1().min_w_0())
-                    .child(self.btn_secondary(
-                        compact,
-                        "s6-preview-fallback",
-                        "저대역폭 프리뷰 전환",
-                        cx,
-                        |this, _, cx| {
-                            let _ = this.facade.dispatch(AppIntent::SwitchToPreviewFallback);
-                            this.show_toast("저대역폭 프리뷰 모드로 전환했습니다", cx);
-                        },
-                    )),
+                            .child("보기 전용"),
+                    ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_3()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(t.text_secondary)
-                    .child(format!("작업 탭: {tab_label}"))
-                    .child(format!("화질/대역폭: {}", mv.bitrate_hint)),
-            );
+                div().min_w_0().text_sm().text_color(t.text_primary).truncate().child(format!("작업 탭: {tab_label}")),
+            )
+            .when(!mv.url.is_empty(), |d| {
+                d.child(div().min_w_0().text_xs().text_color(t.text_muted).truncate().child(mv.url.clone()))
+            });
 
-        let stage: AnyElement = match mv.state {
-            MediaViewState::PausedSensitive => div()
+        let stage: AnyElement = match (mv.state, frame) {
+            (MediaViewState::Streaming, Some((_, im, ratio))) => div()
                 .w_full()
                 .min_w_0()
-                .min_h(px(280.))
-                .p_6()
                 .rounded(px(RADIUS_CARD_XL))
                 .border_1()
-                .border_color(t.status_warn)
-                .bg(t.surface_sensitive)
-                .text_color(t.text_inverse)
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
-                        .child(
-                            div()
-                                .text_size(px(18.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("민감 화면 차단됨 — 프리뷰 숨김"),
-                        ),
-                )
-                .child(div().text_sm().text_color(t.text_inverse).child(sensitive_reason))
-                .child(div().text_xs().text_color(t.text_inverse).child(
-                    "비밀번호·OTP·결제 정보 보호를 위해 이 화면은 원격으로 전송되지 않으며, Mac 호스트에서 Owner가 직접 인증을 완료해야 합니다.",
-                ))
-                .when(mv.auth_help_requested, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(RADIUS_PILL))
-                                    .border_1()
-                                    .border_color(t.status_warn)
-                                    .text_xs()
-                                    .text_color(t.text_inverse)
-                                    .child("Owner 인증 지원 요청됨"),
-                            )
-                            .when(!IS_REMOTE_IOS, |row| {
-                                row.child(self.btn_secondary(
-                                    compact,
-                                    "s6-complete-auth-help",
-                                    "Mac 인증 완료 처리",
-                                    cx,
-                                    |this, _, cx| {
-                                        let _ = this.facade.dispatch(AppIntent::CompleteOwnerHostAuthHelp);
-                                        this.show_toast("Mac 인증 완료 처리되었습니다", cx);
-                                    },
-                                ))
-                            }),
-                    )
-                })
-                .when(!mv.auth_help_requested, |d| {
-                    let reason_for_req = mv
-                        .sensitive_reason
-                        .clone()
-                        .unwrap_or_else(|| "민감 화면(로그인·2FA·CAPTCHA) Mac 인증 필요".into());
-                    d.child(div().flex().flex_wrap().gap_2().min_w_0().child(self.btn_primary(
-                        compact,
-                        "s6-request-auth-help",
-                        "Owner에게 Mac 인증 도움 요청하기",
-                        cx,
-                        move |this, _, cx| {
-                            let _ = this.facade.dispatch(AppIntent::RequestOwnerHostAuthHelp {
-                                reason: reason_for_req.clone(),
-                            });
-                            this.show_toast("Owner에게 Mac 인증 도움을 요청했습니다", cx);
-                        },
-                    )))
-                })
+                .border_color(t.border_strong)
+                .overflow_hidden()
+                .child(sized_img((im.clone(), *ratio), px(1280.)))
                 .into_any_element(),
-            MediaViewState::Idle => div()
+            (MediaViewState::Idle, _) => div()
                 .w_full()
                 .min_w_0()
                 .min_h(px(240.))
@@ -5060,14 +4981,9 @@ impl ChatApp {
                 .flex_col()
                 .justify_center()
                 .gap_3()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .child("현재 관전 중인 브라우저 작업 탭이 없습니다"),
-                )
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_primary).child("관전 중인 탭 없음"))
                 .child(div().text_sm().text_color(t.text_secondary).child(
-                    "웹(ego-browser) 작업을 시작하면 에이전트가 사용하는 단일 작업 탭만 수신 전용으로 안전하게 중계됩니다.",
+                    "에이전트가 웹(ego-browser) 작업을 시작하면 그 작업 탭 화면이 여기에 보기 전용으로 표시됩니다.",
                 ))
                 .child(
                     div()
@@ -5075,95 +4991,44 @@ impl ChatApp {
                         .flex_wrap()
                         .gap_2()
                         .min_w_0()
-                        .child(self.btn_primary(compact, "s6-start-web", "+ 새 웹 작업 시작", cx, |this, _, cx| {
-                            this.create_session_with_mode(SessionMode::BrowserTask, cx);
-                        }))
-                        .child(self.btn_secondary(compact, "s6-go-chat", "대화로 돌아가기", cx, |this, _, cx| {
-                            this.view = View::Chat;
-                            let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
-                            cx.notify();
-                        })),
+                        .child(self.btn_primary(
+                            compact,
+                            "s6-start-web",
+                            "+ 새 웹 작업 시작",
+                            cx,
+                            |this, _, cx| {
+                                this.create_session_with_mode(SessionMode::BrowserTask, cx);
+                            },
+                        ))
+                        .child(self.btn_secondary(
+                            compact,
+                            "s6-go-chat",
+                            "대화로 돌아가기",
+                            cx,
+                            |this, _, cx| {
+                                this.view = View::Chat;
+                                let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                                cx.notify();
+                            },
+                        )),
                 )
                 .into_any_element(),
-            other => {
-                let desc = match other {
-                    MediaViewState::Negotiating => {
-                        "Mac 호스트와 종단간 암호화(SRTP/Noise) 미디어 세션을 협상하고 있습니다."
-                    }
-                    MediaViewState::Streaming => {
-                        "에이전트가 작업 중인 단일 브라우저 탭을 실시간 수신 전용으로 관전 중입니다."
-                    }
-                    MediaViewState::PreviewFallback => {
-                        "셀룰러·저대역폭 환경에 맞춰 저주기 암호화 프리뷰로 관전 중입니다."
-                    }
-                    MediaViewState::HandedOff => {
-                        "Owner가 Mac 호스트에서 직접 인증·조작을 진행 중입니다. 완료되면 자동으로 재개됩니다."
-                    }
-                    MediaViewState::Revoked => "관전 세션 권한이 회수되었습니다. 필요 시 새 관전을 요청하세요.",
-                    MediaViewState::Failed => {
-                        "미디어 연결에 실패했습니다. 저대역폭 프리뷰 전환을 눌러 복구할 수 있습니다."
-                    }
-                    MediaViewState::Idle | MediaViewState::PausedSensitive => "",
-                };
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .min_h(px(260.))
-                    .p_6()
-                    .rounded(px(RADIUS_CARD_XL))
-                    .border_1()
-                    .border_color(t.border_strong)
-                    .bg(t.surface_panel)
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(div().size_2().flex_none().rounded_full().bg(state_dot))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_primary)
-                                    .child(format!("{} · {tab_label}", other.label())),
-                            ),
-                    )
-                    .child(div().text_sm().text_color(t.text_secondary).child(desc))
-                    .child(div().text_xs().text_color(t.text_muted).child(
-                        "수신 전용 모드: 원격 클릭·키보드 입력은 보안 정책(POL-MEDIA-01)에 의해 비활성화되어 있습니다.",
-                    ))
-                    .when(matches!(other, MediaViewState::Streaming | MediaViewState::PreviewFallback), |d| {
-                        d.child(div().flex().flex_wrap().gap_2().min_w_0().child(self.btn_secondary(
-                            compact,
-                            "s6-manual-sensitive",
-                            "민감 화면 차단 · Mac 인증 도움 요청",
-                            cx,
-                            |this, _, cx| {
-                                let _ = this.facade.dispatch(AppIntent::RequestOwnerHostAuthHelp {
-                                    reason: "사용자가 민감 화면 차단 및 Mac 인증 지원을 요청했습니다.".into(),
-                                });
-                                this.show_toast("민감 화면을 차단하고 Owner에게 인증 도움을 요청했습니다", cx);
-                            },
-                        )))
-                    })
-                    .when(other == MediaViewState::HandedOff && !IS_REMOTE_IOS, |d| {
-                        d.child(div().flex().flex_wrap().gap_2().min_w_0().child(self.btn_primary(
-                            compact,
-                            "s6-handoff-done",
-                            "Mac 인증 완료 처리",
-                            cx,
-                            |this, _, cx| {
-                                let _ = this.facade.dispatch(AppIntent::CompleteOwnerHostAuthHelp);
-                                this.show_toast("Mac 인증 완료 처리되었습니다", cx);
-                            },
-                        )))
-                    })
-                    .into_any_element()
-            }
+            _ => div()
+                .w_full()
+                .min_w_0()
+                .min_h(px(240.))
+                .p_6()
+                .rounded(px(RADIUS_CARD_XL))
+                .border_1()
+                .border_color(t.border_subtle)
+                .bg(t.surface_panel)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(t.text_secondary)
+                .child("작업 탭 화면을 불러오는 중")
+                .into_any_element(),
         };
 
         div()
@@ -7105,7 +6970,7 @@ impl ChatApp {
 /// Full width up to `max`, height from the aspect ratio when known (no letterboxing).
 /// The ratio sits on a wrapper: GPUI's `img` falls back to the bitmap's pixel height
 /// whenever its width is relative, so the image just fills the wrapper.
-fn sized_img((im, ratio): (Arc<Image>, Option<f32>), max: gpui::Pixels) -> impl IntoElement {
+fn sized_img((im, ratio): (impl Into<gpui::ImageSource>, Option<f32>), max: gpui::Pixels) -> impl IntoElement {
     let frame = div().w_full().max_w(max).rounded(px(RADIUS_INPUT_MD)).overflow_hidden();
     let frame = match ratio {
         Some(r) => frame.aspect_ratio(r),
@@ -7730,6 +7595,7 @@ impl Render for ChatApp {
                 }
             }
         }
+        self.sync_live_frame(&snap.media_view, window, cx);
         let connected = snap.connected;
         let session_busy = snap.active_session.as_ref().is_some_and(|s| s.summary.busy);
         let inbox_badge = snap.pending_approvals.len() + snap.uncertain_publishes.len();

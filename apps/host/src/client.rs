@@ -105,6 +105,7 @@ fn print(msg: &HostMsg, last: &mut Last) {
     use std::io::Write;
     match msg {
         HostMsg::Welcome { latest_seq, .. } => println!("[connected, {latest_seq} events]"),
+        HostMsg::BrowserFrame { .. } | HostMsg::BrowserIdle => {}
         HostMsg::Delta { text, .. } => {
             last.streamed = true;
             print!("{text}");

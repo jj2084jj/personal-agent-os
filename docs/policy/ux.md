@@ -102,6 +102,6 @@
 - 왜: 소유자가 WebRTC 영상 대신 초당 3~5장 화면 중계를 골랐고(Q1 "가로 가자"), 중계 때문에 AI를 계속 쓰거나 화면이 AI·다른 서버로 열리는 것을 걱정했고, 본인 기기에서 보는 것이므로 민감 화면도 가리지 않기로 정했다(Q3 "나").
 - 예시: 블로그 작업 중 관전 메뉴를 열면 화면이 갱신되고, 그동안 AI 호출 수와 `events.db` 행 수는 중계 때문에 늘지 않는다. 메뉴를 닫으면 캡처가 멈춘다. 중계 프레임이 모델 입력에 들어가거나, 디스크에 남거나, 관전 화면을 닫은 뒤에도 캡처가 계속되면 규칙 위반이다.
 - 근거: D-033
-- 보이는 곳: `crates/ui/src/lib.rs`(브라우저 관전 화면), `crates/client/src/facade.rs`, `apps/host/src/engine.rs`, `crates/browser/src/lib.rs`
+- 보이는 곳: `crates/ui/src/lib.rs`(브라우저 관전 화면, `sync_live_frame`), `crates/client/src/facade.rs`(`watch_browser`), `apps/host/src/live_view.rs`, `apps/host/src/server.rs`, `crates/browser/src/live.rs`
 - 바뀐 기록:
   - 개정 1 (2026-12-05, D-033): 처음 정한 뜻

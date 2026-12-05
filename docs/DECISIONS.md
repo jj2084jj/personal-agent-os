@@ -230,3 +230,15 @@
   3. **AI 사무실 SQLite v3 영속화 및 명시적 정기 업무 스케줄러 (`ORCH-14`, `UX-07`):** `crates/store` 스키마를 v3로 승격해 `office_rooms`, `office_tasks`, `office_subtasks`, `office_feed`, `office_schedules`, `blog_drafts` 테이블을 추가하고 순수 5필드 크론 평가기(`pao_core::next_scheduled_run`)를 단일 원천으로 공유한다. `Engine::handle(Msg::Tick)`은 소유자가 명시 등록한 `enabled = 1` 정기 업무만 기본 예산 상한(`$2.0` 또는 `PAO_TASK_BUDGET_USD`) 아래 `batch_approved = false`로 실행해 `AwaitingReview` 상태로 대기시키며 미등록 유휴 LLM 호출은 0회를 유지한다. `OfficeStateUpdated`는 `events.db` 비대화를 막기 위해 live-only(`seq: 0`) 브로드캐스트로 전송하고 Owner 전용으로 격리한다.
   4. **좌측 7개 메뉴 및 DesignTokens 기반 픽셀풍 벡터 아바타 (`UX-03@2`, `UX-07`):** `AppSection::Office`·`View::Office`와 `OfficeTab::{Office, WorkStatus, Schedules}`를 `AppFacade`·`mobile-ffi`·`crates/ui`에 일관 추가해 좌측 `aside` 7개 메뉴(`대화`, `AI 사무실`, `승인함`, `관전`, `결과물`, `관리`, `내설정`)를 구성한다. GPUI `svg()`의 단색 제약과 UI 이모지·외부 비트맵·시즌 테마 금지 원칙에 따라 방 담당자 아바타는 `gpui::canvas` + `PathBuilder::fill()` 16×16 픽셀 벡터(`crates/ui/src/avatars.rs`)로 `DesignTokens` 색상만 사용해 렌더링한다.
 - 결과: 단일 채팅 통합 진행·토큰 절감·1회 일괄 승인 UX와 방 단위 AI 사무실·정기 업무 관리를 제공하면서도, v1 프로토콜 하위 호환성, `blog_publish`/`browser_login`/`~/.pao` 보안 불변식, 저자·지인 격리, 미등록 유휴 LLM 0회 원칙을 구조적으로 보장한다.
+
+## ADR-032 브라우저 관전: CDP 스크린샷 반복 + 루프백 소켓 + 기존 Noise 통로
+- 상태: Accepted (2026-12-06)
+- 맥락: 좌측 "브라우저 관전" 메뉴가 항상 비어 있었다. 소유자는 WebRTC 대신 초당 3~5장 화면 중계를 골랐고(`D-032`), 프레임의 AI 차단·비저장·열람 중 캡처를 정했다(`D-033`, `UX-10@1`). 실측(Q-01): ego-browser는 `Page.screencastFrameAck`의 `sessionId` 인자를 막아 `Page.startScreencast`가 3장 뒤 멈추고, 스크립트의 콘솔 출력은 프로세스가 끝날 때 한꺼번에 나온다. `Page.captureScreenshot`(JPEG q55, 폭 960)은 장당 약 60ms·base64 약 100KB이고, 별도 프로세스에서 돌려도 에이전트 작업과 충돌하지 않는다.
+- 결정:
+  1. 관전 화면이 열린 연결마다 Host가 `ego-browser nodejs -e` 프로세스 하나를 띄운다(`apps/host/src/live_view.rs`). 스크립트(`crates/browser/src/live.rs`)는 에이전트 소유(`ownership === "agent"`)이고 이름이 그 연결이 볼 수 있는 세션(`EngineHandle::browser_spaces`, `can_access_map`)에 해당하는 작업 공간 가운데 가장 최근 것의 첫 페이지를 250ms 주기로 캡처한다.
+  2. 프레임은 Host가 연 `127.0.0.1` 임시 포트로 일회용 토큰과 함께 돌아온다. 세션 이름 목록과 토큰은 JSON 리터럴로만 스크립트에 들어간다.
+  3. 프로토콜은 추가만 한다: `Query::WatchBrowser { on }`·`Query::BrowserFrameAck`(둘 다 응답 없음), `HostMsg::BrowserFrame`(seq 없음, 저장 안 함), `HostMsg::BrowserIdle`. 프레임은 그 연결의 bounded 채널(2칸)로만 가고 broadcast·`events.db`·tracing에 들어가지 않는다. 클라이언트가 프레임마다 ack를 보내고 Host는 ack 전에는 새 프레임을 버리므로, 전송 중인 프레임은 늘 1장 이하다. relay·bridge 큐가 unbounded여도 느린 링크에서는 큐가 쌓이지 않고 초당 장수만 내려간다.
+  4. ego 작업 공간 이름은 세션 ID 전체(`pao <uuid>`)를 쓴다. UUIDv7의 앞 13자리는 밀리초 시각뿐이어서, 같은 밀리초에 만든 세션끼리 공간을 함께 쓰고 다른 기기의 탭이 보일 수 있었다. 루프백 소켓의 토큰은 5초 안에 와야 하고, 한 줄은 최대 2MB다.
+  5. 관전 끄기·화면 이탈·연결 종료 시 `Watch`가 drop되어 작업이 abort되고 자식 프로세스는 `kill_on_drop`으로 죽으며, 스크립트는 소켓이 닫히면 루프를 끝낸다.
+  6. 클라이언트는 `AppFacade`의 `SelectSection` 전이에서만 관전을 켜고 끄며 재연결 시 다시 요청한다. UI는 프레임마다 한 번 디코딩한 `RenderImage`를 표시하고, 다음 프레임이 오면 이전 것을 `drop_image`로 GPU 아틀라스에서 지운다.
+- 결과: 새 crate·외부 서버 없이 기존 Noise IK 통로와 relay로 중계한다. 실측 첫 프레임 0.25초, 초당 4.0장, 닫은 뒤 1초 안에 캡처 정지. 남은 한계: 인증된 기기가 연결을 여러 개 열면 연결마다 캡처 프로세스가 하나씩 생긴다(상한 없음). 스크립트 인자에 그 연결이 볼 수 있는 세션 이름을 모두 넣으므로, 세션이 수만 개 쌓이면 인자 길이 한도에 닿을 수 있다. WebRTC 영상 트랙·TURN(`ADR-026` 1단계)은 이 결정으로 대체한다.

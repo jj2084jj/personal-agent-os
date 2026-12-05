@@ -15,6 +15,7 @@ use pao_protocol::*;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Port abstracting command/query transport to the Host.
 pub trait CommandTransport {
@@ -632,11 +633,6 @@ pub enum AppIntent {
     DeletePromptFavorite {
         id: String,
     },
-    SwitchToPreviewFallback,
-    RequestOwnerHostAuthHelp {
-        reason: String,
-    },
-    CompleteOwnerHostAuthHelp,
     LoadOlderMessages {
         session_id: SessionId,
         step: usize,
@@ -874,57 +870,39 @@ pub struct UncertainPublishVm {
     pub summary: String,
 }
 
-/// Live browser spectator state machine (`S6`, `POL-MEDIA-01..04`).
+/// Live browser view state (`S6`, `UX-10@1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MediaViewState {
+    /// No agent browser tab is open (or the view is closed).
     #[default]
     Idle,
-    Negotiating,
+    /// Watch requested; waiting for the first frame.
+    Connecting,
     Streaming,
-    PreviewFallback,
-    PausedSensitive,
-    HandedOff,
-    Revoked,
-    Failed,
 }
 
 impl MediaViewState {
     pub fn label(self) -> &'static str {
         match self {
             Self::Idle => "대기 중",
-            Self::Negotiating => "연결 협상 중",
+            Self::Connecting => "연결 중",
             Self::Streaming => "실시간 관전 중",
-            Self::PreviewFallback => "저대역폭 프리뷰",
-            Self::PausedSensitive => "민감 화면 차단됨",
-            Self::HandedOff => "Mac 직접 인증 진행 중",
-            Self::Revoked => "관전 권한 회수됨",
-            Self::Failed => "연결 실패",
         }
     }
 }
 
-/// Receive-only browser spectator read-model (`S6`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Receive-only browser view read-model (`S6`). The frame lives in memory only and is
+/// dropped when the view closes (`UX-10@1`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MediaViewVm {
     pub state: MediaViewState,
+    pub session_id: Option<SessionId>,
     pub tab_label: String,
-    pub is_receive_only: bool,
-    pub sensitive_reason: Option<String>,
-    pub auth_help_requested: bool,
-    pub bitrate_hint: String,
-}
-
-impl Default for MediaViewVm {
-    fn default() -> Self {
-        Self {
-            state: MediaViewState::Idle,
-            tab_label: String::new(),
-            is_receive_only: true,
-            sensitive_reason: None,
-            auth_help_requested: false,
-            bitrate_hint: "자동".into(),
-        }
-    }
+    pub url: String,
+    /// Latest JPEG frame, base64.
+    pub frame: Option<Arc<str>>,
+    /// Bumps on every frame so a view can cache its decoded image.
+    pub frame_seq: u64,
 }
 
 /// Returns `true` for high-risk tools that must always be approved one action at a time
@@ -1081,6 +1059,27 @@ impl<T: CommandTransport> AppFacade<T> {
             ClientEvent::Connected => {
                 if self.transport.is_some() {
                     let _ = self.send_query(Query::RoutingPreferences);
+                }
+                // The host forgets a watch with the old connection.
+                if self.section == AppSection::BrowserView {
+                    self.watch_browser(true);
+                }
+            }
+            ClientEvent::Host(HostMsg::BrowserFrame { session_id, title, url, jpeg_base64 }) => {
+                if self.section == AppSection::BrowserView {
+                    let mv = &mut self.media_view;
+                    mv.state = MediaViewState::Streaming;
+                    mv.session_id = Some(*session_id);
+                    mv.tab_label.clone_from(title);
+                    mv.url.clone_from(url);
+                    mv.frame = Some(jpeg_base64.as_str().into());
+                    mv.frame_seq += 1;
+                    let _ = self.send_query(Query::BrowserFrameAck);
+                }
+            }
+            ClientEvent::Host(HostMsg::BrowserIdle) => {
+                if self.section == AppSection::BrowserView {
+                    self.media_view = MediaViewVm { frame_seq: self.media_view.frame_seq, ..Default::default() };
                 }
             }
             ClientEvent::Host(HostMsg::CommandResult {
@@ -1245,7 +1244,11 @@ impl<T: CommandTransport> AppFacade<T> {
     pub fn dispatch(&mut self, intent: AppIntent) -> Result<DispatchAck, FacadeError> {
         match intent {
             AppIntent::SelectSection(section) => {
+                let was_watching = self.section == AppSection::BrowserView;
                 self.section = section;
+                if was_watching != (section == AppSection::BrowserView) {
+                    self.watch_browser(!was_watching);
+                }
                 if section == AppSection::Office && self.state.connected && self.transport.is_some() {
                     if !self.can_read_office() {
                         return Ok(DispatchAck::NoOp);
@@ -1536,36 +1539,6 @@ impl<T: CommandTransport> AppFacade<T> {
                 if self.state.connected && self.transport.is_some() {
                     let qid = self.send_query(Query::DeletePromptFavorite { id })?;
                     return Ok(DispatchAck::QuerySent(qid));
-                }
-                Ok(DispatchAck::LocalStateChanged)
-            }
-            AppIntent::SwitchToPreviewFallback => {
-                self.media_view.bitrate_hint = "저대역폭 프리뷰".into();
-                if self.media_view.state != MediaViewState::PausedSensitive {
-                    self.media_view.state = MediaViewState::PreviewFallback;
-                }
-                Ok(DispatchAck::LocalStateChanged)
-            }
-            AppIntent::RequestOwnerHostAuthHelp { reason } => {
-                self.media_view.state = MediaViewState::PausedSensitive;
-                self.media_view.auth_help_requested = true;
-                let trimmed = reason.trim();
-                if !trimmed.is_empty() {
-                    self.media_view.sensitive_reason = Some(trimmed.to_string());
-                }
-                Ok(DispatchAck::LocalStateChanged)
-            }
-            AppIntent::CompleteOwnerHostAuthHelp => {
-                self.media_view.auth_help_requested = false;
-                self.media_view.sensitive_reason = None;
-                if matches!(self.media_view.state, MediaViewState::PausedSensitive | MediaViewState::HandedOff) {
-                    self.media_view.state = if self.media_view.tab_label.is_empty() {
-                        MediaViewState::Idle
-                    } else if self.user_preferences.cellular_preview_fallback {
-                        MediaViewState::PreviewFallback
-                    } else {
-                        MediaViewState::Streaming
-                    };
                 }
                 Ok(DispatchAck::LocalStateChanged)
             }
@@ -2030,11 +2003,6 @@ impl<T: CommandTransport> AppFacade<T> {
         &self.media_view
     }
 
-    /// Updates the live browser spectator read-model (e.g. from host media events or tests).
-    pub fn set_media_view(&mut self, media_view: MediaViewVm) {
-        self.media_view = media_view;
-    }
-
     /// True when the connected client holds host owner privileges (`Welcome.is_owner`).
     pub fn is_owner(&self) -> bool {
         self.state.is_owner
@@ -2103,6 +2071,17 @@ impl<T: CommandTransport> AppFacade<T> {
 
     fn send_cmd(&self, cmd: Command) -> Result<CommandId, FacadeError> {
         self.transport.as_ref().map(|t| t.send_command(cmd)).ok_or(FacadeError::Disconnected)
+    }
+
+    /// Starts/stops host capture with the browser view (`UX-10@1`: capture only while open).
+    fn watch_browser(&mut self, on: bool) {
+        self.media_view = MediaViewVm {
+            state: if on { MediaViewState::Connecting } else { MediaViewState::Idle },
+            frame_seq: self.media_view.frame_seq,
+            ..Default::default()
+        };
+        // Offline it is simply dropped; `Connected` asks again.
+        let _ = self.send_query(Query::WatchBrowser { on });
     }
 
     fn send_query(&self, query: Query) -> Result<Uuid, FacadeError> {
@@ -2773,53 +2752,69 @@ mod tests {
         assert_eq!(app.snapshot().uncertain_publishes, vec![uncertain]);
         app.resolve_uncertain_publish("pub-1");
         assert!(app.snapshot().uncertain_publishes.is_empty());
+    }
 
-        // MediaViewState labels & S6 intents.
-        for st in [
-            MediaViewState::Idle,
-            MediaViewState::Negotiating,
-            MediaViewState::Streaming,
-            MediaViewState::PreviewFallback,
-            MediaViewState::PausedSensitive,
-            MediaViewState::HandedOff,
-            MediaViewState::Revoked,
-            MediaViewState::Failed,
-        ] {
-            assert!(!st.label().is_empty());
-        }
+    /// `UX-10@1`: capture is requested only while the browser view is open, re-requested
+    /// after a reconnect, and the in-memory frame is dropped when the view closes.
+    #[test]
+    fn browser_view_watches_only_while_open_and_drops_frames_on_close() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+        let watches = |app: &AppFacade<MockTransport>| -> Vec<bool> {
+            let t = app.transport.as_ref().unwrap();
+            t.queries
+                .borrow()
+                .iter()
+                .filter_map(|(_, q)| match q {
+                    Query::WatchBrowser { on } => Some(*on),
+                    _ => None,
+                })
+                .collect()
+        };
 
-        app.set_media_view(MediaViewVm {
-            state: MediaViewState::Streaming,
-            tab_label: "쇼핑몰 최저가 검색".into(),
-            is_receive_only: true,
-            sensitive_reason: None,
-            auth_help_requested: false,
-            bitrate_hint: "720p · 1.2Mbps".into(),
-        });
-        assert_eq!(app.dispatch(AppIntent::SwitchToPreviewFallback), Ok(DispatchAck::LocalStateChanged));
-        assert_eq!(app.media_view().state, MediaViewState::PreviewFallback);
-        assert_eq!(app.media_view().bitrate_hint, "저대역폭 프리뷰");
+        app.dispatch(AppIntent::SelectSection(AppSection::Chat)).unwrap();
+        assert_eq!(watches(&app), Vec::<bool>::new());
+        app.dispatch(AppIntent::SelectSection(AppSection::BrowserView)).unwrap();
+        app.dispatch(AppIntent::SelectSection(AppSection::BrowserView)).unwrap();
+        assert_eq!(watches(&app), vec![true], "re-selecting the open view does not restart capture");
+        assert_eq!(app.media_view().state, MediaViewState::Connecting);
 
-        // RequestOwnerHostAuthHelp forces PausedSensitive and sets auth_help_requested.
-        assert_eq!(
-            app.dispatch(AppIntent::RequestOwnerHostAuthHelp { reason: "네이버 2단계 인증 필요".into() }),
-            Ok(DispatchAck::LocalStateChanged)
-        );
+        let sid = Uuid::now_v7();
+        app.on_event(&ClientEvent::Host(HostMsg::BrowserFrame {
+            session_id: sid,
+            title: "블로그 글쓰기".into(),
+            url: "https://blog.example/write".into(),
+            jpeg_base64: "/9j/AA==".into(),
+        }));
         let mv = app.snapshot().media_view;
-        assert_eq!(mv.state, MediaViewState::PausedSensitive);
-        assert!(mv.auth_help_requested);
-        assert_eq!(mv.sensitive_reason.as_deref(), Some("네이버 2단계 인증 필요"));
+        assert_eq!(mv.state, MediaViewState::Streaming);
+        assert_eq!(
+            (mv.session_id, mv.tab_label.as_str(), mv.frame.as_deref()),
+            (Some(sid), "블로그 글쓰기", Some("/9j/AA=="))
+        );
+        assert_eq!(mv.frame_seq, 1);
+        assert!(
+            app.transport.as_ref().unwrap().queries.borrow().iter().any(|(_, q)| *q == Query::BrowserFrameAck),
+            "each frame is acked so the host sends the next"
+        );
 
-        // Switching to preview fallback must never unmask PausedSensitive.
-        assert_eq!(app.dispatch(AppIntent::SwitchToPreviewFallback), Ok(DispatchAck::LocalStateChanged));
-        assert_eq!(app.media_view().state, MediaViewState::PausedSensitive);
+        app.on_event(&ClientEvent::Host(HostMsg::BrowserIdle));
+        assert_eq!(app.media_view().state, MediaViewState::Idle);
+        assert_eq!(app.media_view().frame, None);
 
-        // CompleteOwnerHostAuthHelp clears the sensitive mask and resumes cleanly.
-        assert_eq!(app.dispatch(AppIntent::CompleteOwnerHostAuthHelp), Ok(DispatchAck::LocalStateChanged));
-        let resumed = app.snapshot().media_view;
-        assert!(!resumed.auth_help_requested);
-        assert!(resumed.sensitive_reason.is_none());
-        assert_eq!(resumed.state, MediaViewState::PreviewFallback);
+        app.on_event(&ClientEvent::Disconnected("x".into()));
+        app.on_event(&ClientEvent::Connected);
+        assert_eq!(watches(&app), vec![true, true], "watch is re-requested on reconnect");
+
+        app.dispatch(AppIntent::SelectSection(AppSection::Chat)).unwrap();
+        assert_eq!(watches(&app), vec![true, true, false]);
+        app.on_event(&ClientEvent::Host(HostMsg::BrowserFrame {
+            session_id: sid,
+            title: "late".into(),
+            url: String::new(),
+            jpeg_base64: "/9j/BB==".into(),
+        }));
+        assert_eq!(app.media_view().frame, None, "a late frame after closing is not kept");
     }
 
     #[test]

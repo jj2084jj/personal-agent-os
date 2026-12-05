@@ -82,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
                 owner_token: token,
                 device_token: None,
                 data_dir: dir.clone(),
+                ego_bin: Some(ego_bin()),
                 relay_url,
             };
             pao_host::server::serve_with_sessions(listener, gateway, device_sessions).await?;
@@ -94,7 +95,7 @@ async fn main() -> anyhow::Result<()> {
                 data_dir: dir,
                 workspace: std::env::current_dir()?,
                 ego_bin: ego_bin(),
-                session_name: format!("pao {}", &session[..session.len().min(13)]),
+                session_name: pao_browser::live::space_name(&session),
                 session_id: session,
                 author_id,
                 block_always_ask: pao_host::mcp::block_always_ask_from_env(),
