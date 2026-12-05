@@ -13,6 +13,9 @@ allowed_tools = [
   "mcp__pao__browser_resume"
 ]
 depends_on = []
+representative = true
+default_room = "blog-room"
+companion_skills = ["blog-pm", "blog-writer", "blog-evaluator", "browser-operator", "image-inspector"]
 on_failure = "stop_and_report"
 verify = [
   "https://www.tistory.com 출처와 허가된 MCP 채널 도구만 사용(Bash·임의 JS·직접 로그인 금지)",

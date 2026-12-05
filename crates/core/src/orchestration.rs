@@ -12,6 +12,7 @@
 //!   enforces `role fixed ceiling ∩ active skill ∩ host hard-deny`.
 
 use crate::{Decision, PolicyCtx, tool_matches};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
 use pao_protocol::Risk;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -408,9 +409,11 @@ pub fn evaluate_agent_action(profile: &AgentProfile, tool: &str, input: &Value, 
 
     let base = crate::evaluate(tool, input, ctx);
     match base {
+        Decision::Allow(_) if crate::is_always_ask(tool) => Decision::Ask(Risk::High),
         Decision::Allow(_)
-            if (profile.capabilities.requires_owner_approval_for_side_effects && SIDE_EFFECT_TOOLS.contains(&tool))
-                || crate::is_always_ask(tool) =>
+            if profile.capabilities.requires_owner_approval_for_side_effects
+                && SIDE_EFFECT_TOOLS.contains(&tool)
+                && !(ctx.batch_approved_workflow && crate::is_batch_approvable_tool(tool)) =>
         {
             Decision::Ask(Risk::High)
         }
@@ -1329,6 +1332,228 @@ pub fn build_auto_workflow_plan(user_prompt: &str) -> Vec<PlannedAutoStep> {
     ]
 }
 
+struct ParsedCron {
+    minutes: [bool; 60],
+    hours: [bool; 24],
+    dom: [bool; 32],
+    months: [bool; 13],
+    dow: [bool; 7],
+    dom_wildcard: bool,
+    dow_wildcard: bool,
+}
+
+fn parse_cron_number(s: &str, min: u32, max: u32, field_name: &str) -> Result<u32, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {field_name} value `{s}`"));
+    }
+    let val: u32 = s.parse().map_err(|_| format!("invalid {field_name} value `{s}`"))?;
+    if val < min || val > max {
+        return Err(format!("{field_name} value {val} out of range {min}..={max}"));
+    }
+    Ok(val)
+}
+
+fn parse_cron_field(
+    raw: &str,
+    min: u32,
+    max: u32,
+    wildcard_max: u32,
+    field_name: &str,
+    normalize: impl Fn(u32) -> usize,
+    out: &mut [bool],
+) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err(format!("empty {field_name} field"));
+    }
+    let mut any = false;
+    for part in raw.split(',') {
+        if part.is_empty() {
+            return Err(format!("empty list item in {field_name} field `{raw}`"));
+        }
+        let (base, step) = match part.split_once('/') {
+            Some((lhs, rhs)) => {
+                if rhs.contains('/') {
+                    return Err(format!("invalid step syntax `{part}` in {field_name}"));
+                }
+                let s = parse_cron_number(rhs, 1, max.max(1), field_name)?;
+                (lhs, s)
+            }
+            None => (part, 1),
+        };
+
+        let (start, end) = if base == "*" {
+            (min, wildcard_max)
+        } else if let Some((a, b)) = base.split_once('-') {
+            if b.contains('-') {
+                return Err(format!("invalid range `{part}` in {field_name}"));
+            }
+            let start = parse_cron_number(a, min, max, field_name)?;
+            let end = parse_cron_number(b, min, max, field_name)?;
+            if start > end {
+                return Err(format!("inverted range `{part}` in {field_name}"));
+            }
+            (start, end)
+        } else {
+            if part.contains('/') {
+                return Err(format!("step requires `*` or range in {field_name}: `{part}`"));
+            }
+            let val = parse_cron_number(base, min, max, field_name)?;
+            (val, val)
+        };
+
+        let mut v = start;
+        while v <= end {
+            out[normalize(v)] = true;
+            any = true;
+            match v.checked_add(step) {
+                Some(next) => v = next,
+                None => break,
+            }
+        }
+    }
+    if !any {
+        return Err(format!("no matching values in {field_name} field `{raw}`"));
+    }
+    Ok(())
+}
+
+fn parse_cron(expr: &str) -> Result<ParsedCron, String> {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return Err(format!("cron expression must have exactly 5 fields, got {}", fields.len()));
+    }
+
+    let mut minutes = [false; 60];
+    let mut hours = [false; 24];
+    let mut dom = [false; 32];
+    let mut months = [false; 13];
+    let mut dow = [false; 7];
+
+    parse_cron_field(fields[0], 0, 59, 59, "minute", |v| v as usize, &mut minutes)?;
+    parse_cron_field(fields[1], 0, 23, 23, "hour", |v| v as usize, &mut hours)?;
+    parse_cron_field(fields[2], 1, 31, 31, "day_of_month", |v| v as usize, &mut dom)?;
+    parse_cron_field(fields[3], 1, 12, 12, "month", |v| v as usize, &mut months)?;
+    parse_cron_field(fields[4], 0, 7, 6, "day_of_week", |v| (v % 7) as usize, &mut dow)?;
+
+    let dom_wildcard = fields[2] == "*";
+    let dow_wildcard = fields[4] == "*";
+
+    // Reject impossible (month, day_of_month) combinations when day_of_week is unconstrained
+    // (e.g., Feb 30/31 or Apr 31). Feb 29 is allowed because leap years match it.
+    if !dom_wildcard && dow_wildcard {
+        const MAX_DAYS_IN_MONTH: [usize; 13] = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let any_valid_day = (1..=12).any(|m| months[m] && (1..=MAX_DAYS_IN_MONTH[m]).any(|d| dom[d]));
+        if !any_valid_day {
+            return Err("cron expression matches no valid calendar date".into());
+        }
+    }
+
+    Ok(ParsedCron { minutes, hours, dom, months, dow, dom_wildcard, dow_wildcard })
+}
+
+impl ParsedCron {
+    fn day_matches(&self, date: NaiveDate) -> bool {
+        let dom_ok = self.dom[date.day() as usize];
+        let dow_ok = self.dow[date.weekday().num_days_from_sunday() as usize];
+        match (self.dom_wildcard, self.dow_wildcard) {
+            (true, true) => true,
+            (false, true) => dom_ok,
+            (true, false) => dow_ok,
+            (false, false) => dom_ok || dow_ok,
+        }
+    }
+}
+
+/// Validates a standard 5-field cron expression (`minute hour day_of_month month day_of_week`).
+/// Supports `*`, `*/n`, single integers, comma lists, ranges `a-b`, stepped ranges `a-b/n`,
+/// and both `0` and `7` for Sunday.
+pub fn validate_cron_expr(expr: &str) -> Result<(), String> {
+    parse_cron(expr).map(|_| ())
+}
+
+/// Computes the earliest UTC timestamp strictly after `after` matching `cron_expr`.
+pub fn next_scheduled_run(cron_expr: &str, after: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    let cron = parse_cron(cron_expr)?;
+
+    let base =
+        after.with_second(0).and_then(|dt| dt.with_nanosecond(0)).ok_or_else(|| "invalid timestamp".to_string())?;
+    let start = base + Duration::minutes(1);
+
+    let mut year = start.year();
+    let mut month = start.month();
+    let mut day = start.day();
+    let mut hour = start.hour();
+    let mut minute = start.minute();
+
+    let max_year = year.saturating_add(8);
+
+    while year <= max_year {
+        if !cron.months[month as usize] {
+            if let Some(next_m) = ((month + 1)..=12).find(|&m| cron.months[m as usize]) {
+                month = next_m;
+            } else {
+                year += 1;
+                month = (1..=12).find(|&m| cron.months[m as usize]).expect("validated cron has a month");
+            }
+            day = 1;
+            hour = 0;
+            minute = 0;
+            continue;
+        }
+
+        let Some(date) = NaiveDate::from_ymd_opt(year, month, day) else {
+            month += 1;
+            if month > 12 {
+                year += 1;
+                month = 1;
+            }
+            day = 1;
+            hour = 0;
+            minute = 0;
+            continue;
+        };
+
+        if !cron.day_matches(date) {
+            day += 1;
+            hour = 0;
+            minute = 0;
+            continue;
+        }
+
+        if !cron.hours[hour as usize] {
+            if let Some(next_h) = ((hour + 1)..24).find(|&h| cron.hours[h as usize]) {
+                hour = next_h;
+                minute = 0;
+            } else {
+                day += 1;
+                hour = 0;
+                minute = 0;
+            }
+            continue;
+        }
+
+        if !cron.minutes[minute as usize] {
+            if let Some(next_min) = ((minute + 1)..60).find(|&m| cron.minutes[m as usize]) {
+                minute = next_min;
+            } else {
+                hour += 1;
+                if hour >= 24 {
+                    day += 1;
+                    hour = 0;
+                }
+                minute = 0;
+            }
+            continue;
+        }
+
+        let naive =
+            date.and_hms_opt(hour, minute, 0).ok_or_else(|| "failed to construct scheduled time".to_string())?;
+        return Ok(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
+    }
+
+    Err("cron expression has no matching run within 8 years".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1342,6 +1567,7 @@ mod tests {
             workspace: Path::new("/Users/me/work"),
             session_allowed: allowed,
             skill_tools: None,
+            batch_approved_workflow: false,
         }
     }
 
@@ -1876,7 +2102,159 @@ mod tests {
             budget_usd: None,
             model: None,
             agent: pao_protocol::AgentKind::Mock,
+            parent_session_id: None,
+            batch_approved: false,
+            office_room_id: None,
+            office_task_id: None,
         };
         assert!(crate::validate_workflow(&spec).is_ok());
+    }
+
+    #[test]
+    fn evaluate_agent_action_honors_batch_approval_without_weakening_ceilings_or_always_ask() {
+        let reg = AgentRegistry::with_defaults();
+        let editor = reg.get("channel-editor").unwrap();
+        let browser = reg.get("browser-operator").unwrap();
+        let writer = reg.get("blog-writer").unwrap();
+
+        let none = HashSet::new();
+        let batch_ctx = PolicyCtx {
+            host_data_dir: Path::new("/Users/me/.pao"),
+            workspace: Path::new("/Users/me/work"),
+            session_allowed: &none,
+            skill_tools: None,
+            batch_approved_workflow: true,
+        };
+
+        // Permitted intermediate tools are batch-approved for roles with requires_owner_approval_for_side_effects.
+        assert!(matches!(
+            evaluate_agent_action(
+                editor,
+                "mcp__pao__blog_draft_save",
+                &json!({"origin": "https://blog.naver.com", "revision_id": "rev-1"}),
+                &batch_ctx,
+            ),
+            Decision::Allow(_)
+        ));
+        assert!(matches!(
+            evaluate_agent_action(browser, "mcp__pao__browser_click", &json!({"target": "@1"}), &batch_ctx),
+            Decision::Allow(_)
+        ));
+
+        // ALWAYS_ASK tools remain Ask(Risk::High) even when batch_approved_workflow is true.
+        assert_eq!(
+            evaluate_agent_action(
+                editor,
+                "mcp__pao__blog_publish",
+                &json!({"origin": "https://blog.naver.com", "revision_id": "rev-1"}),
+                &batch_ctx,
+            ),
+            Decision::Ask(Risk::High)
+        );
+        assert_eq!(
+            evaluate_agent_action(browser, "mcp__pao__browser_login", &json!({"account_id": "naver"}), &batch_ctx,),
+            Decision::Ask(Risk::High)
+        );
+        assert_eq!(
+            evaluate_agent_action(editor, "mcp__pao__browser_resume", &json!({}), &batch_ctx),
+            Decision::Ask(Risk::High)
+        );
+
+        // CapabilityScope ceilings (denied_tools, allowed_origins) and hard deny remain Deny.
+        assert!(matches!(
+            evaluate_agent_action(
+                writer,
+                "mcp__pao__blog_draft_save",
+                &json!({"origin": "https://blog.naver.com"}),
+                &batch_ctx,
+            ),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            evaluate_agent_action(
+                editor,
+                "mcp__pao__blog_draft_save",
+                &json!({"origin": "https://evil.example.com"}),
+                &batch_ctx,
+            ),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            evaluate_agent_action(
+                browser,
+                "mcp__pao__browser_fill",
+                &json!({"value": "/Users/me/.pao/token"}),
+                &batch_ctx,
+            ),
+            Decision::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn cron_validator_and_next_scheduled_run_handle_standard_5_field_expressions() {
+        let dt = |y: i32, m: u32, d: u32, h: u32, min: u32, sec: u32| -> DateTime<Utc> {
+            let naive = NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, min, sec).unwrap();
+            DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
+        };
+
+        assert!(validate_cron_expr("* * * * *").is_ok());
+        assert!(validate_cron_expr("*/15 * * * *").is_ok());
+        assert!(validate_cron_expr("0 9 * * 1-5").is_ok());
+        assert!(validate_cron_expr("10-20/5 8,20 1,15 * 0,7").is_ok());
+        assert!(validate_cron_expr("0 0 29 2 *").is_ok());
+
+        for bad in [
+            "",
+            "* * * *",
+            "* * * * * *",
+            "*/0 * * * *",
+            "60 * * * *",
+            "* 24 * * *",
+            "* * 0 * *",
+            "* * 32 * *",
+            "* * * 0 *",
+            "* * * 13 *",
+            "* * * * 8",
+            "10-5 * * * *",
+            "5/2 * * * *",
+            "1,,2 * * * *",
+            "foo * * * *",
+            "0 0 31 2 *",
+        ] {
+            assert!(validate_cron_expr(bad).is_err(), "expected cron `{bad}` to fail validation");
+        }
+
+        // Next minute strictly after `after`.
+        assert_eq!(next_scheduled_run("* * * * *", dt(2026, 6, 1, 12, 0, 0)).unwrap(), dt(2026, 6, 1, 12, 1, 0));
+        assert_eq!(next_scheduled_run("* * * * *", dt(2026, 6, 1, 12, 0, 45)).unwrap(), dt(2026, 6, 1, 12, 1, 0));
+        assert_eq!(next_scheduled_run("*/15 * * * *", dt(2026, 6, 1, 12, 0, 0)).unwrap(), dt(2026, 6, 1, 12, 15, 0));
+        assert_eq!(next_scheduled_run("*/15 * * * *", dt(2026, 6, 1, 12, 45, 0)).unwrap(), dt(2026, 6, 1, 13, 0, 0));
+
+        // Weekday range Mon-Fri skips weekend (2026-06-05 is Friday, 2026-06-08 is Monday).
+        assert_eq!(next_scheduled_run("0 9 * * 1-5", dt(2026, 6, 5, 9, 0, 0)).unwrap(), dt(2026, 6, 8, 9, 0, 0));
+
+        // Both 0 and 7 represent Sunday (2026-06-07 is Sunday).
+        assert_eq!(next_scheduled_run("0 9 * * 0", dt(2026, 6, 6, 10, 0, 0)).unwrap(), dt(2026, 6, 7, 9, 0, 0));
+        assert_eq!(next_scheduled_run("0 9 * * 7", dt(2026, 6, 6, 10, 0, 0)).unwrap(), dt(2026, 6, 7, 9, 0, 0));
+        assert_eq!(next_scheduled_run("0 9 * * 5-7", dt(2026, 6, 6, 10, 0, 0)).unwrap(), dt(2026, 6, 7, 9, 0, 0));
+
+        // Stepped ranges & lists.
+        assert_eq!(
+            next_scheduled_run("10-20/5 8,20 1,15 * *", dt(2026, 6, 1, 8, 12, 0)).unwrap(),
+            dt(2026, 6, 1, 8, 15, 0)
+        );
+        assert_eq!(
+            next_scheduled_run("10-20/5 8,20 1,15 * *", dt(2026, 6, 1, 20, 20, 0)).unwrap(),
+            dt(2026, 6, 15, 8, 10, 0)
+        );
+
+        // Leap day jump across years.
+        assert_eq!(next_scheduled_run("0 0 29 2 *", dt(2026, 1, 1, 0, 0, 0)).unwrap(), dt(2028, 2, 29, 0, 0, 0));
+
+        // Year rollover.
+        assert_eq!(
+            next_scheduled_run("59 23 31 12 *", dt(2026, 12, 31, 23, 59, 0)).unwrap(),
+            dt(2027, 12, 31, 23, 59, 0)
+        );
     }
 }

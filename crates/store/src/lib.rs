@@ -7,10 +7,13 @@ use std::fmt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod office;
+
+pub use office::{BlogDraftInput, BlogDraftRecord, OFFICE_FEED_MAX_ITEMS, OfficeScheduleInput, WorkflowTaskUpsert};
 pub use rusqlite::Error;
 pub type Result<T> = rusqlite::Result<T>;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const DAY_MS: i64 = 86_400_000;
 const USD_EPSILON: f64 = 1e-9;
 
@@ -395,7 +398,88 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_budget_ledger_root_task
                 ON budget_ledger (root_task_id, status);
              CREATE INDEX IF NOT EXISTS idx_budget_ledger_author_created
-                ON budget_ledger (author_id, created_at_ms);",
+                ON budget_ledger (author_id, created_at_ms);
+             CREATE TABLE IF NOT EXISTS office_rooms (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                avatar_key TEXT NOT NULL,
+                skill_ids_json TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS office_tasks (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                workflow_id TEXT,
+                session_id TEXT,
+                artifact_ids_json TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_office_tasks_room_status
+                ON office_tasks (room_id, status);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_office_tasks_workflow
+                ON office_tasks (workflow_id)
+                WHERE workflow_id IS NOT NULL;
+             CREATE TABLE IF NOT EXISTS office_subtasks (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                assignee TEXT NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_office_subtasks_task_order
+                ON office_subtasks (task_id, sort_order, created_at);
+             CREATE TABLE IF NOT EXISTS office_feed (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                room_name TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                message TEXT NOT NULL,
+                level TEXT NOT NULL,
+                at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_office_feed_at
+                ON office_feed (at DESC, id DESC);
+             CREATE TABLE IF NOT EXISTS office_schedules (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                representative_skill TEXT,
+                cron_expr TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_run_at TEXT,
+                next_run_at TEXT,
+                last_status TEXT,
+                last_task_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_office_schedules_due
+                ON office_schedules (enabled, next_run_at);
+             CREATE TABLE IF NOT EXISTS blog_drafts (
+                id TEXT PRIMARY KEY,
+                author_id TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_blog_drafts_author_updated
+                ON blog_drafts (author_id, updated_at DESC);",
         )?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
@@ -1220,7 +1304,14 @@ mod tests {
                 .append(
                     s,
                     None,
-                    EventBody::SessionCreated { agent: AgentKind::Mock, model: None, workspace: "/tmp".into() },
+                    EventBody::SessionCreated {
+                        agent: AgentKind::Mock,
+                        model: None,
+                        workspace: "/tmp".into(),
+                        parent_session_id: None,
+                        hidden_from_sidebar: false,
+                        office_room_id: None,
+                    },
                 )
                 .unwrap();
             let e2 = store.append(s, Some(t), EventBody::TaskStateChanged { state: TaskState::Running }).unwrap();

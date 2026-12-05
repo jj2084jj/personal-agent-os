@@ -265,6 +265,8 @@ fn runtime_auto_routing_and_quota_wire_backward_compat_and_round_trip() {
                 depends_on: vec![],
             }],
             requires_confirmation: true,
+            batch_approval_notice: None,
+            representative_skill: None,
         },
         EventBody::WorkflowPlanResolved { plan_id: "plan-1".into(), approved: true },
     ] {
@@ -287,4 +289,297 @@ fn runtime_auto_routing_and_quota_wire_backward_compat_and_round_trip() {
         serde_json::from_value::<StepSpec>(serde_json::to_value(&step_with_route).unwrap()).unwrap(),
         step_with_route
     );
+}
+
+#[test]
+fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
+    use pao_protocol::{
+        AgentKind, Command, DateTime, EventBody, HostMsg, OfficeFeedItemWire, OfficeRoomStatus, OfficeRoomWire,
+        OfficeScheduleWire, OfficeSnapshotWire, OfficeSubtaskWire, OfficeTaskStatus, OfficeTaskWire, Query,
+        QueryResult, SkillInfo, StepSpec, StepState, Utc, Uuid, WorkflowSpec,
+    };
+
+    // 1. Legacy v1 payloads without any newly added fields deserialize with safe defaults
+    //    and round-trip identically without breaking v1 fixtures.
+    let legacy_welcome: HostMsg = serde_json::from_str(r#"{"type":"welcome","protocol":1,"latest_seq":7}"#).unwrap();
+    assert_eq!(legacy_welcome, HostMsg::Welcome { protocol: 1, latest_seq: 7, is_owner: true });
+    assert_eq!(
+        serde_json::to_value(&legacy_welcome).unwrap(),
+        serde_json::json!({"type":"welcome","protocol":1,"latest_seq":7})
+    );
+
+    let guest_welcome = HostMsg::Welcome { protocol: 1, latest_seq: 9, is_owner: false };
+    let guest_json = serde_json::to_value(&guest_welcome).unwrap();
+    assert_eq!(guest_json["is_owner"], false);
+    assert_eq!(serde_json::from_value::<HostMsg>(guest_json).unwrap(), guest_welcome);
+
+    let legacy_session: EventBody =
+        serde_json::from_str(r#"{"type":"session_created","agent":"claude","model":"sonnet","workspace":"/tmp/w"}"#)
+            .unwrap();
+    assert_eq!(
+        legacy_session,
+        EventBody::SessionCreated {
+            agent: AgentKind::Claude,
+            model: Some("sonnet".into()),
+            workspace: "/tmp/w".into(),
+            parent_session_id: None,
+            hidden_from_sidebar: false,
+            office_room_id: None,
+        }
+    );
+
+    let legacy_wf_spec: WorkflowSpec = serde_json::from_str(
+        r#"{"name":"wf","workspace":"/w","steps":[{"id":"s1","prompt":"go"}],"max_parallel":2,"budget_usd":null,"model":null,"agent":"claude"}"#,
+    )
+    .unwrap();
+    assert!(legacy_wf_spec.parent_session_id.is_none());
+    assert!(!legacy_wf_spec.batch_approved);
+    assert!(legacy_wf_spec.office_room_id.is_none());
+    assert!(legacy_wf_spec.office_task_id.is_none());
+
+    let legacy_wf_started: EventBody = serde_json::from_value(serde_json::json!({
+        "type": "workflow_started",
+        "spec": legacy_wf_spec,
+    }))
+    .unwrap();
+    assert!(matches!(
+        legacy_wf_started,
+        EventBody::WorkflowStarted {
+            parent_session_id: None,
+            batch_approved: false,
+            office_room_id: None,
+            office_task_id: None,
+            ..
+        }
+    ));
+
+    let legacy_step_changed: EventBody =
+        serde_json::from_str(r#"{"type":"workflow_step_changed","step_id":"s1","state":{"state":"done"}}"#).unwrap();
+    assert_eq!(
+        legacy_step_changed,
+        EventBody::WorkflowStepChanged {
+            step_id: "s1".into(),
+            state: StepState::Done,
+            role_id: None,
+            step_title: None,
+            summary: None,
+            artifact_ids: vec![],
+        }
+    );
+
+    let legacy_wf_finished: EventBody =
+        serde_json::from_str(r#"{"type":"workflow_finished","ok":true,"reason":null}"#).unwrap();
+    assert_eq!(
+        legacy_wf_finished,
+        EventBody::WorkflowFinished { ok: true, reason: None, summary: None, awaiting_review: false }
+    );
+
+    let legacy_plan: EventBody = serde_json::from_str(
+        r#"{"type":"workflow_plan_proposed","plan_id":"p1","title":"plan","steps":[],"requires_confirmation":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_plan,
+        EventBody::WorkflowPlanProposed {
+            plan_id: "p1".into(),
+            title: "plan".into(),
+            steps: vec![],
+            requires_confirmation: true,
+            batch_approval_notice: None,
+            representative_skill: None,
+        }
+    );
+
+    let legacy_skill: SkillInfo = serde_json::from_str(
+        r#"{"id":"naver-blog","version":"2.0.0","builtin":true,"description":"desc","allowed_tools":["Read"]}"#,
+    )
+    .unwrap();
+    assert!(!legacy_skill.representative);
+    assert!(legacy_skill.companion_skills.is_empty());
+    assert!(legacy_skill.default_room.is_none());
+
+    // 2. Round-trip populated unified workflow & AI Office wire types.
+    let ts: DateTime<Utc> = DateTime::from_timestamp(1_796_043_523, 0).unwrap();
+    let parent_sid = Uuid::now_v7();
+    let wf_id = Uuid::now_v7();
+
+    let snapshot = OfficeSnapshotWire {
+        rooms: vec![OfficeRoomWire {
+            id: "blog-room".into(),
+            name: "블로그 실".into(),
+            description: "블로그 작성과 편집".into(),
+            avatar_key: "blog".into(),
+            skill_ids: vec!["naver-blog".into(), "tistory-blog".into()],
+            is_default: true,
+            status: OfficeRoomStatus::Working,
+            status_bubble: "초안 작성 중".into(),
+            pending_review_count: 1,
+            active_task_count: 2,
+        }],
+        tasks: vec![OfficeTaskWire {
+            id: "task-1".into(),
+            room_id: "blog-room".into(),
+            title: "신제품 리뷰 초안".into(),
+            status: OfficeTaskStatus::AwaitingReview,
+            workflow_id: Some(wf_id),
+            session_id: Some(parent_sid),
+            artifact_ids: vec!["draft-1.md".into()],
+            summary: "검토 대기 중".into(),
+            subtasks: vec![OfficeSubtaskWire {
+                id: "sub-1".into(),
+                task_id: "task-1".into(),
+                title: "사진 캡션 확인".into(),
+                assignee: "image-inspector".into(),
+                done: false,
+                created_at: ts,
+                updated_at: ts,
+            }],
+            created_at: ts,
+            updated_at: ts,
+        }],
+        feed: vec![OfficeFeedItemWire {
+            id: "feed-1".into(),
+            room_id: "blog-room".into(),
+            room_name: "블로그 실".into(),
+            actor: "blog-writer".into(),
+            message: "초안 저장 완료".into(),
+            level: "info".into(),
+            at: ts,
+        }],
+        schedules: vec![OfficeScheduleWire {
+            id: "sched-1".into(),
+            room_id: "blog-room".into(),
+            name: "주간 트렌드 초안".into(),
+            prompt: "이번 주 기술 트렌드 블로그 초안 작성".into(),
+            representative_skill: Some("naver-blog".into()),
+            cron_expr: "0 9 * * 1".into(),
+            enabled: true,
+            last_run_at: None,
+            next_run_at: Some(ts),
+            last_status: Some("scheduled".into()),
+            last_task_id: Some("task-1".into()),
+        }],
+        total_pending_review: 1,
+    };
+
+    let q_json = serde_json::to_value(&Query::OfficeState).unwrap();
+    assert_eq!(serde_json::from_value::<Query>(q_json).unwrap(), Query::OfficeState);
+
+    let qr = QueryResult::OfficeState { snapshot: snapshot.clone() };
+    let qr_json = serde_json::to_value(&qr).unwrap();
+    assert_eq!(serde_json::from_value::<QueryResult>(qr_json).unwrap(), qr);
+
+    let cmds = vec![
+        Command::SaveOfficeRoom {
+            room_id: Some("custom-room".into()),
+            name: "리서치 실".into(),
+            description: "자료 조사".into(),
+            avatar_key: "research".into(),
+            skill_ids: vec!["browser-operator".into()],
+        },
+        Command::DeleteOfficeRoom { room_id: "custom-room".into() },
+        Command::CreateOfficeTask { room_id: "blog-room".into(), title: "새 글".into(), summary: "요약".into() },
+        Command::UpdateOfficeTaskStatus { task_id: "task-1".into(), status: OfficeTaskStatus::Done },
+        Command::AddOfficeSubtask { task_id: "task-1".into(), title: "최종 검수".into(), assignee: "owner".into() },
+        Command::ToggleOfficeSubtask { task_id: "task-1".into(), subtask_id: "sub-1".into(), done: true },
+        Command::DeleteOfficeSubtask { task_id: "task-1".into(), subtask_id: "sub-1".into() },
+        Command::SaveOfficeSchedule {
+            schedule_id: None,
+            room_id: "blog-room".into(),
+            name: "매일 오전 브리핑".into(),
+            prompt: "브리핑 작성".into(),
+            representative_skill: Some("naver-blog".into()),
+            cron_expr: "30 8 * * 1-5".into(),
+            enabled: true,
+        },
+        Command::DeleteOfficeSchedule { schedule_id: "sched-1".into() },
+        Command::RunOfficeScheduleNow { schedule_id: "sched-1".into() },
+    ];
+    for cmd in cmds {
+        let v = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(serde_json::from_value::<Command>(v).unwrap(), cmd);
+    }
+
+    let rich_spec = WorkflowSpec {
+        name: "blog-pipeline".into(),
+        workspace: "/tmp/ws".into(),
+        steps: vec![StepSpec {
+            id: "draft".into(),
+            prompt: "write".into(),
+            depends_on: vec![],
+            isolate: false,
+            timeout_secs: None,
+            role_id: Some("blog-writer".into()),
+            profile_id: None,
+            model: None,
+            agent: None,
+        }],
+        max_parallel: 2,
+        budget_usd: Some(1.5),
+        model: None,
+        agent: AgentKind::Claude,
+        parent_session_id: Some(parent_sid),
+        batch_approved: true,
+        office_room_id: Some("blog-room".into()),
+        office_task_id: Some("task-1".into()),
+    };
+    let events = vec![
+        EventBody::SessionCreated {
+            agent: AgentKind::Claude,
+            model: None,
+            workspace: "/tmp/ws".into(),
+            parent_session_id: Some(parent_sid),
+            hidden_from_sidebar: true,
+            office_room_id: Some("blog-room".into()),
+        },
+        EventBody::WorkflowStarted {
+            spec: rich_spec,
+            parent_session_id: Some(parent_sid),
+            batch_approved: true,
+            office_room_id: Some("blog-room".into()),
+            office_task_id: Some("task-1".into()),
+        },
+        EventBody::WorkflowStepChanged {
+            step_id: "draft".into(),
+            state: StepState::Done,
+            role_id: Some("blog-writer".into()),
+            step_title: Some("초안 작성".into()),
+            summary: Some("본문 3단락 생성".into()),
+            artifact_ids: vec!["draft-1.md".into()],
+        },
+        EventBody::WorkflowFinished {
+            ok: true,
+            reason: None,
+            summary: Some("검토 준비 완료".into()),
+            awaiting_review: true,
+        },
+        EventBody::WorkflowPlanProposed {
+            plan_id: "plan-2".into(),
+            title: "블로그 작성".into(),
+            steps: vec![],
+            requires_confirmation: true,
+            batch_approval_notice: Some(
+                "중간 브라우저·초안 도구는 일괄 승인되며 발행·로그인은 별도 승인합니다.".into(),
+            ),
+            representative_skill: Some("naver-blog".into()),
+        },
+        EventBody::OfficeStateUpdated { snapshot },
+    ];
+    for ev in events {
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(serde_json::from_value::<EventBody>(v).unwrap(), ev);
+    }
+
+    let rich_skill = SkillInfo {
+        id: "naver-blog".into(),
+        version: "2.0.0".into(),
+        builtin: true,
+        description: "Naver".into(),
+        allowed_tools: vec!["mcp__pao__blog_draft_save".into()],
+        representative: true,
+        companion_skills: vec!["blog-pm".into(), "blog-writer".into()],
+        default_room: Some("blog-room".into()),
+    };
+    let sk_json = serde_json::to_value(&rich_skill).unwrap();
+    assert_eq!(serde_json::from_value::<SkillInfo>(sk_json).unwrap(), rich_skill);
 }

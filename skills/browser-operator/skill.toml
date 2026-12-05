@@ -6,6 +6,9 @@ agents = ["claude"]
 platforms = ["macos", "ios", "android"]
 allowed_tools = ["mcp__pao__browser_*", "mcp__pao__skill_load"]
 depends_on = []
+representative = true
+default_room = "browser-room"
+companion_skills = ["image-inspector"]
 on_failure = "stop_and_report"
 verify = [
   "http/https URL만 이동(browser_goto)하고 file/javascript/chrome/data 스킴 금지",

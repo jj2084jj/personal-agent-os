@@ -38,6 +38,10 @@ fn spec(ws: &Path, steps: Vec<StepSpec>) -> WorkflowSpec {
         budget_usd: None,
         model: None,
         agent: AgentKind::Mock,
+        parent_session_id: None,
+        batch_approved: false,
+        office_room_id: None,
+        office_task_id: None,
     }
 }
 
@@ -58,7 +62,7 @@ async fn finish_wf(h: &mut Harness, wf: WorkflowId) -> (bool, Vec<(String, StepS
                 continue;
             }
             match e.body {
-                EventBody::WorkflowStepChanged { step_id, state } => steps.push((step_id, state)),
+                EventBody::WorkflowStepChanged { step_id, state, .. } => steps.push((step_id, state)),
                 EventBody::WorkflowFinished { ok, .. } => return ok,
                 _ => {}
             }
@@ -202,7 +206,9 @@ async fn ai_proposed_workflow_is_validated_and_needs_approval() {
     assert_eq!(r.risk, Risk::Medium);
     h.engine.approve_once(&r).await;
     let started = loop {
-        if let HostMsg::Event(Event { body: EventBody::WorkflowStarted { spec }, .. }) = h.live.recv().await.unwrap() {
+        if let HostMsg::Event(Event { body: EventBody::WorkflowStarted { spec, .. }, .. }) =
+            h.live.recv().await.unwrap()
+        {
             break spec;
         }
     };

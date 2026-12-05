@@ -6,6 +6,7 @@ agents = ["claude"]
 platforms = ["macos", "ios", "android"]
 allowed_tools = ["Read", "mcp__pao__skill_load"]
 depends_on = []
+default_room = "blog-room"
 on_failure = "stop_and_report"
 verify = [
   "Brief에 허가된 원출처와 지정 author_id의 AuthorRubric·예시만 읽기",

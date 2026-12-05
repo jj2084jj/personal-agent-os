@@ -6,6 +6,7 @@ agents = ["claude"]
 platforms = ["macos", "ios", "android"]
 allowed_tools = ["Read", "mcp__pao__browser_screenshot", "mcp__pao__skill_load"]
 depends_on = []
+default_room = "review-room"
 on_failure = "stop_and_report"
 verify = [
   "읽기 전용(Read, browser_screenshot)만 사용하며 클릭·입력·수정·발행 절대 금지",
