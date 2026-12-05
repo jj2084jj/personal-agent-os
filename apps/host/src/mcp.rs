@@ -112,6 +112,8 @@ fn tools(block_always_ask: bool) -> Value {
           "inputSchema": s(json!({}), &[]) },
         { "name": "browser_login", "description": "Fill a registered account's username or password into a field. The secret is typed by the host only if the page origin is allowed; you never see it.",
           "inputSchema": s(json!({ "account_id": { "type": "string" }, "field": { "enum": ["username", "password"] }, "target": { "type": "string" } }), &["account_id", "field", "target"]) },
+        { "name": "browser_dialog", "description": "Accept or dismiss the page's open JavaScript dialog (alert/confirm/prompt). Any other browser action fails while one is open. Read the dialog text in the error first; a dialog that confirms publishing cannot be accepted here.",
+          "inputSchema": s(json!({ "accept": { "type": "boolean" } }), &["accept"]) },
         { "name": "browser_handoff", "description": "Give the browser to the user for a step only they can do (login without a registered account, CAPTCHA, 2FA). Explain what they should do.",
           "inputSchema": s(json!({ "reason": { "type": "string" } }), &["reason"]) },
         { "name": "browser_resume", "description": "Take the browser back after the user confirms they finished.",
@@ -266,6 +268,22 @@ impl Server {
             "blog_draft_save" => return self.call_blog_draft_save(args),
             "blog_draft_read" => return self.call_blog_draft_read(args),
             "blog_publish" => return self.call_blog_publish(args),
+            "browser_dialog" => {
+                let accept = args.get("accept").and_then(Value::as_bool).ok_or("missing argument: accept")?;
+                // Accepting a "publish?" confirm would publish without the owner's approval (D-030).
+                if accept {
+                    let message = self.browser.run(Action::DialogMessage).await?;
+                    if message.is_empty() {
+                        return Err("the dialog text can't be read, so it can't be accepted safely; dismiss it (accept=false) or hand the browser to the user".into());
+                    }
+                    if pao_core::is_publish_text(&message) {
+                        return Err(format!(
+                            "this dialog confirms publishing ({message}); dismiss it and publish with blog_publish, which needs the owner's approval"
+                        ));
+                    }
+                }
+                Action::Dialog { accept }
+            }
             "browser_handoff" => Action::HandOff,
             "browser_resume" => Action::Resume,
             other => return Err(format!("unknown tool: {other}")),
@@ -734,6 +752,7 @@ mod blog_tool_tests {
         assert!(!names.contains(&"blog_publish"));
         assert!(names.contains(&"browser_login"));
         assert!(names.contains(&"browser_snapshot"));
+        assert!(names.contains(&"browser_dialog"));
         assert!(names.contains(&"blog_draft_save"));
 
         let mut blocked_srv = test_server_with(&dir, Some("owner"), true);

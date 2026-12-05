@@ -70,3 +70,36 @@ async fn live_view_reports_idle_without_agent_space() {
     assert_eq!(got, Some(LiveFrame::Idle));
     job.abort();
 }
+
+/// A `confirm()` blocks every action; the error names it, the text survives into the
+/// next round, and browser_dialog clears it.
+#[tokio::test]
+#[ignore]
+async fn open_dialog_is_reported_and_can_be_accepted() {
+    const NAME: &str = "pao dialog probe";
+    let mut b = pao_browser::Browser::new(ego(), NAME.into());
+    b.run(pao_browser::Action::Goto { url: "https://example.com".into() }).await.unwrap();
+    // A button that asks before going on, like a draft-restore prompt.
+    let add_button = format!(
+        r#"const e = (await listTaskSpaces()).find((s) => s.name === {NAME:?});
+const page = (await (await taskSpace(e.id)).pages())[0];
+await page.evaluate(() => {{
+  const b = document.createElement("button");
+  b.id = "ask"; b.textContent = "ask";
+  b.style.cssText = "position:fixed;top:0;left:0;width:200px;height:80px;z-index:2147483647";
+  b.onclick = () => {{ document.title = confirm("저장된 글이 있습니다. 이어서 작성하시겠습니까?") ? "yes" : "no"; }};
+  document.body.prepend(b);
+}});"#
+    );
+    assert!(std::process::Command::new(ego()).args(["nodejs", "-e", &add_button]).status().unwrap().success());
+
+    let err = b.run(pao_browser::Action::Click { target: "#ask".into() }).await.unwrap_err();
+    println!("click error: {err}");
+    assert!(err.contains("browser_dialog"), "{err}");
+    let msg = b.run(pao_browser::Action::DialogMessage).await.unwrap();
+    assert!(msg.contains("저장된 글이 있습니다"), "{msg}");
+    assert_eq!(b.run(pao_browser::Action::Dialog { accept: true }).await.unwrap(), "dialog accepted");
+    let out = b.run(pao_browser::Action::Snapshot { full_page: false }).await.unwrap();
+    assert!(out.contains("\"yes\""), "confirm returned true: {out}");
+    b.run(pao_browser::Action::Finish).await.unwrap();
+}

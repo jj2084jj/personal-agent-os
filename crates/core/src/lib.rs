@@ -95,11 +95,17 @@ pub fn looks_like_publish_action(tool: &str, input: &Value) -> bool {
     if !matches!(tool, "mcp__pao__browser_click" | "mcp__pao__browser_press") {
         return false;
     }
+    ["target", "label", "text", "selector"]
+        .iter()
+        .filter_map(|k| input.get(*k).and_then(Value::as_str))
+        .any(is_publish_text)
+}
+
+/// Whether UI text (a button label, a confirm dialog) reads like a publish step.
+pub fn is_publish_text(text: &str) -> bool {
     const PUBLISH_CUES: &[&str] = &["publish", "발행", "게시", "공개하기", "submit-publish", "submit_publish"];
-    ["target", "label", "text", "selector"].iter().filter_map(|k| input.get(*k).and_then(Value::as_str)).any(|val| {
-        let lower = val.to_lowercase();
-        PUBLISH_CUES.iter().any(|cue| lower.contains(cue))
-    })
+    let lower = text.to_lowercase();
+    PUBLISH_CUES.iter().any(|cue| lower.contains(cue))
 }
 
 // ponytail: substring match on the serialized input. Stops accidents and naive
@@ -603,6 +609,13 @@ mod tests {
             Decision::Deny(_)
         ));
         assert!(matches!(evaluate("Bash", &json!({"command": "cat ~/.pao/token"}), &dev_ctx), Decision::Deny(_)));
+    }
+
+    #[test]
+    fn publish_text_detects_publish_confirm_dialogs() {
+        assert!(is_publish_text("글을 발행하시겠습니까?"));
+        assert!(is_publish_text("Publish this post?"));
+        assert!(!is_publish_text("저장된 글이 있습니다. 이어서 작성하시겠습니까?"));
     }
 
     #[test]
