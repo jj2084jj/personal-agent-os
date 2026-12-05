@@ -1574,8 +1574,9 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
         other => panic!("expected OfficeState after ToggleOfficeSubtask, got {other:?}"),
     }
 
-    // 3. Manage device MUST STILL be rejected on all Owner-only security boundaries,
-    //    including Office Schedules (`SaveOfficeSchedule`, `DeleteOfficeSchedule`, `RunOfficeScheduleNow`) (`F-01`).
+    // 3. Manage device MUST STILL be rejected on schedule creation/deletion (Owner-only, F-01),
+    //    while being allowed to trigger `RunOfficeScheduleNow` on an Owner-registered schedule
+    //    (with single-concurrency guard and immediate revocation when switched to Off).
     let save_sched = dev_a
         .cmd(Command::SaveOfficeSchedule {
             schedule_id: None,
@@ -1596,10 +1597,27 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
         matches!(del_sched, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
         "Manage device must be denied DeleteOfficeSchedule (Owner-only, F-01): {del_sched:?}"
     );
-    let run_sched = dev_a.cmd(Command::RunOfficeScheduleNow { schedule_id: "sched-any".into() }).await;
+
+    // Owner registers a schedule, then Manage device triggers RunOfficeScheduleNow on it.
+    let owner_save_sched = owner
+        .cmd(Command::SaveOfficeSchedule {
+            schedule_id: Some("owner-sched-1".into()),
+            room_id: custom_room_id.clone(),
+            name: "소유자 등록 정기 초안".into(),
+            prompt: "블로그 초안을 준비해줘".into(),
+            representative_skill: Some("naver-blog".into()),
+            cron_expr: "0 9 * * 1".into(),
+            enabled: true,
+        })
+        .await;
     assert!(
-        matches!(run_sched, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
-        "Manage device must be denied RunOfficeScheduleNow (Owner-only, F-01): {run_sched:?}"
+        matches!(owner_save_sched, Outcome::Ok { .. }),
+        "Owner SaveOfficeSchedule must succeed: {owner_save_sched:?}"
+    );
+    let run_sched = dev_a.cmd(Command::RunOfficeScheduleNow { schedule_id: "owner-sched-1".into() }).await;
+    assert!(
+        !matches!(run_sched, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
+        "Manage device must be authorized to run Owner-registered schedule: {run_sched:?}"
     );
 
     let estop = dev_a.cmd(Command::EmergencyStop).await;
@@ -1674,6 +1692,11 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
     assert!(
         matches!(revoked_cmd, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
         "immediately after revocation to Off, SaveOfficeRoom must return Unauthorized without disconnect: {revoked_cmd:?}"
+    );
+    let revoked_run_sched = dev_a.cmd(Command::RunOfficeScheduleNow { schedule_id: "owner-sched-1".into() }).await;
+    assert!(
+        matches!(revoked_run_sched, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
+        "immediately after revocation to Off, RunOfficeScheduleNow must return Unauthorized without disconnect: {revoked_run_sched:?}"
     );
 
     // Confirm live OfficeStateUpdated broadcasts also stop immediately on the same connection.

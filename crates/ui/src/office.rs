@@ -1848,7 +1848,7 @@ impl ChatApp {
                 .text_color(t.text_secondary)
                 .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
                 .child(div().flex_1().min_w_0().child(
-                    "정기 업무 생성·편집·즉시 실행은 보안을 위해 Mac 소유자 기기에서만 사용할 수 있습니다. 이 기기에서는 목록과 실행 이력을 읽기 전용으로 확인할 수 있습니다.",
+                    "정기 업무 등록·편집·삭제는 보안을 위해 Mac 소유자 전용입니다. 등록된 정기 업무는 아래 '지금 실행'으로 바로 실행할 수 있습니다.",
                 ))
         });
 
@@ -1907,7 +1907,7 @@ impl ChatApp {
                 snap.office
                     .schedules
                     .iter()
-                    .map(|sched| self.office_schedule_card(compact, can_edit_schedules, snap, sched, cx)),
+                    .map(|sched| self.office_schedule_card(compact, can_edit_schedules, can_manage, snap, sched, cx)),
             );
 
         div()
@@ -2049,7 +2049,8 @@ impl ChatApp {
     fn office_schedule_card(
         &self,
         compact: bool,
-        can_manage: bool,
+        can_edit: bool,
+        can_run: bool,
         snap: &AppSnapshot,
         sched: &OfficeScheduleWire,
         cx: &mut Context<Self>,
@@ -2161,110 +2162,118 @@ impl ChatApp {
                     .child(format!("최근 실행: {}", format_schedule_time(sched.last_run_at)))
                     .when_some(sched.last_status.clone(), |row, st| row.child(format!("최근 결과: {st}"))),
             )
-            .when(can_manage, |col| {
+            .when(can_edit || can_run, |col| {
                 col.child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(self.chip(
-                            compact,
-                            format!("office-sched-toggle-{}", sched.id),
-                            if sched.enabled { "일시정지" } else { "활성화" },
-                            sched.enabled,
-                            cx,
-                            move |this, _, cx| {
-                                this.dispatch_office_intent(
-                                    AppIntent::SaveOfficeSchedule {
-                                        schedule_id: Some(sched_toggle.id.clone()),
-                                        room_id: sched_toggle.room_id.clone(),
-                                        name: sched_toggle.name.clone(),
-                                        prompt: sched_toggle.prompt.clone(),
-                                        representative_skill: sched_toggle.representative_skill.clone(),
-                                        cron_expr: sched_toggle.cron_expr.clone(),
-                                        enabled: !sched_toggle.enabled,
-                                    },
-                                    Some(if sched_toggle.enabled {
-                                        "정기 업무를 일시정지했습니다"
-                                    } else {
-                                        "정기 업무를 활성화했습니다"
-                                    }),
-                                    cx,
-                                );
-                            },
-                        ))
-                        .child(self.office_icon_btn(
-                            compact,
-                            format!("office-sched-run-{}", sched.id),
-                            LucideIcon::Play,
-                            "지금 실행",
-                            false,
-                            cx,
-                            move |this, _, cx| {
-                                this.dispatch_office_intent(
-                                    AppIntent::RunOfficeScheduleNow { schedule_id: sched_run_id.clone() },
-                                    Some("정기 업무 즉시 실행을 요청했습니다"),
-                                    cx,
-                                );
-                            },
-                        ))
-                        .child(self.office_icon_btn(
-                            compact,
-                            format!("office-sched-edit-{}", sched.id),
-                            LucideIcon::Edit3,
-                            "편집",
-                            false,
-                            cx,
-                            move |this, window, cx| this.open_edit_schedule_editor(&sched_edit, window, cx),
-                        ))
-                        .child(if confirming_del {
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(self.office_icon_btn(
+                        .when(can_edit, |row| {
+                            row.child(self.chip(
+                                compact,
+                                format!("office-sched-toggle-{}", sched.id),
+                                if sched.enabled { "일시정지" } else { "활성화" },
+                                sched.enabled,
+                                cx,
+                                move |this, _, cx| {
+                                    this.dispatch_office_intent(
+                                        AppIntent::SaveOfficeSchedule {
+                                            schedule_id: Some(sched_toggle.id.clone()),
+                                            room_id: sched_toggle.room_id.clone(),
+                                            name: sched_toggle.name.clone(),
+                                            prompt: sched_toggle.prompt.clone(),
+                                            representative_skill: sched_toggle.representative_skill.clone(),
+                                            cron_expr: sched_toggle.cron_expr.clone(),
+                                            enabled: !sched_toggle.enabled,
+                                        },
+                                        Some(if sched_toggle.enabled {
+                                            "정기 업무를 일시정지했습니다"
+                                        } else {
+                                            "정기 업무를 활성화했습니다"
+                                        }),
+                                        cx,
+                                    );
+                                },
+                            ))
+                        })
+                        .when(can_run, |row| {
+                            row.child(self.office_icon_btn(
+                                compact,
+                                format!("office-sched-run-{}", sched.id),
+                                LucideIcon::Play,
+                                "지금 실행",
+                                false,
+                                cx,
+                                move |this, _, cx| {
+                                    this.dispatch_office_intent(
+                                        AppIntent::RunOfficeScheduleNow { schedule_id: sched_run_id.clone() },
+                                        Some("정기 업무 즉시 실행을 요청했습니다"),
+                                        cx,
+                                    );
+                                },
+                            ))
+                        })
+                        .when(can_edit, |row| {
+                            row.child(self.office_icon_btn(
+                                compact,
+                                format!("office-sched-edit-{}", sched.id),
+                                LucideIcon::Edit3,
+                                "편집",
+                                false,
+                                cx,
+                                move |this, window, cx| this.open_edit_schedule_editor(&sched_edit, window, cx),
+                            ))
+                            .child(if confirming_del {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(self.office_icon_btn(
+                                        compact,
+                                        format!("office-sched-del-ok-{sched_del_id}"),
+                                        LucideIcon::Trash2,
+                                        "정말 삭제",
+                                        true,
+                                        cx,
+                                        move |this, _, cx| {
+                                            this.pending_confirm = None;
+                                            this.dispatch_office_intent(
+                                                AppIntent::DeleteOfficeSchedule {
+                                                    schedule_id: sched_del_confirm.clone(),
+                                                },
+                                                Some("정기 업무를 삭제했습니다"),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(self.btn_secondary(
+                                        compact,
+                                        format!("office-sched-del-cancel-{sched_del_id}"),
+                                        "취소",
+                                        cx,
+                                        |this, _, cx| {
+                                            this.pending_confirm = None;
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                self.office_icon_btn(
                                     compact,
-                                    format!("office-sched-del-ok-{sched_del_id}"),
+                                    format!("office-sched-del-{sched_del_id}"),
                                     LucideIcon::Trash2,
-                                    "정말 삭제",
+                                    "삭제",
                                     true,
                                     cx,
                                     move |this, _, cx| {
-                                        this.pending_confirm = None;
-                                        this.dispatch_office_intent(
-                                            AppIntent::DeleteOfficeSchedule { schedule_id: sched_del_confirm.clone() },
-                                            Some("정기 업무를 삭제했습니다"),
-                                            cx,
-                                        );
-                                    },
-                                ))
-                                .child(self.btn_secondary(
-                                    compact,
-                                    format!("office-sched-del-cancel-{sched_del_id}"),
-                                    "취소",
-                                    cx,
-                                    |this, _, cx| {
-                                        this.pending_confirm = None;
+                                        this.pending_confirm =
+                                            Some(ConfirmAction::DeleteOfficeSchedule(sched_del_id.clone()));
                                         cx.notify();
                                     },
-                                ))
+                                )
                                 .into_any_element()
-                        } else {
-                            self.office_icon_btn(
-                                compact,
-                                format!("office-sched-del-{sched_del_id}"),
-                                LucideIcon::Trash2,
-                                "삭제",
-                                true,
-                                cx,
-                                move |this, _, cx| {
-                                    this.pending_confirm =
-                                        Some(ConfirmAction::DeleteOfficeSchedule(sched_del_id.clone()));
-                                    cx.notify();
-                                },
-                            )
-                            .into_any_element()
+                            })
                         }),
                 )
             })

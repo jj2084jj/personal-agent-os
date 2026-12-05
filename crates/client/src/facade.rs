@@ -1652,7 +1652,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::RunOfficeScheduleNow { schedule_id } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id })?;
                 Ok(DispatchAck::CommandSent(id))
             }
@@ -4240,10 +4240,10 @@ mod tests {
             app.dispatch(AppIntent::DeleteOfficeSchedule { schedule_id: "sched-1".into() }),
             Err(FacadeError::OwnerOnlyForbidden)
         );
-        assert_eq!(
+        assert!(matches!(
             app.dispatch(AppIntent::RunOfficeScheduleNow { schedule_id: "sched-1".into() }),
-            Err(FacadeError::OwnerOnlyForbidden)
-        );
+            Ok(DispatchAck::CommandSent(_))
+        ));
         assert_eq!(
             app.dispatch(AppIntent::SetDeviceOfficeAccess { id: "dev-2".into(), access: OfficeAccessLevel::Off }),
             Err(FacadeError::OwnerOnlyForbidden)

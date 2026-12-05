@@ -247,15 +247,10 @@ async fn dispatch_command(
                 message: "only the Mac owner can update routing preferences".into(),
             };
         }
-        (
-            OwnershipScope::Device { .. },
-            Command::SaveOfficeSchedule { .. }
-            | Command::DeleteOfficeSchedule { .. }
-            | Command::RunOfficeScheduleNow { .. },
-        ) => {
+        (OwnershipScope::Device { .. }, Command::SaveOfficeSchedule { .. } | Command::DeleteOfficeSchedule { .. }) => {
             return Outcome::Err {
                 code: ErrorCode::Unauthorized,
-                message: "only the Mac owner can manage or run scheduled AI Office workflows".into(),
+                message: "only the Mac owner can create, edit, or delete scheduled AI Office workflows".into(),
             };
         }
         (
@@ -266,7 +261,8 @@ async fn dispatch_command(
             | Command::UpdateOfficeTaskStatus { .. }
             | Command::AddOfficeSubtask { .. }
             | Command::ToggleOfficeSubtask { .. }
-            | Command::DeleteOfficeSubtask { .. }),
+            | Command::DeleteOfficeSubtask { .. }
+            | Command::RunOfficeScheduleNow { .. }),
         ) => {
             if !device_office_access(&gateway.data_dir, role).can_manage() {
                 return Outcome::Err {

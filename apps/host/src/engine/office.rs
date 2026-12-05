@@ -126,17 +126,13 @@ impl Engine {
     }
 
     pub(super) fn handle_office_command(&mut self, cmd: Command, scope: &OwnershipScope) -> Res {
-        let is_schedule_cmd = matches!(
-            cmd,
-            Command::SaveOfficeSchedule { .. }
-                | Command::DeleteOfficeSchedule { .. }
-                | Command::RunOfficeScheduleNow { .. }
-        );
-        if is_schedule_cmd {
+        let is_schedule_edit_cmd =
+            matches!(cmd, Command::SaveOfficeSchedule { .. } | Command::DeleteOfficeSchedule { .. });
+        if is_schedule_edit_cmd {
             if !matches!(scope, OwnershipScope::Owner) {
                 return Err(err(
                     ErrorCode::Unauthorized,
-                    "only the Mac owner can manage or run scheduled AI Office workflows",
+                    "only the Mac owner can create, edit, or delete scheduled AI Office workflows",
                 ));
             }
         } else {
@@ -350,6 +346,22 @@ impl Engine {
                         format!("office schedule `{}` is already running", sched.id),
                     ));
                 }
+                // Remote Manage devices are capped to 1 active scheduled workflow at a time to prevent cost fan-out.
+                if matches!(scope, OwnershipScope::Device { .. })
+                    && self.workflows.values().any(|run| !run.finished && run.scheduled_by.is_some())
+                {
+                    return Err(err(
+                        ErrorCode::InvalidState,
+                        "another scheduled AI Office workflow is already running",
+                    ));
+                }
+                let _ = self.store.append_office_feed(
+                    &sched.room_id,
+                    "",
+                    actor,
+                    &format!("정기 작업 즉시 실행: {}", sched.name),
+                    "info",
+                );
                 self.trigger_office_schedule(sched)
             }
             _ => unreachable!("non-office command routed to handle_office_command"),
