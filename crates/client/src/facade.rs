@@ -12,7 +12,7 @@
 
 use crate::{ClientEvent, Connection, Item, Session, State, TurnMetrics, WorkflowView};
 use pao_protocol::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -37,12 +37,65 @@ impl CommandTransport for Connection {
 pub enum AppSection {
     Home,
     Chat,
+    Office,
     Approvals,
     BrowserView,
     Artifacts,
     Workflows,
     Admin,
     Settings,
+}
+
+/// Active sub-tab inside the AI Office section (`UX-07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfficeTab {
+    #[default]
+    Office,
+    WorkStatus,
+    Schedules,
+}
+
+impl OfficeTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Office => "사무실",
+            Self::WorkStatus => "업무 현황",
+            Self::Schedules => "정기 업무",
+        }
+    }
+}
+
+/// Task status filter for AI Office work status lists (`UX-07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfficeTaskFilter {
+    InProgress,
+    AwaitingReview,
+    OnHold,
+    Done,
+    #[default]
+    All,
+}
+
+impl OfficeTaskFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "전체",
+            Self::InProgress => "진행 중",
+            Self::AwaitingReview => "검토 필요",
+            Self::OnHold => "보류",
+            Self::Done => "완료",
+        }
+    }
+
+    pub fn matches(self, status: OfficeTaskStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::InProgress => status == OfficeTaskStatus::InProgress,
+            Self::AwaitingReview => status == OfficeTaskStatus::AwaitingReview,
+            Self::OnHold => status == OfficeTaskStatus::OnHold,
+            Self::Done => status == OfficeTaskStatus::Done,
+        }
+    }
 }
 
 /// User-selected visual appearance preference (`Personal Settings`).
@@ -503,6 +556,71 @@ pub enum AppIntent {
         session_id: SessionId,
         step: usize,
     },
+    /// Refreshes the live AI Office snapshot (`UX-07`).
+    RefreshOffice,
+    SelectOfficeTab(OfficeTab),
+    SelectOfficeRoom(Option<String>),
+    SetOfficeTaskFilter(OfficeTaskFilter),
+    /// Toggles collapse state of a unified workflow progress card inside chat (`ORCH-12`).
+    ToggleWorkflowCardCollapsed(WorkflowId),
+    /// Owner only: creates or updates an AI Office room (`UX-07`).
+    SaveOfficeRoom {
+        room_id: Option<String>,
+        name: String,
+        description: String,
+        avatar_key: String,
+        skill_ids: Vec<String>,
+    },
+    /// Owner only: deletes a custom AI Office room (`UX-07`).
+    DeleteOfficeRoom {
+        room_id: String,
+    },
+    /// Owner only: creates an AI Office task card (`UX-07`).
+    CreateOfficeTask {
+        room_id: String,
+        title: String,
+        summary: String,
+    },
+    /// Owner only: updates an AI Office task status (`UX-07`).
+    UpdateOfficeTaskStatus {
+        task_id: String,
+        status: OfficeTaskStatus,
+    },
+    /// Owner only: appends a subtask checklist item to an Office task (`UX-07`).
+    AddOfficeSubtask {
+        task_id: String,
+        title: String,
+        assignee: String,
+    },
+    /// Owner only: toggles completion of an Office subtask (`UX-07`).
+    ToggleOfficeSubtask {
+        task_id: String,
+        subtask_id: String,
+        done: bool,
+    },
+    /// Owner only: removes an Office subtask (`UX-07`).
+    DeleteOfficeSubtask {
+        task_id: String,
+        subtask_id: String,
+    },
+    /// Owner only: creates or updates a recurring AI Office schedule (`UX-07`).
+    SaveOfficeSchedule {
+        schedule_id: Option<String>,
+        room_id: String,
+        name: String,
+        prompt: String,
+        representative_skill: Option<String>,
+        cron_expr: String,
+        enabled: bool,
+    },
+    /// Owner only: deletes an AI Office schedule (`UX-07`).
+    DeleteOfficeSchedule {
+        schedule_id: String,
+    },
+    /// Owner only: immediately triggers an AI Office schedule run (`UX-07`).
+    RunOfficeScheduleNow {
+        schedule_id: String,
+    },
 }
 
 /// Admin data slices refreshed through the facade.
@@ -540,6 +658,7 @@ pub enum FacadeError {
     NoRunningTask,
     SecretInFavoriteForbidden,
     FavoriteNotFound,
+    OwnerOnlyForbidden,
 }
 
 impl fmt::Display for FacadeError {
@@ -553,6 +672,7 @@ impl fmt::Display for FacadeError {
             Self::NoRunningTask => write!(f, "active session has no running task to cancel"),
             Self::SecretInFavoriteForbidden => write!(f, "secrets or credentials cannot be saved in prompt favorites"),
             Self::FavoriteNotFound => write!(f, "prompt favorite was not found"),
+            Self::OwnerOnlyForbidden => write!(f, "this action requires host owner permission"),
         }
     }
 }
@@ -593,6 +713,36 @@ impl From<&Session> for SessionSummaryVm {
     }
 }
 
+/// Per-step progress row inside a single-chat unified workflow card (`ORCH-12`, `ORCH-13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowStepProgressVm {
+    pub step_id: String,
+    pub role_id: Option<String>,
+    pub title: String,
+    pub state_label: String,
+    pub is_running: bool,
+    pub is_done: bool,
+    pub is_failed: bool,
+    pub summary: Option<String>,
+    pub artifact_ids: Vec<String>,
+}
+
+/// Collapsible single-chat workflow progress card attached to a parent session (`ORCH-12`, `ORCH-13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnifiedWorkflowCardVm {
+    pub workflow_id: WorkflowId,
+    pub name: String,
+    pub batch_approved: bool,
+    pub office_room_id: Option<String>,
+    pub collapsed: bool,
+    pub finished: bool,
+    pub awaiting_review: bool,
+    pub completed_steps: usize,
+    pub total_steps: usize,
+    pub summary: Option<String>,
+    pub steps: Vec<WorkflowStepProgressVm>,
+}
+
 /// Active session detail projection consumed by chat views.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveSessionVm {
@@ -611,7 +761,12 @@ pub struct ActiveSessionVm {
     pub assistant_routes: HashMap<usize, RouteAttributionWire>,
     /// Per-message latency and token metrics indexed by absolute `items` index.
     pub assistant_metrics: HashMap<usize, TurnMetrics>,
+    /// Live unified workflow progress cards whose `parent_session_id` matches this session (`ORCH-12`).
+    pub unified_workflows: Vec<UnifiedWorkflowCardVm>,
 }
+
+/// Alias for [`ActiveSessionVm`] used in chat detail views.
+pub type SessionDetailVm = ActiveSessionVm;
 
 /// Approval inbox entry decoupled from session internals.
 #[derive(Debug, Clone, PartialEq)]
@@ -702,15 +857,18 @@ pub fn is_always_ask_tool(tool: &str) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppOverviewVm {
     pub connected: bool,
+    pub is_owner: bool,
     pub status: String,
     pub sessions: Vec<SessionSummaryVm>,
     pub pending_approvals: Vec<ApprovalCardVm>,
+    pub office_pending_review_count: u32,
 }
 
 /// Immutable, framework-agnostic ViewModel snapshot rendered by any UI.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSnapshot {
     pub connected: bool,
+    pub is_owner: bool,
     pub status: String,
     pub last_error: Option<String>,
     pub section: AppSection,
@@ -720,6 +878,11 @@ pub struct AppSnapshot {
     pub uncertain_publishes: Vec<UncertainPublishVm>,
     pub media_view: MediaViewVm,
     pub workflows: Vec<WorkflowView>,
+    pub office: OfficeSnapshotWire,
+    pub office_tab: OfficeTab,
+    pub selected_office_room_id: Option<String>,
+    pub office_task_filter: OfficeTaskFilter,
+    pub office_pending_review_count: u32,
     pub user_preferences: UserPreferencesVm,
     pub prompt_favorites: Vec<PromptFavoriteVm>,
     pub session_query: String,
@@ -782,6 +945,10 @@ pub struct AppFacade<T: CommandTransport = Connection> {
     session_busy_only: bool,
     uncertain_publishes: Vec<UncertainPublishVm>,
     media_view: MediaViewVm,
+    office_tab: OfficeTab,
+    selected_office_room_id: Option<String>,
+    office_task_filter: OfficeTaskFilter,
+    collapsed_workflow_cards: HashSet<WorkflowId>,
 }
 
 impl<T: CommandTransport> AppFacade<T> {
@@ -805,6 +972,10 @@ impl<T: CommandTransport> AppFacade<T> {
             session_busy_only: false,
             uncertain_publishes: Vec::new(),
             media_view: MediaViewVm::default(),
+            office_tab: OfficeTab::default(),
+            selected_office_room_id: None,
+            office_task_filter: OfficeTaskFilter::default(),
+            collapsed_workflow_cards: HashSet::new(),
         }
     }
 
@@ -918,14 +1089,27 @@ impl<T: CommandTransport> AppFacade<T> {
 
         self.state.apply(event);
 
-        // Keep selection valid after replay or CloseSession.
+        // Clear selected office room if an office state update removed it.
+        let office_updated = matches!(
+            event,
+            ClientEvent::Host(HostMsg::QueryResult { result: QueryResult::OfficeState { .. }, .. })
+                | ClientEvent::Host(HostMsg::Event(Event { body: EventBody::OfficeStateUpdated { .. }, .. }))
+        );
+        if office_updated
+            && let Some(selected_room) = self.selected_office_room_id.as_deref()
+            && !self.state.office.rooms.iter().any(|r| r.id == selected_room)
+        {
+            self.selected_office_room_id = None;
+        }
+
+        // Keep selection valid after replay or CloseSession, excluding hidden child workflow sessions (`ORCH-12`).
         if let Some(sel) = self.selected_session
             && self.state.session(sel).is_none()
         {
-            self.selected_session = self.state.sessions.last().map(|s| s.id);
+            self.selected_session = self.state.sessions.iter().rev().find(|s| !s.hidden_from_sidebar).map(|s| s.id);
         }
         if self.selected_session.is_none() {
-            self.selected_session = self.state.sessions.last().map(|s| s.id);
+            self.selected_session = self.state.sessions.iter().rev().find(|s| !s.hidden_from_sidebar).map(|s| s.id);
         }
     }
 
@@ -950,6 +1134,13 @@ impl<T: CommandTransport> AppFacade<T> {
         match intent {
             AppIntent::SelectSection(section) => {
                 self.section = section;
+                if section == AppSection::Office && self.state.connected && self.transport.is_some() {
+                    if self.state.admin.skills.is_none() {
+                        let _ = self.send_query(Query::Skills);
+                    }
+                    let qid = self.send_query(Query::OfficeState)?;
+                    return Ok(DispatchAck::QuerySent(qid));
+                }
                 Ok(DispatchAck::LocalStateChanged)
             }
             AppIntent::SelectSession(id) => {
@@ -1261,6 +1452,92 @@ impl<T: CommandTransport> AppFacade<T> {
                 self.visible_item_limits.insert(session_id, next);
                 Ok(DispatchAck::LocalStateChanged)
             }
+            AppIntent::RefreshOffice => Ok(DispatchAck::QuerySent(self.send_query(Query::OfficeState)?)),
+            AppIntent::SelectOfficeTab(tab) => {
+                self.office_tab = tab;
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::SelectOfficeRoom(room_id) => {
+                self.selected_office_room_id = room_id.filter(|id| !id.trim().is_empty());
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::SetOfficeTaskFilter(filter) => {
+                self.office_task_filter = filter;
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::ToggleWorkflowCardCollapsed(workflow_id) => {
+                if !self.collapsed_workflow_cards.remove(&workflow_id) {
+                    self.collapsed_workflow_cards.insert(workflow_id);
+                }
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::SaveOfficeRoom { room_id, name, description, avatar_key, skill_ids } => {
+                self.require_owner()?;
+                let id =
+                    self.send_cmd(Command::SaveOfficeRoom { room_id, name, description, avatar_key, skill_ids })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::DeleteOfficeRoom { room_id } => {
+                self.require_owner()?;
+                let id = self.send_cmd(Command::DeleteOfficeRoom { room_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::CreateOfficeTask { room_id, title, summary } => {
+                self.require_owner()?;
+                let id = self.send_cmd(Command::CreateOfficeTask { room_id, title, summary })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::UpdateOfficeTaskStatus { task_id, status } => {
+                self.require_owner()?;
+                let id = self.send_cmd(Command::UpdateOfficeTaskStatus { task_id, status })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::AddOfficeSubtask { task_id, title, assignee } => {
+                self.require_owner()?;
+                let id = self.send_cmd(Command::AddOfficeSubtask { task_id, title, assignee })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::ToggleOfficeSubtask { task_id, subtask_id, done } => {
+                self.require_owner()?;
+                let id = self.send_cmd(Command::ToggleOfficeSubtask { task_id, subtask_id, done })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::DeleteOfficeSubtask { task_id, subtask_id } => {
+                self.require_owner()?;
+                let id = self.send_cmd(Command::DeleteOfficeSubtask { task_id, subtask_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::SaveOfficeSchedule {
+                schedule_id,
+                room_id,
+                name,
+                prompt,
+                representative_skill,
+                cron_expr,
+                enabled,
+            } => {
+                self.require_owner()?;
+                let id = self.send_cmd(Command::SaveOfficeSchedule {
+                    schedule_id,
+                    room_id,
+                    name,
+                    prompt,
+                    representative_skill,
+                    cron_expr,
+                    enabled,
+                })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::DeleteOfficeSchedule { schedule_id } => {
+                self.require_owner()?;
+                let id = self.send_cmd(Command::DeleteOfficeSchedule { schedule_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::RunOfficeScheduleNow { schedule_id } => {
+                self.require_owner()?;
+                let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
         }
     }
 
@@ -1311,12 +1588,14 @@ impl<T: CommandTransport> AppFacade<T> {
         self.session_busy_only
     }
 
-    /// Sessions matching `session_query`, `session_mode_filter`, and `session_busy_only`.
+    /// Sessions matching `session_query`, `session_mode_filter`, and `session_busy_only`,
+    /// excluding child workflow sessions (`hidden_from_sidebar == true`, `ORCH-12`).
     pub fn filtered_sessions(&self) -> Vec<SessionSummaryVm> {
         let q = self.session_query.trim().to_lowercase();
         self.state
             .sessions
             .iter()
+            .filter(|s| !s.hidden_from_sidebar)
             .map(|s| self.session_summary(s))
             .filter(|s| {
                 if self.session_busy_only && !s.busy && s.pending_approvals == 0 {
@@ -1346,20 +1625,102 @@ impl<T: CommandTransport> AppFacade<T> {
     pub fn overview(&self) -> AppOverviewVm {
         AppOverviewVm {
             connected: self.state.connected,
+            is_owner: self.state.is_owner,
             status: self.state.status.clone(),
-            sessions: self.state.sessions.iter().map(|s| self.session_summary(s)).collect(),
+            sessions: self
+                .state
+                .sessions
+                .iter()
+                .filter(|s| !s.hidden_from_sidebar)
+                .map(|s| self.session_summary(s))
+                .collect(),
             pending_approvals: self
                 .state
                 .pending_approvals()
                 .into_iter()
                 .map(|(session_id, req)| ApprovalCardVm { session_id, request: req.clone() })
                 .collect(),
+            office_pending_review_count: self.office_pending_review_count(),
         }
+    }
+
+    fn project_unified_workflows(&self, parent_session_id: SessionId) -> Vec<UnifiedWorkflowCardVm> {
+        self.state
+            .workflows
+            .iter()
+            .filter(|wf| wf.parent_session_id == Some(parent_session_id))
+            .map(|wf| {
+                let mut completed_steps = 0usize;
+                let steps = wf
+                    .steps
+                    .iter()
+                    .map(|(step_id, state)| {
+                        let meta = wf.step_meta.get(step_id);
+                        let is_running = matches!(state, StepState::Running { .. });
+                        let is_done = matches!(state, StepState::Done);
+                        let is_failed = matches!(state, StepState::Failed { .. });
+                        if is_done {
+                            completed_steps += 1;
+                        }
+                        let state_label = match state {
+                            StepState::Pending => "대기 중".to_string(),
+                            StepState::Running { .. } => "진행 중".to_string(),
+                            StepState::Done => "완료".to_string(),
+                            StepState::Failed { reason } => {
+                                let trimmed = reason.trim();
+                                if trimmed.is_empty() { "실패".to_string() } else { format!("실패: {trimmed}") }
+                            }
+                            StepState::Skipped { reason } => {
+                                let trimmed = reason.trim();
+                                if trimmed.is_empty() {
+                                    "건너뜀".to_string()
+                                } else {
+                                    format!("건너뜀: {trimmed}")
+                                }
+                            }
+                        };
+                        let title = meta
+                            .and_then(|m| m.step_title.as_deref())
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or(step_id.as_str())
+                            .to_string();
+                        WorkflowStepProgressVm {
+                            step_id: step_id.clone(),
+                            role_id: meta.and_then(|m| m.role_id.clone()),
+                            title,
+                            state_label,
+                            is_running,
+                            is_done,
+                            is_failed,
+                            summary: meta.and_then(|m| m.summary.clone()),
+                            artifact_ids: meta.map(|m| m.artifact_ids.clone()).unwrap_or_default(),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let summary =
+                    wf.summary.clone().or_else(|| wf.finished.as_ref().and_then(|(_, reason)| reason.clone()));
+                UnifiedWorkflowCardVm {
+                    workflow_id: wf.id,
+                    name: wf.name.clone(),
+                    batch_approved: wf.batch_approved,
+                    office_room_id: wf.office_room_id.clone(),
+                    collapsed: self.collapsed_workflow_cards.contains(&wf.id),
+                    finished: wf.finished.is_some(),
+                    awaiting_review: wf.awaiting_review,
+                    completed_steps,
+                    total_steps: wf.steps.len(),
+                    summary,
+                    steps,
+                }
+            })
+            .collect()
     }
 
     /// Produces an immutable ViewModel snapshot for the presentation layer.
     pub fn snapshot(&self) -> AppSnapshot {
-        let AppOverviewVm { connected, status, sessions, pending_approvals } = self.overview();
+        let AppOverviewVm { connected, is_owner, status, sessions, pending_approvals, office_pending_review_count } =
+            self.overview();
 
         let active_session = self.selected_session.and_then(|id| self.state.session(id)).map(|s| {
             let total_items = s.items.len();
@@ -1395,11 +1756,13 @@ impl<T: CommandTransport> AppFacade<T> {
                 active_activity,
                 assistant_routes: s.assistant_routes.clone(),
                 assistant_metrics: s.assistant_metrics.clone(),
+                unified_workflows: self.project_unified_workflows(s.id),
             }
         });
 
         AppSnapshot {
             connected,
+            is_owner,
             status,
             last_error: self.state.last_error.clone(),
             section: self.section,
@@ -1409,6 +1772,11 @@ impl<T: CommandTransport> AppFacade<T> {
             uncertain_publishes: self.uncertain_publishes.clone(),
             media_view: self.media_view.clone(),
             workflows: self.state.workflows.clone(),
+            office: self.state.office.clone(),
+            office_tab: self.office_tab,
+            selected_office_room_id: self.selected_office_room_id.clone(),
+            office_task_filter: self.office_task_filter,
+            office_pending_review_count,
             user_preferences: self.user_preferences.clone(),
             prompt_favorites: self.prompt_favorites(),
             session_query: self.session_query.clone(),
@@ -1526,6 +1894,50 @@ impl<T: CommandTransport> AppFacade<T> {
     /// Updates the live browser spectator read-model (e.g. from host media events or tests).
     pub fn set_media_view(&mut self, media_view: MediaViewVm) {
         self.media_view = media_view;
+    }
+
+    /// True when the connected client holds host owner privileges (`Welcome.is_owner`).
+    pub fn is_owner(&self) -> bool {
+        self.state.is_owner
+    }
+
+    /// Current live AI Office snapshot (`UX-07`).
+    pub fn office(&self) -> &OfficeSnapshotWire {
+        &self.state.office
+    }
+
+    /// Currently active AI Office sub-tab (`UX-07`).
+    pub fn office_tab(&self) -> OfficeTab {
+        self.office_tab
+    }
+
+    /// Currently selected AI Office room ID for drill-down/filtering, if any.
+    pub fn selected_office_room_id(&self) -> Option<&str> {
+        self.selected_office_room_id.as_deref()
+    }
+
+    /// Active AI Office task filter (`UX-07`).
+    pub fn office_task_filter(&self) -> OfficeTaskFilter {
+        self.office_task_filter
+    }
+
+    /// Number of AI Office tasks currently awaiting user review.
+    pub fn office_pending_review_count(&self) -> u32 {
+        let task_count =
+            self.state.office.tasks.iter().filter(|t| t.status == OfficeTaskStatus::AwaitingReview).count() as u32;
+        self.state.office.total_pending_review.max(task_count)
+    }
+
+    /// True when the unified workflow progress card for `workflow_id` is currently collapsed.
+    pub fn is_workflow_card_collapsed(&self, workflow_id: WorkflowId) -> bool {
+        self.collapsed_workflow_cards.contains(&workflow_id)
+    }
+
+    fn require_owner(&self) -> Result<(), FacadeError> {
+        if !self.state.is_owner {
+            return Err(FacadeError::OwnerOnlyForbidden);
+        }
+        Ok(())
     }
 
     fn send_cmd(&self, cmd: Command) -> Result<CommandId, FacadeError> {
@@ -2720,6 +3132,8 @@ mod tests {
             steps: vec![step.clone()],
             requires_confirmation: true,
             resolution: None,
+            batch_approval_notice: None,
+            representative_skill: None,
         }));
 
         assert!(matches!(
@@ -2743,6 +3157,8 @@ mod tests {
             steps: vec![step],
             requires_confirmation: true,
             resolution: Some(true),
+            batch_approval_notice: None,
+            representative_skill: None,
         }));
     }
 
@@ -3048,5 +3464,426 @@ mod tests {
         });
         assert_eq!(second, Err(FacadeError::SessionCreationPending));
         assert_eq!(app.transport.as_ref().unwrap().commands.borrow().len(), 1);
+    }
+
+    #[test]
+    fn hidden_child_workflow_sessions_are_excluded_from_sidebar_and_fallback_selection() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+
+        let (parent_id, child_only_id, child_after_parent_id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+
+        // Hidden child session arriving first must never become the fallback active session or appear in lists.
+        app.on_event(&host_ev(
+            1,
+            child_only_id,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: Some("sonnet".into()),
+                workspace: "/w".into(),
+                parent_session_id: Some(parent_id),
+                hidden_from_sidebar: true,
+                office_room_id: Some("room-blog".into()),
+            },
+        ));
+        assert!(app.selected_session().is_none());
+        assert!(app.overview().sessions.is_empty());
+        assert!(app.snapshot().sessions.is_empty());
+        assert!(app.filtered_sessions().is_empty());
+
+        // Visible parent session becomes selected and appears in sidebar lists.
+        app.on_event(&host_ev(
+            2,
+            parent_id,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: Some("opus".into()),
+                workspace: "/w".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: Some("room-blog".into()),
+            },
+        ));
+        // Second hidden child session must also stay out of sidebar lists while keeping parent selected.
+        app.on_event(&host_ev(
+            3,
+            child_after_parent_id,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: Some("sonnet".into()),
+                workspace: "/w".into(),
+                parent_session_id: Some(parent_id),
+                hidden_from_sidebar: true,
+                office_room_id: Some("room-blog".into()),
+            },
+        ));
+
+        assert_eq!(app.selected_session(), Some(parent_id));
+        assert_eq!(app.overview().sessions.iter().map(|s| s.id).collect::<Vec<_>>(), vec![parent_id]);
+        assert_eq!(app.snapshot().sessions.iter().map(|s| s.id).collect::<Vec<_>>(), vec![parent_id]);
+        assert_eq!(app.filtered_sessions().iter().map(|s| s.id).collect::<Vec<_>>(), vec![parent_id]);
+
+        // Closing the parent session must NOT fall back to selecting a hidden child session.
+        app.on_event(&host_ev(4, parent_id, None, EventBody::SessionClosed));
+        assert!(app.selected_session().is_none());
+        assert!(app.snapshot().sessions.is_empty());
+    }
+
+    #[test]
+    fn unified_workflow_card_projects_live_steps_artifacts_and_collapse_toggle() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+
+        let (parent_id, other_id, wf_id, child_sid, child_tid) =
+            (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+
+        app.on_event(&host_ev(
+            1,
+            parent_id,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: Some(AUTO_MODEL_ID.into()),
+                workspace: "/w".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: Some("room-blog".into()),
+            },
+        ));
+        app.on_event(&host_ev(
+            2,
+            other_id,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: "/other".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
+        ));
+        assert_eq!(app.dispatch(AppIntent::SelectSession(parent_id)), Ok(DispatchAck::LocalStateChanged));
+
+        // WorkflowPlanProposed carries batch_approval_notice & representative_skill.
+        app.on_event(&host_ev(
+            3,
+            parent_id,
+            None,
+            EventBody::WorkflowPlanProposed {
+                plan_id: "plan-blog".into(),
+                title: "블로그 초안 및 교정".into(),
+                steps: vec![],
+                requires_confirmation: true,
+                batch_approval_notice: Some("승인 시 하위 단계가 일괄 실행되며 외부 게시는 별도 승인됩니다.".into()),
+                representative_skill: Some("naver-blog".into()),
+            },
+        ));
+        assert!(app.snapshot().active_session.unwrap().items.iter().any(|item| matches!(
+            item,
+            Item::WorkflowPlan {
+                plan_id,
+                batch_approval_notice: Some(notice),
+                representative_skill: Some(skill),
+                ..
+            } if plan_id == "plan-blog" && notice.contains("일괄 실행") && skill == "naver-blog"
+        )));
+
+        let spec = WorkflowSpec {
+            name: "블로그 제작".into(),
+            workspace: "/w".into(),
+            steps: vec![
+                StepSpec {
+                    id: "research".into(),
+                    prompt: "조사".into(),
+                    depends_on: vec![],
+                    isolate: false,
+                    timeout_secs: None,
+                    role_id: Some("researcher".into()),
+                    profile_id: None,
+                    model: None,
+                    agent: None,
+                },
+                StepSpec {
+                    id: "draft".into(),
+                    prompt: "집필".into(),
+                    depends_on: vec!["research".into()],
+                    isolate: false,
+                    timeout_secs: None,
+                    role_id: Some("writer".into()),
+                    profile_id: None,
+                    model: None,
+                    agent: None,
+                },
+            ],
+            max_parallel: 2,
+            budget_usd: None,
+            model: None,
+            agent: AgentKind::Claude,
+            parent_session_id: Some(parent_id),
+            batch_approved: true,
+            office_room_id: Some("room-blog".into()),
+            office_task_id: Some("task-blog-1".into()),
+        };
+
+        app.on_event(&host_ev(
+            4,
+            wf_id,
+            None,
+            EventBody::WorkflowStarted {
+                spec,
+                parent_session_id: Some(parent_id),
+                batch_approved: true,
+                office_room_id: Some("room-blog".into()),
+                office_task_id: Some("task-blog-1".into()),
+            },
+        ));
+        app.on_event(&host_ev(
+            5,
+            wf_id,
+            None,
+            EventBody::WorkflowStepChanged {
+                step_id: "research".into(),
+                state: StepState::Done,
+                role_id: Some("researcher".into()),
+                step_title: Some("키워드 및 출처 조사".into()),
+                summary: Some("참고 자료 5건 정리 완료".into()),
+                artifact_ids: vec!["research.md".into()],
+            },
+        ));
+        app.on_event(&host_ev(
+            6,
+            wf_id,
+            None,
+            EventBody::WorkflowStepChanged {
+                step_id: "draft".into(),
+                state: StepState::Running { session_id: child_sid, task_id: child_tid, workspace: "/w".into() },
+                role_id: Some("writer".into()),
+                step_title: Some("초안 작성".into()),
+                summary: Some("서론 및 본문 작성 중".into()),
+                artifact_ids: vec![],
+            },
+        ));
+
+        let active = app.snapshot().active_session.unwrap();
+        assert_eq!(active.unified_workflows.len(), 1);
+        let card = &active.unified_workflows[0];
+        assert_eq!(card.workflow_id, wf_id);
+        assert_eq!(card.name, "블로그 제작");
+        assert!(card.batch_approved);
+        assert_eq!(card.office_room_id.as_deref(), Some("room-blog"));
+        assert!(!card.collapsed, "running workflow cards start expanded by default");
+        assert!(!card.finished);
+        assert!(!card.awaiting_review);
+        assert_eq!(card.completed_steps, 1);
+        assert_eq!(card.total_steps, 2);
+        assert_eq!(card.steps.len(), 2);
+        assert_eq!(card.steps[0].title, "키워드 및 출처 조사");
+        assert_eq!(card.steps[0].role_id.as_deref(), Some("researcher"));
+        assert!(card.steps[0].is_done);
+        assert_eq!(card.steps[0].summary.as_deref(), Some("참고 자료 5건 정리 완료"));
+        assert_eq!(card.steps[0].artifact_ids, vec!["research.md".to_string()]);
+        assert!(card.steps[1].is_running);
+        assert_eq!(card.steps[1].state_label, "진행 중");
+
+        // Toggle collapse state via AppIntent.
+        assert_eq!(app.dispatch(AppIntent::ToggleWorkflowCardCollapsed(wf_id)), Ok(DispatchAck::LocalStateChanged));
+        assert!(app.snapshot().active_session.unwrap().unified_workflows[0].collapsed);
+        assert_eq!(app.dispatch(AppIntent::ToggleWorkflowCardCollapsed(wf_id)), Ok(DispatchAck::LocalStateChanged));
+        assert!(!app.snapshot().active_session.unwrap().unified_workflows[0].collapsed);
+
+        // Workflow completion updates finished, awaiting_review, and summary.
+        app.on_event(&host_ev(
+            7,
+            wf_id,
+            None,
+            EventBody::WorkflowStepChanged {
+                step_id: "draft".into(),
+                state: StepState::Done,
+                role_id: Some("writer".into()),
+                step_title: Some("초안 작성".into()),
+                summary: Some("초안 완성".into()),
+                artifact_ids: vec!["draft.md".into()],
+            },
+        ));
+        app.on_event(&host_ev(
+            8,
+            wf_id,
+            None,
+            EventBody::WorkflowFinished {
+                ok: true,
+                reason: None,
+                summary: Some("초안 및 참고 자료 검토 대기".into()),
+                awaiting_review: true,
+            },
+        ));
+        let done_card = &app.snapshot().active_session.unwrap().unified_workflows[0];
+        assert!(done_card.finished);
+        assert!(done_card.awaiting_review);
+        assert_eq!(done_card.completed_steps, 2);
+        assert_eq!(done_card.summary.as_deref(), Some("초안 및 참고 자료 검토 대기"));
+        assert_eq!(done_card.steps[1].artifact_ids, vec!["draft.md".to_string()]);
+
+        // Unrelated session must not receive another session's unified workflow card.
+        assert_eq!(app.dispatch(AppIntent::SelectSession(other_id)), Ok(DispatchAck::LocalStateChanged));
+        assert!(app.snapshot().active_session.unwrap().unified_workflows.is_empty());
+    }
+
+    #[test]
+    fn office_state_query_realtime_updates_and_navigation_project_into_snapshot() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+
+        // Selecting AppSection::Office while connected refreshes Skills (if unloaded) and OfficeState.
+        assert!(matches!(app.dispatch(AppIntent::SelectSection(AppSection::Office)), Ok(DispatchAck::QuerySent(_))));
+        {
+            let queries = app.transport.as_ref().unwrap().queries.borrow();
+            assert!(queries.iter().any(|(_, q)| *q == Query::Skills));
+            assert!(queries.iter().any(|(_, q)| *q == Query::OfficeState));
+        }
+
+        let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let initial_office = OfficeSnapshotWire {
+            rooms: vec![OfficeRoomWire {
+                id: "room-blog".into(),
+                name: "블로그 실".into(),
+                description: "블로그 초안 및 발행 준비".into(),
+                avatar_key: "pen".into(),
+                skill_ids: vec!["naver-blog".into()],
+                is_default: true,
+                status: OfficeRoomStatus::AwaitingReview,
+                status_bubble: "검토 대기 1건".into(),
+                pending_review_count: 1,
+                active_task_count: 1,
+            }],
+            tasks: vec![OfficeTaskWire {
+                id: "task-1".into(),
+                room_id: "room-blog".into(),
+                title: "성수동 카페 후기 초안".into(),
+                status: OfficeTaskStatus::AwaitingReview,
+                workflow_id: None,
+                session_id: None,
+                artifact_ids: vec!["draft.md".into()],
+                summary: "초안 작성 완료".into(),
+                subtasks: vec![],
+                created_at: now,
+                updated_at: now,
+            }],
+            feed: vec![],
+            schedules: vec![],
+            total_pending_review: 1,
+        };
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::OfficeState { snapshot: initial_office.clone() },
+        }));
+
+        let snap = app.snapshot();
+        assert_eq!(snap.section, AppSection::Office);
+        assert_eq!(snap.office, initial_office);
+        assert_eq!(snap.office_pending_review_count, 1);
+        assert_eq!(app.overview().office_pending_review_count, 1);
+
+        // Tab, room, and task filter intents update local ViewModel state.
+        assert_eq!(app.dispatch(AppIntent::SelectOfficeTab(OfficeTab::WorkStatus)), Ok(DispatchAck::LocalStateChanged));
+        assert_eq!(
+            app.dispatch(AppIntent::SelectOfficeRoom(Some("room-blog".into()))),
+            Ok(DispatchAck::LocalStateChanged)
+        );
+        assert_eq!(
+            app.dispatch(AppIntent::SetOfficeTaskFilter(OfficeTaskFilter::AwaitingReview)),
+            Ok(DispatchAck::LocalStateChanged)
+        );
+        let snap = app.snapshot();
+        assert_eq!(snap.office_tab, OfficeTab::WorkStatus);
+        assert_eq!(snap.selected_office_room_id.as_deref(), Some("room-blog"));
+        assert_eq!(snap.office_task_filter, OfficeTaskFilter::AwaitingReview);
+
+        // Real-time OfficeStateUpdated updates snapshot.office and pending review count immediately.
+        let mut updated_office = initial_office;
+        updated_office.total_pending_review = 3;
+        updated_office.rooms.clear();
+        app.on_event(&host_ev(1, Uuid::nil(), None, EventBody::OfficeStateUpdated { snapshot: updated_office }));
+        let snap = app.snapshot();
+        assert_eq!(snap.office_pending_review_count, 3);
+        assert!(snap.selected_office_room_id.is_none(), "removed room selection clears automatically");
+    }
+
+    #[test]
+    fn owner_can_mutate_office_and_guest_is_blocked_from_office_mutations() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+        app.on_event(&ClientEvent::Host(HostMsg::Welcome { protocol: 1, latest_seq: 0, is_owner: true }));
+        assert!(app.snapshot().is_owner);
+        assert!(app.overview().is_owner);
+
+        // Owner can dispatch all Office mutation intents.
+        let owner_intents = vec![
+            AppIntent::SaveOfficeRoom {
+                room_id: None,
+                name: "리서치 실".into(),
+                description: "시장 조사".into(),
+                avatar_key: "search".into(),
+                skill_ids: vec!["browser-operator".into()],
+            },
+            AppIntent::DeleteOfficeRoom { room_id: "room-custom".into() },
+            AppIntent::CreateOfficeTask {
+                room_id: "room-blog".into(),
+                title: "주간 리포트".into(),
+                summary: "요약".into(),
+            },
+            AppIntent::UpdateOfficeTaskStatus { task_id: "task-1".into(), status: OfficeTaskStatus::Done },
+            AppIntent::AddOfficeSubtask {
+                task_id: "task-1".into(),
+                title: "사진 검수".into(),
+                assignee: "owner".into(),
+            },
+            AppIntent::ToggleOfficeSubtask { task_id: "task-1".into(), subtask_id: "sub-1".into(), done: true },
+            AppIntent::DeleteOfficeSubtask { task_id: "task-1".into(), subtask_id: "sub-1".into() },
+            AppIntent::SaveOfficeSchedule {
+                schedule_id: None,
+                room_id: "room-blog".into(),
+                name: "아침 브리핑".into(),
+                prompt: "오늘 이슈 요약".into(),
+                representative_skill: Some("naver-blog".into()),
+                cron_expr: "0 9 * * *".into(),
+                enabled: true,
+            },
+            AppIntent::DeleteOfficeSchedule { schedule_id: "sched-1".into() },
+            AppIntent::RunOfficeScheduleNow { schedule_id: "sched-1".into() },
+        ];
+        for intent in owner_intents.clone() {
+            assert!(
+                matches!(app.dispatch(intent), Ok(DispatchAck::CommandSent(_))),
+                "owner must be allowed to dispatch office mutations"
+            );
+        }
+        let owner_cmd_count = app.transport.as_ref().unwrap().commands.borrow().len();
+        assert_eq!(owner_cmd_count, owner_intents.len());
+
+        // Guest (`Welcome { is_owner: false }`) is blocked from every Office mutation intent.
+        app.on_event(&ClientEvent::Host(HostMsg::Welcome { protocol: 1, latest_seq: 1, is_owner: false }));
+        assert!(!app.snapshot().is_owner);
+        assert!(!app.overview().is_owner);
+
+        for intent in owner_intents {
+            assert_eq!(
+                app.dispatch(intent),
+                Err(FacadeError::OwnerOnlyForbidden),
+                "guest must be rejected before sending office mutations"
+            );
+        }
+        assert_eq!(
+            app.transport.as_ref().unwrap().commands.borrow().len(),
+            owner_cmd_count,
+            "guest rejections must not emit any host commands"
+        );
+
+        // Guest can still read/refresh Office and switch tabs/filters locally.
+        assert!(matches!(app.dispatch(AppIntent::RefreshOffice), Ok(DispatchAck::QuerySent(_))));
+        assert_eq!(app.dispatch(AppIntent::SelectOfficeTab(OfficeTab::Schedules)), Ok(DispatchAck::LocalStateChanged));
     }
 }

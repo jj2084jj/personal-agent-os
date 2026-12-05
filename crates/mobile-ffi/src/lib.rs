@@ -4,12 +4,12 @@
 use pao_client::ClientEvent;
 use pao_client::facade::{
     AppFacade, AppIntent, AppSection, AppSnapshot, AppearanceMode, ApprovalCardVm, CommandTransport, DispatchAck,
-    FacadeError, MediaViewState, MediaViewVm, PromptFavoriteVm, SessionMode, SessionSummaryVm, UncertainPublishVm,
-    UserPreferencesVm,
+    FacadeError, MediaViewState, MediaViewVm, OfficeTab, OfficeTaskFilter, PromptFavoriteVm, SessionMode,
+    SessionSummaryVm, UncertainPublishVm, UserPreferencesVm,
 };
 use pao_protocol::{
-    AgentKind, ApprovalId, ApprovalResponse, Command, CommandId, HostMsg, Query, RoutingPreferencesWire, SessionId,
-    Uuid,
+    AgentKind, ApprovalId, ApprovalResponse, Command, CommandId, HostMsg, OfficeSnapshotWire, OfficeTaskStatus, Query,
+    RoutingPreferencesWire, SessionId, Uuid, WorkflowId,
 };
 use pao_vault::KeyStore;
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,7 @@ impl<C: MobileKeyStoreCallback> KeyStore for CallbackKeyStore<C> {
 pub enum FfiSection {
     Home,
     Chat,
+    Office,
     Approvals,
     BrowserView,
     Artifacts,
@@ -70,6 +71,7 @@ impl From<AppSection> for FfiSection {
         match v {
             AppSection::Home => Self::Home,
             AppSection::Chat => Self::Chat,
+            AppSection::Office => Self::Office,
             AppSection::Approvals => Self::Approvals,
             AppSection::BrowserView => Self::BrowserView,
             AppSection::Artifacts => Self::Artifacts,
@@ -85,12 +87,77 @@ impl From<FfiSection> for AppSection {
         match v {
             FfiSection::Home => Self::Home,
             FfiSection::Chat => Self::Chat,
+            FfiSection::Office => Self::Office,
             FfiSection::Approvals => Self::Approvals,
             FfiSection::BrowserView => Self::BrowserView,
             FfiSection::Artifacts => Self::Artifacts,
             FfiSection::Workflows => Self::Workflows,
             FfiSection::Admin => Self::Admin,
             FfiSection::Settings => Self::Settings,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FfiOfficeTab {
+    #[default]
+    Office,
+    WorkStatus,
+    Schedules,
+}
+
+impl From<OfficeTab> for FfiOfficeTab {
+    fn from(v: OfficeTab) -> Self {
+        match v {
+            OfficeTab::Office => Self::Office,
+            OfficeTab::WorkStatus => Self::WorkStatus,
+            OfficeTab::Schedules => Self::Schedules,
+        }
+    }
+}
+
+impl From<FfiOfficeTab> for OfficeTab {
+    fn from(v: FfiOfficeTab) -> Self {
+        match v {
+            FfiOfficeTab::Office => Self::Office,
+            FfiOfficeTab::WorkStatus => Self::WorkStatus,
+            FfiOfficeTab::Schedules => Self::Schedules,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FfiOfficeTaskFilter {
+    InProgress,
+    AwaitingReview,
+    OnHold,
+    Done,
+    #[default]
+    All,
+}
+
+impl From<OfficeTaskFilter> for FfiOfficeTaskFilter {
+    fn from(v: OfficeTaskFilter) -> Self {
+        match v {
+            OfficeTaskFilter::InProgress => Self::InProgress,
+            OfficeTaskFilter::AwaitingReview => Self::AwaitingReview,
+            OfficeTaskFilter::OnHold => Self::OnHold,
+            OfficeTaskFilter::Done => Self::Done,
+            OfficeTaskFilter::All => Self::All,
+        }
+    }
+}
+
+impl From<FfiOfficeTaskFilter> for OfficeTaskFilter {
+    fn from(v: FfiOfficeTaskFilter) -> Self {
+        match v {
+            FfiOfficeTaskFilter::InProgress => Self::InProgress,
+            FfiOfficeTaskFilter::AwaitingReview => Self::AwaitingReview,
+            FfiOfficeTaskFilter::OnHold => Self::OnHold,
+            FfiOfficeTaskFilter::Done => Self::Done,
+            FfiOfficeTaskFilter::All => Self::All,
         }
     }
 }
@@ -385,6 +452,8 @@ impl From<&MediaViewVm> for FfiMediaView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FfiSnapshot {
     pub connected: bool,
+    #[serde(default = "default_true")]
+    pub is_owner: bool,
     pub status: String,
     pub last_error: Option<String>,
     pub section: FfiSection,
@@ -393,6 +462,16 @@ pub struct FfiSnapshot {
     pub pending_approvals: Vec<FfiApprovalCard>,
     pub uncertain_publishes: Vec<FfiUncertainPublish>,
     pub media_view: FfiMediaView,
+    #[serde(default)]
+    pub office: OfficeSnapshotWire,
+    #[serde(default)]
+    pub office_tab: FfiOfficeTab,
+    #[serde(default)]
+    pub selected_office_room_id: Option<String>,
+    #[serde(default)]
+    pub office_task_filter: FfiOfficeTaskFilter,
+    #[serde(default)]
+    pub office_pending_review_count: u32,
     pub user_preferences: FfiUserPreferences,
     pub prompt_favorites: Vec<FfiPromptFavorite>,
     pub session_query: String,
@@ -404,6 +483,7 @@ impl From<&AppSnapshot> for FfiSnapshot {
     fn from(s: &AppSnapshot) -> Self {
         Self {
             connected: s.connected,
+            is_owner: s.is_owner,
             status: s.status.clone(),
             last_error: s.last_error.clone(),
             section: s.section.into(),
@@ -412,6 +492,11 @@ impl From<&AppSnapshot> for FfiSnapshot {
             pending_approvals: s.pending_approvals.iter().map(FfiApprovalCard::from).collect(),
             uncertain_publishes: s.uncertain_publishes.iter().map(FfiUncertainPublish::from).collect(),
             media_view: FfiMediaView::from(&s.media_view),
+            office: s.office.clone(),
+            office_tab: s.office_tab.into(),
+            selected_office_room_id: s.selected_office_room_id.clone(),
+            office_task_filter: s.office_task_filter.into(),
+            office_pending_review_count: s.office_pending_review_count,
             user_preferences: FfiUserPreferences::from(&s.user_preferences),
             prompt_favorites: s.prompt_favorites.iter().map(FfiPromptFavorite::from).collect(),
             session_query: s.session_query.clone(),
@@ -425,24 +510,120 @@ impl From<&AppSnapshot> for FfiSnapshot {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FfiIntent {
-    SelectSection { section: FfiSection },
-    SelectSession { session_id: SessionId },
-    SendMessage { text: String },
-    RespondApproval { approval_id: ApprovalId, action_hash: String, response: ApprovalResponse },
+    SelectSection {
+        section: FfiSection,
+    },
+    SelectSession {
+        session_id: SessionId,
+    },
+    SendMessage {
+        text: String,
+    },
+    RespondApproval {
+        approval_id: ApprovalId,
+        action_hash: String,
+        response: ApprovalResponse,
+    },
     CancelActiveTask,
     EmergencyStop,
-    SetAppearance { mode: FfiAppearanceMode },
-    UpdateUserPreferences { preferences: FfiUserPreferences },
-    SetSessionFilter { query: String, mode_filter: Option<FfiSessionMode>, busy_only: bool },
-    SavePromptFavorite { id: Option<String>, label: String, body: String, mode: FfiSessionMode, pinned: bool },
-    TogglePromptFavoritePin { id: String },
-    DeletePromptFavorite { id: String },
+    SetAppearance {
+        mode: FfiAppearanceMode,
+    },
+    UpdateUserPreferences {
+        preferences: FfiUserPreferences,
+    },
+    SetSessionFilter {
+        query: String,
+        mode_filter: Option<FfiSessionMode>,
+        busy_only: bool,
+    },
+    SavePromptFavorite {
+        id: Option<String>,
+        label: String,
+        body: String,
+        mode: FfiSessionMode,
+        pinned: bool,
+    },
+    TogglePromptFavoritePin {
+        id: String,
+    },
+    DeletePromptFavorite {
+        id: String,
+    },
     SwitchToPreviewFallback,
-    RequestOwnerHostAuthHelp { reason: String },
+    RequestOwnerHostAuthHelp {
+        reason: String,
+    },
     CompleteOwnerHostAuthHelp,
     RefreshProviderQuotas,
-    RespondWorkflowPlan { plan_id: String, approve: bool },
-    UpdateRoutingPreferences { preferences: RoutingPreferencesWire },
+    RespondWorkflowPlan {
+        plan_id: String,
+        approve: bool,
+    },
+    UpdateRoutingPreferences {
+        preferences: RoutingPreferencesWire,
+    },
+    RefreshOffice,
+    SelectOfficeTab {
+        tab: FfiOfficeTab,
+    },
+    SelectOfficeRoom {
+        room_id: Option<String>,
+    },
+    SetOfficeTaskFilter {
+        filter: FfiOfficeTaskFilter,
+    },
+    ToggleWorkflowCardCollapsed {
+        workflow_id: WorkflowId,
+    },
+    SaveOfficeRoom {
+        room_id: Option<String>,
+        name: String,
+        description: String,
+        avatar_key: String,
+        skill_ids: Vec<String>,
+    },
+    DeleteOfficeRoom {
+        room_id: String,
+    },
+    CreateOfficeTask {
+        room_id: String,
+        title: String,
+        summary: String,
+    },
+    UpdateOfficeTaskStatus {
+        task_id: String,
+        status: OfficeTaskStatus,
+    },
+    AddOfficeSubtask {
+        task_id: String,
+        title: String,
+        assignee: String,
+    },
+    ToggleOfficeSubtask {
+        task_id: String,
+        subtask_id: String,
+        done: bool,
+    },
+    DeleteOfficeSubtask {
+        task_id: String,
+        subtask_id: String,
+    },
+    SaveOfficeSchedule {
+        schedule_id: Option<String>,
+        room_id: String,
+        name: String,
+        prompt: String,
+        representative_skill: Option<String>,
+        cron_expr: String,
+        enabled: bool,
+    },
+    DeleteOfficeSchedule {
+        schedule_id: String,
+    },
+    RunOfficeScheduleNow {
+        schedule_id: String,
+    },
 }
 
 impl From<FfiIntent> for AppIntent {
@@ -472,6 +653,45 @@ impl From<FfiIntent> for AppIntent {
             FfiIntent::RefreshProviderQuotas => Self::RefreshProviderQuotas,
             FfiIntent::RespondWorkflowPlan { plan_id, approve } => Self::RespondWorkflowPlan { plan_id, approve },
             FfiIntent::UpdateRoutingPreferences { preferences } => Self::UpdateRoutingPreferences { preferences },
+            FfiIntent::RefreshOffice => Self::RefreshOffice,
+            FfiIntent::SelectOfficeTab { tab } => Self::SelectOfficeTab(tab.into()),
+            FfiIntent::SelectOfficeRoom { room_id } => Self::SelectOfficeRoom(room_id),
+            FfiIntent::SetOfficeTaskFilter { filter } => Self::SetOfficeTaskFilter(filter.into()),
+            FfiIntent::ToggleWorkflowCardCollapsed { workflow_id } => Self::ToggleWorkflowCardCollapsed(workflow_id),
+            FfiIntent::SaveOfficeRoom { room_id, name, description, avatar_key, skill_ids } => {
+                Self::SaveOfficeRoom { room_id, name, description, avatar_key, skill_ids }
+            }
+            FfiIntent::DeleteOfficeRoom { room_id } => Self::DeleteOfficeRoom { room_id },
+            FfiIntent::CreateOfficeTask { room_id, title, summary } => {
+                Self::CreateOfficeTask { room_id, title, summary }
+            }
+            FfiIntent::UpdateOfficeTaskStatus { task_id, status } => Self::UpdateOfficeTaskStatus { task_id, status },
+            FfiIntent::AddOfficeSubtask { task_id, title, assignee } => {
+                Self::AddOfficeSubtask { task_id, title, assignee }
+            }
+            FfiIntent::ToggleOfficeSubtask { task_id, subtask_id, done } => {
+                Self::ToggleOfficeSubtask { task_id, subtask_id, done }
+            }
+            FfiIntent::DeleteOfficeSubtask { task_id, subtask_id } => Self::DeleteOfficeSubtask { task_id, subtask_id },
+            FfiIntent::SaveOfficeSchedule {
+                schedule_id,
+                room_id,
+                name,
+                prompt,
+                representative_skill,
+                cron_expr,
+                enabled,
+            } => Self::SaveOfficeSchedule {
+                schedule_id,
+                room_id,
+                name,
+                prompt,
+                representative_skill,
+                cron_expr,
+                enabled,
+            },
+            FfiIntent::DeleteOfficeSchedule { schedule_id } => Self::DeleteOfficeSchedule { schedule_id },
+            FfiIntent::RunOfficeScheduleNow { schedule_id } => Self::RunOfficeScheduleNow { schedule_id },
         }
     }
 }
@@ -516,6 +736,7 @@ fn facade_error_code(err: &FacadeError) -> &'static str {
         FacadeError::NoRunningTask => "no_running_task",
         FacadeError::SecretInFavoriteForbidden => "secret_in_favorite_forbidden",
         FacadeError::FavoriteNotFound => "favorite_not_found",
+        FacadeError::OwnerOnlyForbidden => "owner_only_forbidden",
     }
 }
 
@@ -916,5 +1137,77 @@ mod tests {
         assert!(!snap.user_preferences.complex_plan_confirm);
         assert!(snap.user_preferences.cross_platform_fallback);
         assert_eq!(snap.user_preferences.cross_platform_priority, vec!["claude-cli".to_string()]);
+    }
+
+    #[test]
+    fn ffi_office_parity_and_guest_owner_guard() {
+        let mut handle: FfiClientHandle<OfflineTransport> = FfiClientHandle::new(Some(OfflineTransport));
+        let _ = handle.on_event_json(&serde_json::to_string(&FfiEvent::Connected).unwrap());
+
+        let sec_res: FfiDispatchResult = serde_json::from_str(&handle.dispatch_intent(
+            &serde_json::to_string(&FfiIntent::SelectSection { section: FfiSection::Office }).unwrap(),
+        ))
+        .unwrap();
+        assert!(sec_res.ok);
+
+        let tab_res: FfiDispatchResult = serde_json::from_str(&handle.dispatch_intent(
+            &serde_json::to_string(&FfiIntent::SelectOfficeTab { tab: FfiOfficeTab::WorkStatus }).unwrap(),
+        ))
+        .unwrap();
+        assert!(tab_res.ok);
+
+        let filter_res: FfiDispatchResult = serde_json::from_str(
+            &handle.dispatch_intent(
+                &serde_json::to_string(&FfiIntent::SetOfficeTaskFilter { filter: FfiOfficeTaskFilter::AwaitingReview })
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+        assert!(filter_res.ok);
+
+        let office_ev = FfiEvent::Host {
+            msg: Box::new(HostMsg::Event(pao_protocol::Event {
+                seq: 1,
+                id: Uuid::now_v7(),
+                at: 0,
+                session_id: Uuid::nil(),
+                task_id: None,
+                body: pao_protocol::EventBody::OfficeStateUpdated {
+                    snapshot: OfficeSnapshotWire { total_pending_review: 2, ..Default::default() },
+                },
+            })),
+        };
+        let ev_res = handle.on_event_json(&serde_json::to_string(&office_ev).unwrap());
+        assert!(ev_res.contains(r#""ok":true"#));
+
+        let snap: FfiSnapshot = serde_json::from_str(&handle.snapshot_json()).unwrap();
+        assert!(snap.is_owner);
+        assert_eq!(snap.section, FfiSection::Office);
+        assert_eq!(snap.office_tab, FfiOfficeTab::WorkStatus);
+        assert_eq!(snap.office_task_filter, FfiOfficeTaskFilter::AwaitingReview);
+        assert_eq!(snap.office_pending_review_count, 2);
+
+        // Guest welcome flips is_owner to false and blocks Office mutations across FFI.
+        let guest_welcome =
+            FfiEvent::Host { msg: Box::new(HostMsg::Welcome { protocol: 1, latest_seq: 1, is_owner: false }) };
+        let _ = handle.on_event_json(&serde_json::to_string(&guest_welcome).unwrap());
+        let guest_snap: FfiSnapshot = serde_json::from_str(&handle.snapshot_json()).unwrap();
+        assert!(!guest_snap.is_owner);
+
+        let blocked: FfiDispatchResult = serde_json::from_str(
+            &handle.dispatch_intent(
+                &serde_json::to_string(&FfiIntent::SaveOfficeRoom {
+                    room_id: None,
+                    name: "Blocked".into(),
+                    description: "desc".into(),
+                    avatar_key: "desk".into(),
+                    skill_ids: vec![],
+                })
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        assert!(!blocked.ok);
+        assert_eq!(blocked.error_code.as_deref(), Some("owner_only_forbidden"));
     }
 }

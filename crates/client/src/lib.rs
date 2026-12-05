@@ -337,6 +337,8 @@ pub enum Item {
         steps: Vec<PlannedStepWire>,
         requires_confirmation: bool,
         resolution: Option<bool>,
+        batch_approval_notice: Option<String>,
+        representative_skill: Option<String>,
     },
     Notice(String),
 }
@@ -348,6 +350,9 @@ pub struct Session {
     pub agent: AgentKind,
     pub model: Option<String>,
     pub workspace: PathBuf,
+    pub parent_session_id: Option<SessionId>,
+    pub hidden_from_sidebar: bool,
+    pub office_room_id: Option<String>,
     pub items: Vec<Item>,
     /// Text streamed for the message in progress (cleared when it is saved).
     pub streaming: String,
@@ -394,13 +399,29 @@ impl Session {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkflowStepMeta {
+    pub role_id: Option<String>,
+    pub step_title: Option<String>,
+    pub summary: Option<String>,
+    pub artifact_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkflowView {
     pub id: WorkflowId,
     pub name: String,
     pub steps: Vec<(String, StepState)>,
+    /// Per-step metadata keyed by `step_id`.
+    pub step_meta: std::collections::HashMap<String, WorkflowStepMeta>,
     /// `Some((ok, reason))` once finished.
     pub finished: Option<(bool, Option<String>)>,
+    pub parent_session_id: Option<SessionId>,
+    pub batch_approved: bool,
+    pub office_room_id: Option<String>,
+    pub office_task_id: Option<String>,
+    pub summary: Option<String>,
+    pub awaiting_review: bool,
 }
 
 /// Answers to admin queries (filled as they arrive).
@@ -420,18 +441,38 @@ pub struct Admin {
 
 const AUDIT_KEEP: usize = 500;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct State {
     pub connected: bool,
+    pub is_owner: bool,
     pub status: String,
     pub last_error: Option<String>,
     pub sessions: Vec<Session>,
     pub workflows: Vec<WorkflowView>,
+    pub office: OfficeSnapshotWire,
     /// Most recent events, newest last (audit view).
     pub audit: std::collections::VecDeque<Event>,
     pub admin: Admin,
     pub routing_preferences: RoutingPreferencesWire,
     pub providers_loading: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            is_owner: true,
+            status: String::new(),
+            last_error: None,
+            sessions: Vec::new(),
+            workflows: Vec::new(),
+            office: OfficeSnapshotWire::default(),
+            audit: std::collections::VecDeque::new(),
+            admin: Admin::default(),
+            routing_preferences: RoutingPreferencesWire::default(),
+            providers_loading: false,
+        }
+    }
 }
 
 impl State {
@@ -458,6 +499,9 @@ impl State {
                 self.connected = false;
                 self.status = format!("reconnecting… ({why})");
                 self.providers_loading = false;
+            }
+            ClientEvent::Host(HostMsg::Welcome { is_owner, .. }) => {
+                self.is_owner = *is_owner;
             }
             ClientEvent::Host(HostMsg::Event(e)) => {
                 if self.audit.len() == AUDIT_KEEP {
@@ -486,7 +530,9 @@ impl State {
                     QueryResult::UncertainPublishes { publishes } => {
                         self.admin.uncertain_publishes = Some(publishes.clone());
                     }
-                    QueryResult::OfficeState { .. } => {}
+                    QueryResult::OfficeState { snapshot } => {
+                        self.office = snapshot.clone();
+                    }
                     QueryResult::Done => {}
                     QueryResult::Error { message } => {
                         self.admin.error = Some(message.clone());
@@ -507,32 +553,92 @@ impl State {
 
     fn apply_event(&mut self, e: &Event) {
         match &e.body {
-            EventBody::WorkflowStarted { spec, .. } => {
-                self.workflows.push(WorkflowView {
+            EventBody::OfficeStateUpdated { snapshot } => {
+                self.office = snapshot.clone();
+                return;
+            }
+            EventBody::WorkflowStarted { spec, parent_session_id, batch_approved, office_room_id, office_task_id } => {
+                let step_meta = spec
+                    .steps
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.id.clone(),
+                            WorkflowStepMeta {
+                                role_id: s.role_id.clone(),
+                                step_title: None,
+                                summary: None,
+                                artifact_ids: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect();
+                let view = WorkflowView {
                     id: e.session_id,
                     name: spec.name.clone(),
                     steps: spec.steps.iter().map(|s| (s.id.clone(), StepState::Pending)).collect(),
+                    step_meta,
                     finished: None,
-                });
-                return;
-            }
-            EventBody::WorkflowStepChanged { step_id, state, .. } => {
-                if let Some(w) = self.workflows.iter_mut().find(|w| w.id == e.session_id)
-                    && let Some(step) = w.steps.iter_mut().find(|(id, _)| id == step_id)
-                {
-                    step.1 = state.clone();
+                    parent_session_id: parent_session_id.or(spec.parent_session_id),
+                    batch_approved: *batch_approved || spec.batch_approved,
+                    office_room_id: office_room_id.clone().or_else(|| spec.office_room_id.clone()),
+                    office_task_id: office_task_id.clone().or_else(|| spec.office_task_id.clone()),
+                    summary: None,
+                    awaiting_review: false,
+                };
+                if let Some(existing) = self.workflows.iter_mut().find(|w| w.id == e.session_id) {
+                    *existing = view;
+                } else {
+                    self.workflows.push(view);
                 }
                 return;
             }
-            EventBody::WorkflowFinished { ok, reason, .. } => {
+            EventBody::WorkflowStepChanged { step_id, state, role_id, step_title, summary, artifact_ids } => {
+                if let Some(w) = self.workflows.iter_mut().find(|w| w.id == e.session_id) {
+                    if let Some(step) = w.steps.iter_mut().find(|(id, _)| id == step_id) {
+                        step.1 = state.clone();
+                    } else {
+                        w.steps.push((step_id.clone(), state.clone()));
+                    }
+                    let meta = w.step_meta.entry(step_id.clone()).or_default();
+                    if role_id.is_some() {
+                        meta.role_id = role_id.clone();
+                    }
+                    if step_title.is_some() {
+                        meta.step_title = step_title.clone();
+                    }
+                    if summary.is_some() {
+                        meta.summary = summary.clone();
+                    }
+                    for artifact_id in artifact_ids {
+                        if !meta.artifact_ids.contains(artifact_id) {
+                            meta.artifact_ids.push(artifact_id.clone());
+                        }
+                    }
+                }
+                return;
+            }
+            EventBody::WorkflowFinished { ok, reason, summary, awaiting_review } => {
                 if let Some(w) = self.workflows.iter_mut().find(|w| w.id == e.session_id) {
                     w.finished = Some((*ok, reason.clone()));
+                    if summary.is_some() {
+                        w.summary = summary.clone();
+                    }
+                    w.awaiting_review = *awaiting_review;
                 }
                 return;
             }
             _ => {}
         }
-        if let EventBody::SessionCreated { agent, model, workspace, .. } = &e.body {
+        if let EventBody::SessionCreated {
+            agent,
+            model,
+            workspace,
+            parent_session_id,
+            hidden_from_sidebar,
+            office_room_id,
+        } = &e.body
+        {
             if self.session(e.session_id).is_none() {
                 self.sessions.push(Session {
                     id: e.session_id,
@@ -540,6 +646,9 @@ impl State {
                     agent: *agent,
                     model: model.clone(),
                     workspace: workspace.clone(),
+                    parent_session_id: *parent_session_id,
+                    hidden_from_sidebar: *hidden_from_sidebar,
+                    office_room_id: office_room_id.clone(),
                     items: vec![],
                     streaming: String::new(),
                     task: None,
@@ -679,13 +788,22 @@ impl State {
                     *resolution = Some(r.clone());
                 }
             }
-            EventBody::WorkflowPlanProposed { plan_id, title, steps, requires_confirmation, .. } => {
+            EventBody::WorkflowPlanProposed {
+                plan_id,
+                title,
+                steps,
+                requires_confirmation,
+                batch_approval_notice,
+                representative_skill,
+            } => {
                 s.items.push(Item::WorkflowPlan {
                     plan_id: plan_id.clone(),
                     title: title.clone(),
                     steps: steps.clone(),
                     requires_confirmation: *requires_confirmation,
                     resolution: None,
+                    batch_approval_notice: batch_approval_notice.clone(),
+                    representative_skill: representative_skill.clone(),
                 });
             }
             EventBody::WorkflowPlanResolved { plan_id, approved } => {
@@ -1210,6 +1328,141 @@ mod artifact_tests {
             steps: vec![step],
             requires_confirmation: true,
             resolution: Some(true),
+            batch_approval_notice: None,
+            representative_skill: None,
         }));
+    }
+
+    #[test]
+    fn projects_welcome_is_owner_office_state_child_session_and_workflow_metadata() {
+        let mut st = State::default();
+        assert!(st.is_owner, "State::default should default is_owner to true");
+
+        st.apply(&ClientEvent::Host(HostMsg::Welcome { protocol: 1, latest_seq: 10, is_owner: false }));
+        assert!(!st.is_owner);
+
+        let parent_id = Uuid::now_v7();
+        let child_id = Uuid::now_v7();
+        let wf_id = Uuid::now_v7();
+        let ev = |seq, session_id, body| {
+            ClientEvent::Host(HostMsg::Event(Event {
+                seq,
+                id: Uuid::now_v7(),
+                at: 1_000,
+                session_id,
+                task_id: None,
+                body,
+            }))
+        };
+
+        st.apply(&ev(
+            1,
+            parent_id,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: "/w".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: Some("room-blog".into()),
+            },
+        ));
+        st.apply(&ev(
+            2,
+            child_id,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: "/w".into(),
+                parent_session_id: Some(parent_id),
+                hidden_from_sidebar: true,
+                office_room_id: Some("room-blog".into()),
+            },
+        ));
+        let child = st.session(child_id).unwrap();
+        assert_eq!(child.parent_session_id, Some(parent_id));
+        assert!(child.hidden_from_sidebar);
+        assert_eq!(child.office_room_id.as_deref(), Some("room-blog"));
+
+        let spec = WorkflowSpec {
+            name: "blog-pipeline".into(),
+            workspace: "/w".into(),
+            steps: vec![StepSpec {
+                id: "draft".into(),
+                prompt: "write".into(),
+                depends_on: vec![],
+                isolate: false,
+                timeout_secs: None,
+                role_id: Some("writer".into()),
+                profile_id: None,
+                model: None,
+                agent: None,
+            }],
+            max_parallel: 2,
+            budget_usd: None,
+            model: None,
+            agent: AgentKind::Claude,
+            parent_session_id: Some(parent_id),
+            batch_approved: true,
+            office_room_id: Some("room-blog".into()),
+            office_task_id: Some("task-1".into()),
+        };
+        st.apply(&ev(
+            3,
+            wf_id,
+            EventBody::WorkflowStarted {
+                spec,
+                parent_session_id: Some(parent_id),
+                batch_approved: true,
+                office_room_id: Some("room-blog".into()),
+                office_task_id: Some("task-1".into()),
+            },
+        ));
+        st.apply(&ev(
+            4,
+            wf_id,
+            EventBody::WorkflowStepChanged {
+                step_id: "draft".into(),
+                state: StepState::Done,
+                role_id: Some("writer".into()),
+                step_title: Some("초안 작성".into()),
+                summary: Some("본문 1,200자 작성 완료".into()),
+                artifact_ids: vec!["draft.md".into()],
+            },
+        ));
+        st.apply(&ev(
+            5,
+            wf_id,
+            EventBody::WorkflowFinished {
+                ok: true,
+                reason: None,
+                summary: Some("검토 준비 완료".into()),
+                awaiting_review: true,
+            },
+        ));
+
+        let wf = &st.workflows[0];
+        assert_eq!(wf.parent_session_id, Some(parent_id));
+        assert!(wf.batch_approved);
+        assert_eq!(wf.office_room_id.as_deref(), Some("room-blog"));
+        assert_eq!(wf.office_task_id.as_deref(), Some("task-1"));
+        assert_eq!(wf.summary.as_deref(), Some("검토 준비 완료"));
+        assert!(wf.awaiting_review);
+        let meta = wf.step_meta.get("draft").unwrap();
+        assert_eq!(meta.role_id.as_deref(), Some("writer"));
+        assert_eq!(meta.step_title.as_deref(), Some("초안 작성"));
+        assert_eq!(meta.summary.as_deref(), Some("본문 1,200자 작성 완료"));
+        assert_eq!(meta.artifact_ids, vec!["draft.md".to_string()]);
+
+        let snap = OfficeSnapshotWire { total_pending_review: 2, ..Default::default() };
+        st.apply(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::OfficeState { snapshot: snap.clone() },
+        }));
+        assert_eq!(st.office.total_pending_review, 2);
+
+        let updated = OfficeSnapshotWire { total_pending_review: 4, ..Default::default() };
+        st.apply(&ev(6, Uuid::nil(), EventBody::OfficeStateUpdated { snapshot: updated }));
+        assert_eq!(st.office.total_pending_review, 4);
     }
 }
