@@ -267,7 +267,15 @@ fn file_name(p: &Path) -> String {
 }
 
 fn session_display_name(s: &SessionSummaryVm) -> String {
-    s.title.clone().unwrap_or_else(|| file_name(&s.workspace))
+    s.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "새 대화".to_string())
+}
+
+pub(crate) fn office_access_label(level: OfficeAccessLevel) -> &'static str {
+    match level {
+        OfficeAccessLevel::Off => "차단",
+        OfficeAccessLevel::ReadOnly => "읽기 전용",
+        OfficeAccessLevel::Manage => "관리 허용",
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -907,7 +915,9 @@ impl ChatApp {
             }
         }
         self.facade.on_event(&ev);
-        if matches!(ev, ClientEvent::Host(HostMsg::Welcome { is_owner: true, .. })) {
+        if let ClientEvent::Host(HostMsg::Welcome { is_owner, office_access, .. }) = &ev
+            && (*is_owner || office_access.can_read())
+        {
             let _ = self.facade.dispatch(AppIntent::RefreshOffice);
         }
         let offset = self.scroll.offset();
@@ -965,7 +975,10 @@ impl ChatApp {
         if trimmed.eq_ignore_ascii_case("approvals") || trimmed == "승인함" {
             return self.open_approvals(cx);
         }
-        if trimmed.eq_ignore_ascii_case("browser") || trimmed.eq_ignore_ascii_case("browser_view") || trimmed == "관전"
+        if trimmed.eq_ignore_ascii_case("browser")
+            || trimmed.eq_ignore_ascii_case("browser_view")
+            || trimmed == "관전"
+            || trimmed == "브라우저 관전"
         {
             return self.open_browser_view(cx);
         }
@@ -980,7 +993,9 @@ impl ChatApp {
                 let t = find_admin_tab(t).unwrap_or(AdminTab::Devices);
                 self.open_admin(t, cx)
             }
-            _ if trimmed.eq_ignore_ascii_case("admin") => self.open_admin(self.admin_tab, cx),
+            _ if trimmed.eq_ignore_ascii_case("admin") || trimmed == "관리" || trimmed == "AI 관리" => {
+                self.open_admin(self.admin_tab, cx)
+            }
             _ if trimmed.eq_ignore_ascii_case("artifacts") || trimmed == "결과물" => self.open_artifacts(cx),
             _ => {
                 self.view = View::Chat;
@@ -2033,9 +2048,9 @@ impl ChatApp {
             View::Chat => "대화".to_string(),
             View::Office => office_label.clone(),
             View::Approvals => approvals_label.clone(),
-            View::BrowserView => "관전".to_string(),
+            View::BrowserView => "브라우저 관전".to_string(),
             View::Artifacts => "결과물".to_string(),
-            View::Admin => "관리".to_string(),
+            View::Admin => "AI 관리".to_string(),
             View::Settings => "내 설정".to_string(),
         };
         let options = vec![
@@ -2043,9 +2058,9 @@ impl ChatApp {
             ("대화".to_string(), self.view == View::Chat, View::Chat),
             (office_label, self.view == View::Office, View::Office),
             (approvals_label, self.view == View::Approvals, View::Approvals),
-            ("관전".to_string(), self.view == View::BrowserView, View::BrowserView),
+            ("브라우저 관전".to_string(), self.view == View::BrowserView, View::BrowserView),
             ("결과물".to_string(), self.view == View::Artifacts, View::Artifacts),
-            ("관리".to_string(), self.view == View::Admin, View::Admin),
+            ("AI 관리".to_string(), self.view == View::Admin, View::Admin),
             ("내 설정".to_string(), self.view == View::Settings, View::Settings),
         ];
         self.select_dropdown(compact, id, "화면", &current_label, options, cx, |this, target, _, cx| match target {
@@ -2833,7 +2848,7 @@ impl ChatApp {
             (View::Approvals, _) => "승인함 · Uncertain 복구".to_string(),
             (View::BrowserView, _) => "브라우저 관전 (수신 전용)".to_string(),
             (View::Settings, _) => "내 설정 (Personal Settings)".to_string(),
-            (View::Admin, _) => "관리 (Owner Console)".to_string(),
+            (View::Admin, _) => "AI 관리 (Owner Console)".to_string(),
             (_, Some(s)) if compact => {
                 format!("{} · {}", session_display_name(&s.summary), agent_short_label(s.summary.agent))
             }
@@ -3027,7 +3042,7 @@ impl ChatApp {
                                 .bg(t.surface_panel)
                                 .text_xs()
                                 .text_color(t.text_muted)
-                                .child("연결된 AI 플랫폼이 없습니다 (관리 > 프로바이더 확인)")
+                                .child("연결된 AI 플랫폼이 없습니다 (AI 관리 > 프로바이더 확인)")
                                 .into_any_element()
                         } else {
                             let active_pid = session.and_then(|s| s.summary.profile_id.as_deref());
@@ -3759,7 +3774,7 @@ impl ChatApp {
                             .py_2()
                             .text_xs()
                             .text_color(t.text_muted)
-                            .child("연결된 AI 플랫폼이 없습니다 (관리 > 프로바이더 확인)")
+                            .child("연결된 AI 플랫폼이 없습니다 (AI 관리 > 프로바이더 확인)")
                             .into_any_element(),
                     ]
                 } else {
@@ -5391,7 +5406,7 @@ impl ChatApp {
                         div()
                             .text_xs()
                             .text_color(t.text_muted)
-                            .child("연결 및 게이트 검증을 통과한 AI 플랫폼이 없습니다 (관리 > 프로바이더 확인)")
+                            .child("연결 및 게이트 검증을 통과한 AI 플랫폼이 없습니다 (AI 관리 > 프로바이더 확인)")
                             .into_any_element(),
                     );
                 }
@@ -6180,6 +6195,8 @@ impl ChatApp {
     fn devices_view(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let a = self.facade.admin_panel();
+        let is_owner = self.facade.is_owner();
+        let access_levels = [OfficeAccessLevel::Off, OfficeAccessLevel::ReadOnly, OfficeAccessLevel::Manage];
         div()
             .flex()
             .flex_col()
@@ -6231,27 +6248,100 @@ impl ChatApp {
             .child(div().font_weight(FontWeight::SEMIBOLD).child("페어링된 기기"))
             .children(a.devices.iter().flatten().map(|d| {
                 let id = d.id.clone();
+                let access = d.office_access;
+                let access_dot = match access {
+                    OfficeAccessLevel::Manage => t.status_ok,
+                    OfficeAccessLevel::ReadOnly => t.status_info,
+                    OfficeAccessLevel::Off => t.text_muted,
+                };
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .py_1()
+                    .id(SharedString::from(format!("device-card-{}", d.id)))
+                    .w_full()
                     .min_w_0()
-                    .child(div().flex_1().min_w_0().child(format!("{} ({})", d.name, d.id)))
-                    .when(!IS_REMOTE_IOS, |row| {
-                        row.child(self.confirm_danger_btn(
-                            compact,
-                            format!("revoke-{}", d.id),
-                            "폐기",
-                            "정말 폐기",
-                            ConfirmAction::RevokeDevice(d.id.clone()),
-                            cx,
-                            move |this, _, cx| {
-                                let _ = this.facade.dispatch(AppIntent::RevokeDevice(id.clone()));
-                                this.show_toast("기기 신뢰를 폐기했습니다", cx);
-                            },
-                        ))
+                    .p_3()
+                    .rounded(px(RADIUS_CARD_LG))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_panel)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().flex_1().min_w_0().child(format!("{} ({})", d.name, d.id)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(t.surface_strong)
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(div().size_1p5().flex_none().rounded_full().bg(access_dot))
+                                    .child(format!("AI 사무실: {}", office_access_label(access))),
+                            )
+                            .when(!IS_REMOTE_IOS, |row| {
+                                row.child(self.confirm_danger_btn(
+                                    compact,
+                                    format!("revoke-{}", d.id),
+                                    "폐기",
+                                    "정말 폐기",
+                                    ConfirmAction::RevokeDevice(d.id.clone()),
+                                    cx,
+                                    move |this, _, cx| {
+                                        let _ = this.facade.dispatch(AppIntent::RevokeDevice(id.clone()));
+                                        this.show_toast("기기 신뢰를 폐기했습니다", cx);
+                                    },
+                                ))
+                            }),
+                    )
+                    .when(!IS_REMOTE_IOS && is_owner, |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().text_xs().text_color(t.text_secondary).child("AI 사무실 권한"))
+                                .children(access_levels.into_iter().map(|level| {
+                                    let active = access == level;
+                                    let dev_id = d.id.clone();
+                                    let level_label = office_access_label(level);
+                                    self.chip(
+                                        compact,
+                                        format!("device-office-access-{}-{level:?}", d.id),
+                                        level_label,
+                                        active,
+                                        cx,
+                                        move |this, _, cx| match this.facade.dispatch(
+                                            AppIntent::SetDeviceOfficeAccess { id: dev_id.clone(), access: level },
+                                        ) {
+                                            Ok(_) => {
+                                                this.facade.set_admin_error(None);
+                                                this.show_toast(
+                                                    format!("AI 사무실 권한을 '{level_label}'(으)로 변경했습니다"),
+                                                    cx,
+                                                );
+                                            }
+                                            Err(err) => {
+                                                this.facade
+                                                    .set_admin_error(Some(localize_error_message(&err.to_string())));
+                                                cx.notify();
+                                            }
+                                        },
+                                    )
+                                })),
+                        )
                     })
             }))
             .into_any_element()
@@ -6867,7 +6957,7 @@ impl ChatApp {
                     .child(div().text_sm().text_color(t.text_secondary).child(
                         "이 앱은 명령과 승인만 전송하며, 계정 비밀번호는 Mac Host 금고에만 안전하게 보관됩니다.",
                     ))
-                    .child(div().child("1. Mac의 Agent OS에서 관리 → 기기 → '기기 추가'를 누릅니다."))
+                    .child(div().child("1. Mac의 Agent OS에서 AI 관리 → 기기 → '기기 추가'를 누릅니다."))
                     .child(div().child("2. '초대 복사'를 누르면 같은 Apple 계정의 iPhone 클립보드로 넘어옵니다."))
                     .child(div().child("3. 아래 버튼을 누르세요. 연결은 Noise IK 종단간 암호화됩니다."))
                     .child(self.btn_primary(compact, "paste-invite", "붙여넣기로 연결", cx, |this, _, cx| {
@@ -6965,6 +7055,9 @@ fn event_label(b: &EventBody) -> String {
         EventBody::OfficeStateUpdated { snapshot } => {
             format!("AI 오피스 상태 갱신 (방 {}개)", snapshot.rooms.len())
         }
+        EventBody::DeviceOfficeAccessChanged { device_id, access } => {
+            format!("기기 AI 사무실 권한 변경 ({device_id} → {})", office_access_label(*access))
+        }
     }
 }
 
@@ -6992,9 +7085,9 @@ impl ChatApp {
             (View::Chat, "대화", LucideIcon::MessageSquare, None),
             (View::Office, "AI 사무실", LucideIcon::Building2, (office_badge > 0).then_some(office_badge)),
             (View::Approvals, "승인함", LucideIcon::ShieldCheck, (inbox_badge > 0).then_some(inbox_badge)),
-            (View::BrowserView, "관전", LucideIcon::Eye, None),
+            (View::BrowserView, "브라우저 관전", LucideIcon::Eye, None),
             (View::Artifacts, "결과물", LucideIcon::Folder, None),
-            (View::Admin, "관리", LucideIcon::Sliders, None),
+            (View::Admin, "AI 관리", LucideIcon::Sliders, None),
             (View::Settings, "내설정", LucideIcon::Settings, None),
         ];
 
@@ -7083,6 +7176,53 @@ impl ChatApp {
             )
             .child(
                 div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(t.border_subtle)
+                    .child(self.btn_primary(
+                        compact,
+                        "aside-new-session",
+                        "+ 새 세션 만들기",
+                        cx,
+                        |this, _, cx| {
+                            this.create_session(cx);
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .px_1()
+                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.text_secondary).child(
+                                format!(
+                                    "{} · {}",
+                                    agent_short_label(self.draft_agent),
+                                    model_display_label(self.draft_model.as_deref())
+                                ),
+                            ))
+                            .child(self.btn_secondary(
+                                compact,
+                                "aside-session-settings",
+                                "세션 설정",
+                                cx,
+                                move |this, _, cx| {
+                                    if compact {
+                                        this.aside_open = false;
+                                    }
+                                    this.open_settings(cx);
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                div()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -7128,7 +7268,12 @@ impl ChatApp {
                             ""
                         };
                         let name = session_display_name(s);
-                        let name_for_edit = s.title.clone().unwrap_or_default();
+                        let name_for_edit = self
+                            .facade
+                            .session_title(id)
+                            .map(str::to_string)
+                            .or_else(|| s.title.clone())
+                            .unwrap_or_default();
                         let is_renaming = self.renaming_session == Some(id);
                         div()
                             .w_full()
@@ -7267,60 +7412,6 @@ impl ChatApp {
                         d.pt(safe_top + px(12.)).pb(safe_bottom + px(12.)).pl(safe_left + px(12.)).pr_3()
                     })
                     .when(safe_insets.is_none(), |d| d.p_3())
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .pb_3()
-                            .mb_2()
-                            .border_b_1()
-                            .border_color(t.border_subtle)
-                            .child(self.btn_primary(
-                                compact,
-                                "aside-new-session",
-                                "+ 새 세션 만들기",
-                                cx,
-                                |this, _, cx| {
-                                    this.create_session(cx);
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1()
-                                    .px_1()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(t.text_secondary)
-                                            .child(format!(
-                                                "{} · {}",
-                                                agent_short_label(self.draft_agent),
-                                                model_display_label(self.draft_model.as_deref())
-                                            )),
-                                    )
-                                    .child(self.btn_secondary(
-                                        compact,
-                                        "aside-session-settings",
-                                        "세션 설정",
-                                        cx,
-                                        move |this, _, cx| {
-                                            if compact {
-                                                this.aside_open = false;
-                                            }
-                                            this.open_settings(cx);
-                                        },
-                                    )),
-                            ),
-                    )
                     .child(
                         div()
                             .px_2()
@@ -8089,7 +8180,7 @@ mod tests {
         let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
         assert!(lib_src.contains("selectable_providers("));
         assert!(lib_src.contains("provider_model_options("));
-        assert!(lib_src.contains("연결된 AI 플랫폼이 없습니다 (관리 > 프로바이더 확인)"));
+        assert!(lib_src.contains("연결된 AI 플랫폼이 없습니다 (AI 관리 > 프로바이더 확인)"));
         assert!(lib_src.contains("AUTO_MODEL_ID"));
     }
 
@@ -8330,7 +8421,7 @@ mod tests {
         let aside_src = &lib_src[aside_idx..aside_idx + render_idx];
         assert!(aside_src.contains("LucideIcon::Building2"), "aside_nav must render AI Office with Building2 icon");
         let primary_menus =
-            ["\"대화\"", "\"AI 사무실\"", "\"승인함\"", "\"관전\"", "\"결과물\"", "\"관리\"", "\"내설정\""];
+            ["\"대화\"", "\"AI 사무실\"", "\"승인함\"", "\"브라우저 관전\"", "\"결과물\"", "\"AI 관리\"", "\"내설정\""];
         let mut prev_pos = 0usize;
         for menu in primary_menus {
             let pos = aside_src.find(menu).unwrap_or_else(|| panic!("aside_nav missing menu {menu}"));
@@ -8367,5 +8458,94 @@ mod tests {
 
         // 4. OwnerOnlyForbidden localizes cleanly to Korean.
         assert_eq!(localize_error_message(&FacadeError::OwnerOnlyForbidden.to_string()), "소유자 전용 기능입니다.");
+    }
+
+    #[test]
+    fn session_display_name_prefers_title_and_falls_back_to_new_chat_instead_of_device_id() {
+        let base = SessionSummaryVm {
+            id: Uuid::now_v7(),
+            profile_id: None,
+            agent: AgentKind::Claude,
+            model: None,
+            workspace: PathBuf::from("/Users/me/.pao/devices/5210bbb02cf4"),
+            title: None,
+            mode: SessionMode::Orchestration,
+            busy: false,
+            pending_approvals: 0,
+            cost_usd: 0.0,
+            artifact_count: 0,
+        };
+        assert_eq!(session_display_name(&base), "새 대화");
+        assert!(!session_display_name(&base).contains("5210bbb02cf4"));
+
+        let mut blank = base.clone();
+        blank.title = Some("   ".to_string());
+        assert_eq!(session_display_name(&blank), "새 대화");
+
+        let mut titled = base;
+        titled.title = Some("네이버 블로그 주간 초안".to_string());
+        assert_eq!(session_display_name(&titled), "네이버 블로그 주간 초안");
+    }
+
+    #[test]
+    fn aside_new_session_appears_after_session_search_input() {
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        let aside_idx = lib_src.find("fn aside_nav(").expect("missing aside_nav");
+        let render_idx = lib_src[aside_idx..].find("impl Render for ChatApp").expect("missing Render impl");
+        let aside_src = &lib_src[aside_idx..aside_idx + render_idx];
+
+        let search_idx = aside_src.find("session_search_input").expect("missing session_search_input in aside_nav");
+        let new_session_idx = aside_src.find("\"aside-new-session\"").expect("missing aside-new-session in aside_nav");
+        let filter_all_idx = aside_src.find("\"filter-all\"").expect("missing filter-all in aside_nav");
+        let nav_heading_idx = aside_src.find("\"탐색\"").expect("missing 탐색 heading in aside_nav");
+
+        assert!(
+            search_idx < new_session_idx && new_session_idx < filter_all_idx,
+            "aside-new-session must appear directly below session_search_input and above filter-all"
+        );
+        // Ensure aside-new-session is not rendered above the navigation heading in the root container.
+        let root_nav_section = &aside_src[aside_src.find(".id(\"aside-nav\")").expect("missing aside-nav id")..];
+        let root_heading_idx = root_nav_section.find("\"탐색\"").expect("missing 탐색 in root aside-nav");
+        assert!(
+            !root_nav_section[..root_heading_idx].contains("aside-new-session"),
+            "aside-new-session must be removed from the top of aside-nav above 탐색"
+        );
+        let _ = nav_heading_idx;
+    }
+
+    #[test]
+    fn office_ui_supports_per_device_read_only_and_manage_controls() {
+        assert_eq!(office_access_label(OfficeAccessLevel::Off), "차단");
+        assert_eq!(office_access_label(OfficeAccessLevel::ReadOnly), "읽기 전용");
+        assert_eq!(office_access_label(OfficeAccessLevel::Manage), "관리 허용");
+
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        let office_src = include_str!("office.rs");
+
+        for token in [
+            "AppIntent::SetDeviceOfficeAccess",
+            "OfficeAccessLevel::Off",
+            "OfficeAccessLevel::ReadOnly",
+            "OfficeAccessLevel::Manage",
+            "office_access.can_read()",
+            "\"AI 사무실 권한\"",
+        ] {
+            assert!(lib_src.contains(token), "lib.rs missing ORCH-15 device office access token `{token}`");
+        }
+
+        for token in [
+            "snap.office_access.can_read()",
+            "snap.office_access.can_manage()",
+            "이 기기에는 AI 사무실 접근 권한이 차단되어 있습니다. Mac의 AI 관리 → 기기에서 이 기기의 권한(읽기 전용 또는 관리 허용)을 켜면 바로 열립니다.",
+            "읽기 전용 권한으로 AI 사무실을 보고 있습니다. 방·업무·정기 업무 편집은 Mac의 AI 관리 → 기기에서 '관리 허용'으로 바꾸면 사용할 수 있습니다.",
+        ] {
+            assert!(office_src.contains(token), "office.rs missing ORCH-15 3-state token `{token}`");
+        }
+        assert!(
+            !office_src.contains(".when(snap.is_owner,"),
+            "office.rs mutation controls must gate on can_manage rather than raw snap.is_owner"
+        );
     }
 }
