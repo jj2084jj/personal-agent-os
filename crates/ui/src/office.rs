@@ -1,0 +1,2172 @@
+//! AI Office 3-tab shared UI (`사무실` / `업무 현황` / `정기 업무`, `UX-07`, `ORCH-14`).
+//!
+//! Renders strictly from [`AppSnapshot`] and dispatches [`AppIntent`] through [`AppFacade`].
+//! All colors bind to [`DesignTokens`] with zero emoji codepoints and zero business logic.
+
+use crate::avatars;
+use crate::icons::{LucideIcon, lucide_icon};
+use crate::input::{Submitted, TextInput};
+use crate::tokens::{RADIUS_CARD_LG, RADIUS_CARD_XL, RADIUS_INPUT_MD, RADIUS_PILL, TOUCH_TARGET_MIN_COMPACT};
+use crate::{ChatApp, ConfirmAction, localize_error_message};
+use gpui::{
+    AnyElement, Context, Entity, Focusable, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px,
+    relative,
+};
+use pao_client::facade::{AppIntent, AppSnapshot, FacadeError, OfficeTab, OfficeTaskFilter};
+use pao_protocol::{
+    DateTime, OfficeRoomStatus, OfficeRoomWire, OfficeScheduleWire, OfficeTaskStatus, OfficeTaskWire, Utc,
+};
+
+const CRON_PRESETS: &[(&str, &str)] =
+    &[("매일 오전 9시", "0 9 * * *"), ("매주 월 오전 9시", "0 9 * * 1"), ("매시간", "0 * * * *")];
+
+const REPRESENTATIVE_SKILL_OPTIONS: &[(&str, Option<&str>)] = &[
+    ("없음", None),
+    ("naver-blog", Some("naver-blog")),
+    ("tistory-blog", Some("tistory-blog")),
+    ("browser-operator", Some("browser-operator")),
+];
+
+/// Local form & editor state for `AI 사무실` (`crates/ui/src/office.rs`).
+pub(crate) struct OfficeUiState {
+    pub show_room_editor: bool,
+    pub editing_room_id: Option<String>,
+    pub editing_room_is_default: bool,
+    pub room_name_input: Entity<TextInput>,
+    pub room_desc_input: Entity<TextInput>,
+    pub room_avatar_key: String,
+    pub room_skill_ids: Vec<String>,
+    pub room_form_error: Option<String>,
+
+    pub show_task_creator: bool,
+    pub task_room_id: Option<String>,
+    pub task_title_input: Entity<TextInput>,
+    pub task_summary_input: Entity<TextInput>,
+    pub task_form_error: Option<String>,
+
+    /// Single-mounted subtask input paired with the active task card ID (`UX-A03`).
+    pub active_subtask_task_id: Option<String>,
+    pub subtask_title_input: Entity<TextInput>,
+
+    pub show_schedule_editor: bool,
+    pub editing_schedule_id: Option<String>,
+    pub schedule_room_id: Option<String>,
+    pub schedule_name_input: Entity<TextInput>,
+    pub schedule_prompt_input: Entity<TextInput>,
+    pub schedule_representative_skill: Option<String>,
+    pub schedule_cron_input: Entity<TextInput>,
+    pub schedule_enabled: bool,
+    pub schedule_form_error: Option<String>,
+}
+
+impl OfficeUiState {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<ChatApp>) -> Self {
+        let room_name_input = cx.new(|cx| TextInput::new(cx, "방 이름 (예: 콘텐츠 기획실)", "").single_line());
+        let room_desc_input = cx.new(|cx| TextInput::new(cx, "방 설명 (담당 역할과 업무 범위)", "").single_line());
+        let task_title_input =
+            cx.new(|cx| TextInput::new(cx, "업무 제목 (예: 네이버 블로그 주간 초안)", "").single_line());
+        let task_summary_input = cx.new(|cx| TextInput::new(cx, "업무 요약 또는 참고 메모 (선택)", "").single_line());
+        let subtask_title_input = cx.new(|cx| TextInput::new(cx, "하위 작업 제목 입력", "").single_line());
+        let schedule_name_input =
+            cx.new(|cx| TextInput::new(cx, "정기 업무 이름 (예: 매일 아침 블로그 초안 준비)", "").single_line());
+        let schedule_prompt_input =
+            cx.new(|cx| TextInput::new(cx, "예약 시각에 실행할 지시 프롬프트를 입력하세요", ""));
+        let schedule_cron_input =
+            cx.new(|cx| TextInput::new(cx, "Cron 표현식 (예: 0 9 * * *)", "0 9 * * *").single_line());
+
+        cx.subscribe_in(&room_name_input, window, |this, _, _: &Submitted, window, cx| {
+            this.submit_office_room(window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&task_title_input, window, |this, _, _: &Submitted, window, cx| {
+            this.submit_office_task(window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&subtask_title_input, window, |this, _, _: &Submitted, window, cx| {
+            this.submit_active_subtask(window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&schedule_cron_input, window, |this, _, _: &Submitted, window, cx| {
+            this.submit_office_schedule(window, cx);
+        })
+        .detach();
+
+        Self {
+            show_room_editor: false,
+            editing_room_id: None,
+            editing_room_is_default: false,
+            room_name_input,
+            room_desc_input,
+            room_avatar_key: avatars::AVATAR_PRESET_KEYS
+                .first()
+                .map(|(k, _)| (*k).to_string())
+                .unwrap_or_else(|| "custom-1".into()),
+            room_skill_ids: Vec::new(),
+            room_form_error: None,
+            show_task_creator: false,
+            task_room_id: None,
+            task_title_input,
+            task_summary_input,
+            task_form_error: None,
+            active_subtask_task_id: None,
+            subtask_title_input,
+            show_schedule_editor: false,
+            editing_schedule_id: None,
+            schedule_room_id: None,
+            schedule_name_input,
+            schedule_prompt_input,
+            schedule_representative_skill: None,
+            schedule_cron_input,
+            schedule_enabled: true,
+            schedule_form_error: None,
+        }
+    }
+}
+
+fn room_status_label(status: OfficeRoomStatus) -> &'static str {
+    match status {
+        OfficeRoomStatus::Working => "작업 중",
+        OfficeRoomStatus::AwaitingReview => "확인 필요",
+        OfficeRoomStatus::Blocked => "차단됨",
+        OfficeRoomStatus::Idle => "대기",
+    }
+}
+
+fn task_status_label(status: OfficeTaskStatus) -> &'static str {
+    match status {
+        OfficeTaskStatus::InProgress => "진행 중",
+        OfficeTaskStatus::AwaitingReview => "확인",
+        OfficeTaskStatus::OnHold => "보류",
+        OfficeTaskStatus::Done => "완성",
+    }
+}
+
+fn filter_button_label(filter: OfficeTaskFilter) -> &'static str {
+    match filter {
+        OfficeTaskFilter::InProgress => "진행 중",
+        OfficeTaskFilter::AwaitingReview => "확인",
+        OfficeTaskFilter::OnHold => "보류",
+        OfficeTaskFilter::Done => "완성",
+        OfficeTaskFilter::All => "전부",
+    }
+}
+
+fn format_hhmm(at: DateTime<Utc>) -> String {
+    at.format("%H:%M").to_string()
+}
+
+fn format_schedule_time(at: Option<DateTime<Utc>>) -> String {
+    at.map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_else(|| "미예약".into())
+}
+
+impl ChatApp {
+    fn dispatch_office_intent(
+        &mut self,
+        intent: AppIntent,
+        success_toast: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match self.facade.dispatch(intent) {
+            Ok(_) => {
+                self.facade.set_last_error(None);
+                if let Some(msg) = success_toast {
+                    self.show_toast(msg, cx);
+                } else {
+                    cx.notify();
+                }
+                true
+            }
+            Err(FacadeError::OwnerOnlyForbidden) => {
+                self.facade.set_last_error(Some("소유자 전용 기능입니다.".into()));
+                cx.notify();
+                false
+            }
+            Err(err) => {
+                self.facade.set_last_error(Some(localize_error_message(&err.to_string())));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn open_new_room_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.office_ui.show_room_editor = true;
+        self.office_ui.editing_room_id = None;
+        self.office_ui.editing_room_is_default = false;
+        self.office_ui.room_avatar_key = "custom-1".to_string();
+        self.office_ui.room_skill_ids.clear();
+        self.office_ui.room_form_error = None;
+        self.office_ui.room_name_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+        self.office_ui.room_desc_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+        window.focus(&self.office_ui.room_name_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn open_edit_room_editor(&mut self, room: &OfficeRoomWire, window: &mut Window, cx: &mut Context<Self>) {
+        self.office_ui.show_room_editor = true;
+        self.office_ui.editing_room_id = Some(room.id.clone());
+        self.office_ui.editing_room_is_default = room.is_default;
+        self.office_ui.room_avatar_key = room.avatar_key.clone();
+        self.office_ui.room_skill_ids = room.skill_ids.clone();
+        self.office_ui.room_form_error = None;
+        let name = room.name.clone();
+        let desc = room.description.clone();
+        self.office_ui.room_name_input.update(cx, |inp, cx| inp.set_text(&name, window, cx));
+        self.office_ui.room_desc_input.update(cx, |inp, cx| inp.set_text(&desc, window, cx));
+        window.focus(&self.office_ui.room_name_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn submit_office_room(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.office_ui.room_name_input.read(cx).text().trim().to_string();
+        if name.is_empty() {
+            self.office_ui.room_form_error = Some("방 이름을 입력해 주세요.".into());
+            cx.notify();
+            return;
+        }
+        let description = self.office_ui.room_desc_input.read(cx).text().trim().to_string();
+        let intent = AppIntent::SaveOfficeRoom {
+            room_id: self.office_ui.editing_room_id.clone(),
+            name,
+            description,
+            avatar_key: self.office_ui.room_avatar_key.clone(),
+            skill_ids: self.office_ui.room_skill_ids.clone(),
+        };
+        if self.dispatch_office_intent(intent, Some("AI 사무실 방을 저장했습니다"), cx) {
+            self.office_ui.show_room_editor = false;
+            self.office_ui.editing_room_id = None;
+            self.office_ui.room_form_error = None;
+            self.office_ui.room_name_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+            self.office_ui.room_desc_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+        }
+    }
+
+    fn submit_office_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.office_ui.task_title_input.read(cx).text().trim().to_string();
+        if title.is_empty() {
+            self.office_ui.task_form_error = Some("업무 제목을 입력해 주세요.".into());
+            cx.notify();
+            return;
+        }
+        let room_id = self
+            .office_ui
+            .task_room_id
+            .clone()
+            .or_else(|| self.facade.selected_office_room_id().map(str::to_string))
+            .or_else(|| self.facade.office().rooms.first().map(|r| r.id.clone()));
+        let Some(room_id) = room_id else {
+            self.office_ui.task_form_error = Some("먼저 사무실 방을 하나 이상 만들어 주세요.".into());
+            cx.notify();
+            return;
+        };
+        let summary = self.office_ui.task_summary_input.read(cx).text().trim().to_string();
+        let intent = AppIntent::CreateOfficeTask { room_id, title, summary };
+        if self.dispatch_office_intent(intent, Some("새 업무를 등록했습니다"), cx) {
+            self.office_ui.show_task_creator = false;
+            self.office_ui.task_form_error = None;
+            self.office_ui.task_title_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+            self.office_ui.task_summary_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+        }
+    }
+
+    fn submit_active_subtask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task_id) = self.office_ui.active_subtask_task_id.clone() else {
+            return;
+        };
+        let title = self.office_ui.subtask_title_input.read(cx).text().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let intent = AppIntent::AddOfficeSubtask { task_id, title, assignee: "소유자".into() };
+        if self.dispatch_office_intent(intent, Some("하위 작업을 추가했습니다"), cx) {
+            self.office_ui.subtask_title_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+            self.office_ui.active_subtask_task_id = None;
+        }
+    }
+
+    fn open_new_schedule_editor(
+        &mut self,
+        default_room_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.office_ui.show_schedule_editor = true;
+        self.office_ui.editing_schedule_id = None;
+        self.office_ui.schedule_room_id = default_room_id;
+        self.office_ui.schedule_representative_skill = None;
+        self.office_ui.schedule_enabled = true;
+        self.office_ui.schedule_form_error = None;
+        self.office_ui.schedule_name_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+        self.office_ui.schedule_prompt_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+        self.office_ui.schedule_cron_input.update(cx, |inp, cx| inp.set_text("0 9 * * *", window, cx));
+        window.focus(&self.office_ui.schedule_name_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn open_edit_schedule_editor(&mut self, sched: &OfficeScheduleWire, window: &mut Window, cx: &mut Context<Self>) {
+        self.office_ui.show_schedule_editor = true;
+        self.office_ui.editing_schedule_id = Some(sched.id.clone());
+        self.office_ui.schedule_room_id = Some(sched.room_id.clone());
+        self.office_ui.schedule_representative_skill = sched.representative_skill.clone();
+        self.office_ui.schedule_enabled = sched.enabled;
+        self.office_ui.schedule_form_error = None;
+        let name = sched.name.clone();
+        let prompt = sched.prompt.clone();
+        let cron = sched.cron_expr.clone();
+        self.office_ui.schedule_name_input.update(cx, |inp, cx| inp.set_text(&name, window, cx));
+        self.office_ui.schedule_prompt_input.update(cx, |inp, cx| inp.set_text(&prompt, window, cx));
+        self.office_ui.schedule_cron_input.update(cx, |inp, cx| inp.set_text(&cron, window, cx));
+        window.focus(&self.office_ui.schedule_name_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn submit_office_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.office_ui.schedule_name_input.read(cx).text().trim().to_string();
+        let prompt = self.office_ui.schedule_prompt_input.read(cx).text().trim().to_string();
+        let cron_expr = self.office_ui.schedule_cron_input.read(cx).text().trim().to_string();
+        if name.is_empty() || prompt.is_empty() || cron_expr.is_empty() {
+            self.office_ui.schedule_form_error =
+                Some("정기 업무 이름, 실행 지시, Cron 표현식을 모두 입력해 주세요.".into());
+            cx.notify();
+            return;
+        }
+        let room_id = self
+            .office_ui
+            .schedule_room_id
+            .clone()
+            .or_else(|| self.facade.selected_office_room_id().map(str::to_string))
+            .or_else(|| self.facade.office().rooms.first().map(|r| r.id.clone()));
+        let Some(room_id) = room_id else {
+            self.office_ui.schedule_form_error = Some("먼저 정기 업무를 배정할 방을 만들어 주세요.".into());
+            cx.notify();
+            return;
+        };
+        let intent = AppIntent::SaveOfficeSchedule {
+            schedule_id: self.office_ui.editing_schedule_id.clone(),
+            room_id,
+            name,
+            prompt,
+            representative_skill: self.office_ui.schedule_representative_skill.clone(),
+            cron_expr,
+            enabled: self.office_ui.schedule_enabled,
+        };
+        if self.dispatch_office_intent(intent, Some("정기 업무를 저장했습니다"), cx) {
+            self.office_ui.show_schedule_editor = false;
+            self.office_ui.editing_schedule_id = None;
+            self.office_ui.schedule_form_error = None;
+            self.office_ui.schedule_name_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+            self.office_ui.schedule_prompt_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+            self.office_ui.schedule_cron_input.update(cx, |inp, cx| inp.set_text("0 9 * * *", window, cx));
+        }
+    }
+
+    /// Small icon+text neutral pill button used across AI Office action rows.
+    #[allow(clippy::too_many_arguments)]
+    fn office_icon_btn(
+        &self,
+        compact: bool,
+        id: impl Into<SharedString>,
+        icon: LucideIcon,
+        label: &str,
+        danger: bool,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let t = self.theme;
+        let fg = if danger { t.text_danger } else { t.text_primary };
+        let icon_color = if danger { t.text_danger } else { t.text_secondary };
+        let hover_border = if danger { t.text_danger } else { t.border_focus };
+        div()
+            .id(id.into())
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3().py_2())
+            .when(!compact, |d| d.px_2p5().py_1())
+            .rounded(px(RADIUS_PILL))
+            .border_1()
+            .border_color(if danger { t.border_strong } else { t.border_subtle })
+            .bg(if danger { t.surface_elevated } else { t.surface_strong })
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg)
+            .cursor_pointer()
+            .hover(move |s| s.border_color(hover_border))
+            .active(|s| s.opacity(0.72))
+            .child(lucide_icon(icon, 13.0, icon_color))
+            .child(label.to_string())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
+    }
+
+    /// Main entry point for the `AI 사무실` view (`UX-07`, `ORCH-14`).
+    pub(crate) fn office_view(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let active_tab = snap.office_tab;
+        let pending_total = snap.office_pending_review_count;
+
+        let tab_bar = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(self.chip(
+                compact,
+                "office-tab-office",
+                "사무실",
+                active_tab == OfficeTab::Office,
+                cx,
+                |this, _, cx| {
+                    let _ = this.facade.dispatch(AppIntent::SelectOfficeTab(OfficeTab::Office));
+                    cx.notify();
+                },
+            ))
+            .child(self.chip(
+                compact,
+                "office-tab-work",
+                &if pending_total > 0 { format!("업무 현황 ({pending_total})") } else { "업무 현황".into() },
+                active_tab == OfficeTab::WorkStatus,
+                cx,
+                |this, _, cx| {
+                    let _ = this.facade.dispatch(AppIntent::SelectOfficeTab(OfficeTab::WorkStatus));
+                    cx.notify();
+                },
+            ))
+            .child(self.chip(
+                compact,
+                "office-tab-schedules",
+                "정기 업무",
+                active_tab == OfficeTab::Schedules,
+                cx,
+                |this, _, cx| {
+                    let _ = this.facade.dispatch(AppIntent::SelectOfficeTab(OfficeTab::Schedules));
+                    cx.notify();
+                },
+            ));
+
+        let header = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded(px(RADIUS_CARD_XL))
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(t.surface_elevated)
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(lucide_icon(LucideIcon::Building2, 18.0, t.text_accent))
+                            .child(
+                                div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_primary).child("AI 사무실"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(t.surface_strong)
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(format!(
+                                        "방 {}개 · 업무 {}건",
+                                        snap.office.rooms.len(),
+                                        snap.office.tasks.len()
+                                    )),
+                            ),
+                    )
+                    .child(self.btn_secondary(compact, "office-refresh", "새로고침", cx, |this, _, cx| {
+                        let _ = this.facade.dispatch(AppIntent::RefreshOffice);
+                        this.show_toast("AI 사무실 상태를 새로고침했습니다", cx);
+                    })),
+            )
+            .child(tab_bar);
+
+        let readonly_banner = (!snap.is_owner).then(|| {
+            div()
+                .id("office-readonly-banner")
+                .w_full()
+                .min_w_0()
+                .px_4()
+                .py_3()
+                .rounded(px(RADIUS_CARD_LG))
+                .border_1()
+                .border_color(t.border_strong)
+                .bg(t.surface_panel)
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .text_color(t.text_secondary)
+                .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
+                .child(div().flex_1().min_w_0().child(
+                    "소유자 전용 관리 영역입니다. 방 편집·하위 작업 변경·정기 업무 등록은 소유자 계정에서만 가능합니다.",
+                ))
+        });
+
+        let tab_body = match active_tab {
+            OfficeTab::Office => self.office_rooms_tab(compact, snap, cx),
+            OfficeTab::WorkStatus => self.office_work_status_tab(compact, snap, cx),
+            OfficeTab::Schedules => self.office_schedules_tab(compact, snap, cx),
+        };
+
+        div()
+            .id("office-view")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .when(compact, |d| d.p_3())
+            .when(!compact, |d| d.p_4())
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(header)
+            .when_some(readonly_banner, |d, b| d.child(b))
+            .child(tab_body)
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------ Tab 1: 사무실
+
+    fn office_rooms_tab(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let pending = snap.office_pending_review_count;
+
+        let pending_banner = if pending > 0 {
+            div()
+                .id("office-pending-banner")
+                .w_full()
+                .min_w_0()
+                .p_4()
+                .rounded(px(RADIUS_CARD_XL))
+                .border_1()
+                .border_color(t.status_warn)
+                .bg(t.surface_elevated)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(div().size_2p5().flex_none().rounded_full().bg(t.status_warn))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .child(format!("확인할 업무 {pending}건")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.text_secondary)
+                                        .child("초안 또는 자동 준비가 끝난 업무를 검토하고 완료 처리하세요."),
+                                ),
+                        ),
+                )
+                .child(self.btn_primary(compact, "office-go-review", "확인하러 가기", cx, |this, _, cx| {
+                    let _ = this.facade.dispatch(AppIntent::SetOfficeTaskFilter(OfficeTaskFilter::AwaitingReview));
+                    let _ = this.facade.dispatch(AppIntent::SelectOfficeTab(OfficeTab::WorkStatus));
+                    cx.notify();
+                }))
+        } else {
+            div()
+                .id("office-all-clear-banner")
+                .w_full()
+                .min_w_0()
+                .px_4()
+                .py_3()
+                .rounded(px(RADIUS_CARD_LG))
+                .border_1()
+                .border_color(t.border_subtle)
+                .bg(t.surface_panel)
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .text_color(t.text_secondary)
+                .child(div().size_2().flex_none().rounded_full().bg(t.status_ok))
+                .child(div().flex_1().min_w_0().child("확인할 업무 0건 · 모든 방이 정상 대기 또는 작업 중입니다."))
+        };
+
+        let toolbar = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child(format!("사무실 방 ({})", snap.office.rooms.len())),
+            )
+            .when(snap.is_owner, |d| {
+                d.child(self.office_icon_btn(
+                    compact,
+                    "office-add-room-btn",
+                    LucideIcon::Plus,
+                    "+ 새 방 추가",
+                    false,
+                    cx,
+                    |this, window, cx| this.open_new_room_editor(window, cx),
+                ))
+            });
+
+        let editor = (snap.is_owner && self.office_ui.show_room_editor).then(|| self.office_room_editor(compact, cx));
+
+        let rooms_grid: AnyElement = if snap.office.rooms.is_empty() {
+            div()
+                .w_full()
+                .p_4()
+                .rounded(px(RADIUS_CARD_LG))
+                .border_1()
+                .border_color(t.border_subtle)
+                .bg(t.surface_panel)
+                .text_sm()
+                .text_color(t.text_muted)
+                .child("등록된 사무실 방이 없습니다. 새 방을 추가하거나 호스트 연결을 확인하세요.")
+                .into_any_element()
+        } else if compact {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .children(snap.office.rooms.iter().map(|room| self.office_room_card(true, snap.is_owner, room, cx)))
+                .into_any_element()
+        } else {
+            let mut rows = Vec::new();
+            for pair in snap.office.rooms.chunks(2) {
+                let mut row = div().w_full().min_w_0().flex().gap_3();
+                row = row.child(div().flex_1().min_w_0().child(self.office_room_card(
+                    false,
+                    snap.is_owner,
+                    &pair[0],
+                    cx,
+                )));
+                if let Some(second) = pair.get(1) {
+                    row = row.child(div().flex_1().min_w_0().child(self.office_room_card(
+                        false,
+                        snap.is_owner,
+                        second,
+                        cx,
+                    )));
+                } else {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                rows.push(row);
+            }
+            div().w_full().min_w_0().flex().flex_col().gap_3().children(rows).into_any_element()
+        };
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(pending_banner)
+            .child(toolbar)
+            .when_some(editor, |d, ed| d.child(ed))
+            .child(rooms_grid)
+            .into_any_element()
+    }
+
+    fn office_room_card(
+        &self,
+        compact: bool,
+        is_owner: bool,
+        room: &OfficeRoomWire,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let room_id = room.id.clone();
+        let room_for_edit = room.clone();
+        let led = avatars::status_led_color(room.status, &t);
+        let bubble_text =
+            if room.status_bubble.trim().is_empty() { "대기 중".to_string() } else { room.status_bubble.clone() };
+
+        div()
+            .id(SharedString::from(format!("office-room-card-{}", room.id)))
+            .w_full()
+            .min_w_0()
+            .p_4()
+            .rounded(px(RADIUS_CARD_XL))
+            .border_1()
+            .border_color(if room.pending_review_count > 0 { t.status_warn } else { t.border_strong })
+            .bg(t.surface_elevated)
+            .cursor_pointer()
+            .hover(move |s| s.border_color(t.border_focus))
+            .active(|s| s.opacity(0.92))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let _ = this.facade.dispatch(AppIntent::SelectOfficeRoom(Some(room_id.clone())));
+                let _ = this.facade.dispatch(AppIntent::SelectOfficeTab(OfficeTab::WorkStatus));
+                cx.notify();
+            }))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(avatars::pixel_room_avatar(&room.avatar_key, room.status, 56.0, &t))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(room.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(t.surface_strong)
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .child(div().size_1p5().flex_none().rounded_full().bg(led))
+                                            .child(room_status_label(room.status)),
+                                    )
+                                    .when(room.pending_review_count > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(RADIUS_PILL))
+                                                .border_1()
+                                                .border_color(t.status_warn)
+                                                .bg(t.surface_panel)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.text_warn)
+                                                .child(format!("확인 {}", room.pending_review_count)),
+                                        )
+                                    }),
+                            )
+                            .when(!room.description.trim().is_empty(), |col| {
+                                col.child(div().text_xs().text_color(t.text_secondary).child(room.description.clone()))
+                            }),
+                    )
+                    .when(is_owner, |row| {
+                        row.child(self.office_icon_btn(
+                            compact,
+                            format!("office-edit-room-{}", room.id),
+                            LucideIcon::Edit3,
+                            "편집",
+                            false,
+                            cx,
+                            move |this, window, cx| this.open_edit_room_editor(&room_for_edit, window, cx),
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(RADIUS_INPUT_MD))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_strong)
+                    .text_xs()
+                    .text_color(t.text_primary)
+                    .child(bubble_text),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .when(room.skill_ids.is_empty(), |row| {
+                                row.child(div().text_xs().text_color(t.text_muted).child("배정 스킬 없음"))
+                            })
+                            .children(room.skill_ids.iter().map(|skill| {
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_PILL))
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .bg(t.surface_panel)
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(skill.clone())
+                            })),
+                    )
+                    .child(
+                        div().text_xs().text_color(t.text_muted).child(format!("진행 {}건", room.active_task_count)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn office_room_editor(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let is_editing = self.office_ui.editing_room_id.is_some();
+        let can_delete = self.office_ui.editing_room_id.is_some() && !self.office_ui.editing_room_is_default;
+        let delete_room_id = self.office_ui.editing_room_id.clone();
+
+        let mut available_skills: Vec<String> =
+            self.facade.admin_panel().skills.as_deref().unwrap_or(&[]).iter().map(|s| s.id.clone()).collect();
+        for assigned in &self.office_ui.room_skill_ids {
+            if !available_skills.iter().any(|s| s == assigned) {
+                available_skills.push(assigned.clone());
+            }
+        }
+        available_skills.sort();
+
+        div()
+            .id("office-room-editor")
+            .w_full()
+            .min_w_0()
+            .p_4()
+            .rounded(px(RADIUS_CARD_XL))
+            .border_1()
+            .border_color(t.border_focus)
+            .bg(t.surface_elevated)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_primary).child(if is_editing {
+                "사무실 방 편집"
+            } else {
+                "새 사무실 방 만들기"
+            }))
+            .child(self.field(&self.office_ui.room_name_input))
+            .child(self.field(&self.office_ui.room_desc_input))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .child("방 아바타 프리셋"),
+                    )
+                    .child(div().flex().flex_wrap().gap_2().children(avatars::AVATAR_PRESET_KEYS.iter().map(
+                        |&(key, label)| {
+                            let selected = self.office_ui.room_avatar_key == key;
+                            let key_owned = key.to_string();
+                            div()
+                                .id(SharedString::from(format!("office-avatar-preset-{key}")))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(RADIUS_INPUT_MD))
+                                .border_1()
+                                .border_color(if selected { t.border_focus } else { t.border_strong })
+                                .bg(if selected { t.surface_strong } else { t.surface_panel })
+                                .cursor_pointer()
+                                .child(avatars::pixel_room_avatar(key, OfficeRoomStatus::Idle, 32.0, &t))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                        .text_color(if selected { t.text_accent } else { t.text_primary })
+                                        .child(label),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.office_ui.room_avatar_key = key_owned.clone();
+                                    cx.notify();
+                                }))
+                        },
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .child("방에 배정할 스킬"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .when(available_skills.is_empty(), |row| {
+                                row.child(div().text_xs().text_color(t.text_muted).child("설치된 스킬이 없습니다."))
+                            })
+                            .children(available_skills.into_iter().map(|skill_id| {
+                                let active = self.office_ui.room_skill_ids.iter().any(|s| s == &skill_id);
+                                let sid = skill_id.clone();
+                                self.chip(
+                                    compact,
+                                    format!("office-room-skill-{skill_id}"),
+                                    &skill_id,
+                                    active,
+                                    cx,
+                                    move |this, _, cx| {
+                                        if let Some(pos) = this.office_ui.room_skill_ids.iter().position(|s| s == &sid)
+                                        {
+                                            this.office_ui.room_skill_ids.remove(pos);
+                                        } else {
+                                            this.office_ui.room_skill_ids.push(sid.clone());
+                                        }
+                                        cx.notify();
+                                    },
+                                )
+                            })),
+                    ),
+            )
+            .when_some(self.office_ui.room_form_error.clone(), |d, err| {
+                d.child(div().text_xs().text_color(t.text_danger).child(err))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(self.btn_primary(compact, "office-room-save", "저장", cx, |this, window, cx| {
+                        this.submit_office_room(window, cx);
+                    }))
+                    .child(self.btn_secondary(compact, "office-room-cancel", "취소", cx, |this, _, cx| {
+                        this.office_ui.show_room_editor = false;
+                        this.office_ui.editing_room_id = None;
+                        this.office_ui.room_form_error = None;
+                        cx.notify();
+                    }))
+                    .when(can_delete, |row| {
+                        if let Some(rid) = delete_room_id {
+                            let rid_confirm = rid.clone();
+                            row.child(self.confirm_danger_btn(
+                                compact,
+                                format!("office-room-delete-{rid}"),
+                                "방 삭제",
+                                "정말 방 삭제",
+                                ConfirmAction::DeleteOfficeRoom(rid),
+                                cx,
+                                move |this, _, cx| {
+                                    if this.dispatch_office_intent(
+                                        AppIntent::DeleteOfficeRoom { room_id: rid_confirm.clone() },
+                                        Some("방을 삭제했습니다"),
+                                        cx,
+                                    ) {
+                                        this.office_ui.show_room_editor = false;
+                                        this.office_ui.editing_room_id = None;
+                                    }
+                                },
+                            ))
+                        } else {
+                            row
+                        }
+                    }),
+            )
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------ Tab 2: 업무 현황
+
+    fn office_work_status_tab(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let selected_room_id = snap.selected_office_room_id.as_deref();
+        let selected_room = selected_room_id.and_then(|rid| snap.office.rooms.iter().find(|r| r.id == rid));
+
+        let room_filter_strip = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .child(self.chip(
+                compact,
+                "office-filter-room-all",
+                "전체 방",
+                selected_room_id.is_none(),
+                cx,
+                |this, _, cx| {
+                    let _ = this.facade.dispatch(AppIntent::SelectOfficeRoom(None));
+                    cx.notify();
+                },
+            ))
+            .children(snap.office.rooms.iter().map(|room| {
+                let active = selected_room_id == Some(room.id.as_str());
+                let rid = room.id.clone();
+                self.chip(
+                    compact,
+                    format!("office-filter-room-{}", room.id),
+                    &room.name,
+                    active,
+                    cx,
+                    move |this, _, cx| {
+                        let _ = this.facade.dispatch(AppIntent::SelectOfficeRoom(Some(rid.clone())));
+                        cx.notify();
+                    },
+                )
+            }));
+
+        let selected_room_skills_bar = selected_room.map(|room| {
+            div()
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .py_2()
+                .rounded(px(RADIUS_INPUT_MD))
+                .border_1()
+                .border_color(t.border_subtle)
+                .bg(t.surface_panel)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("소속 스킬"),
+                )
+                .when(room.skill_ids.is_empty(), |row| {
+                    row.child(div().text_xs().text_color(t.text_muted).child("배정된 스킬이 없습니다."))
+                })
+                .children(room.skill_ids.iter().map(|skill| {
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(RADIUS_PILL))
+                        .bg(t.surface_strong)
+                        .text_xs()
+                        .text_color(t.text_primary)
+                        .child(skill.clone())
+                }))
+        });
+
+        let filters = [
+            OfficeTaskFilter::InProgress,
+            OfficeTaskFilter::AwaitingReview,
+            OfficeTaskFilter::OnHold,
+            OfficeTaskFilter::Done,
+            OfficeTaskFilter::All,
+        ];
+        let status_filter_row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(div().flex().flex_wrap().items_center().gap_1p5().children(filters.into_iter().map(|filter| {
+                let active = snap.office_task_filter == filter;
+                self.chip(
+                    compact,
+                    format!("office-task-filter-{filter:?}"),
+                    filter_button_label(filter),
+                    active,
+                    cx,
+                    move |this, _, cx| {
+                        let _ = this.facade.dispatch(AppIntent::SetOfficeTaskFilter(filter));
+                        cx.notify();
+                    },
+                )
+            })))
+            .when(snap.is_owner, |row| {
+                let default_rid =
+                    selected_room_id.map(str::to_string).or_else(|| snap.office.rooms.first().map(|r| r.id.clone()));
+                row.child(self.office_icon_btn(
+                    compact,
+                    "office-new-task-toggle",
+                    LucideIcon::Plus,
+                    "+ 새 업무",
+                    false,
+                    cx,
+                    move |this, window, cx| {
+                        this.office_ui.show_task_creator = !this.office_ui.show_task_creator;
+                        this.office_ui.task_form_error = None;
+                        if this.office_ui.show_task_creator {
+                            this.office_ui.task_room_id = default_rid.clone();
+                            window.focus(&this.office_ui.task_title_input.read(cx).focus_handle(cx), cx);
+                        }
+                        cx.notify();
+                    },
+                ))
+            });
+
+        let task_creator = (snap.is_owner && self.office_ui.show_task_creator).then(|| {
+            let current_task_room = self
+                .office_ui
+                .task_room_id
+                .as_deref()
+                .or(selected_room_id)
+                .or_else(|| snap.office.rooms.first().map(|r| r.id.as_str()));
+            div()
+                .id("office-task-creator")
+                .w_full()
+                .min_w_0()
+                .p_4()
+                .rounded(px(RADIUS_CARD_LG))
+                .border_1()
+                .border_color(t.border_focus)
+                .bg(t.surface_elevated)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_primary).child("새 업무 추가"))
+                .child(div().flex().flex_wrap().items_center().gap_1p5().children(snap.office.rooms.iter().map(
+                    |room| {
+                        let active = current_task_room == Some(room.id.as_str());
+                        let rid = room.id.clone();
+                        self.chip(
+                            compact,
+                            format!("office-task-room-{}", room.id),
+                            &room.name,
+                            active,
+                            cx,
+                            move |this, _, cx| {
+                                this.office_ui.task_room_id = Some(rid.clone());
+                                cx.notify();
+                            },
+                        )
+                    },
+                )))
+                .child(self.field(&self.office_ui.task_title_input))
+                .child(self.field(&self.office_ui.task_summary_input))
+                .when_some(self.office_ui.task_form_error.clone(), |d, err| {
+                    d.child(div().text_xs().text_color(t.text_danger).child(err))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(self.btn_primary(
+                            compact,
+                            "office-task-submit",
+                            "업무 추가",
+                            cx,
+                            |this, window, cx| {
+                                this.submit_office_task(window, cx);
+                            },
+                        ))
+                        .child(self.btn_secondary(compact, "office-task-cancel", "취소", cx, |this, _, cx| {
+                            this.office_ui.show_task_creator = false;
+                            this.office_ui.task_form_error = None;
+                            cx.notify();
+                        })),
+                )
+        });
+
+        let filtered_tasks: Vec<&OfficeTaskWire> = snap
+            .office
+            .tasks
+            .iter()
+            .filter(|task| {
+                let room_ok = selected_room_id.is_none_or(|rid| task.room_id == rid);
+                room_ok && snap.office_task_filter.matches(task.status)
+            })
+            .collect();
+
+        let tasks_section = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(filtered_tasks.is_empty(), |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .p_4()
+                        .rounded(px(RADIUS_CARD_LG))
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .bg(t.surface_panel)
+                        .text_sm()
+                        .text_color(t.text_muted)
+                        .child("선택한 조건에 해당하는 업무가 없습니다."),
+                )
+            })
+            .children(filtered_tasks.into_iter().map(|task| self.office_task_card(compact, snap, task, cx)));
+
+        let live_feed_section = self.office_live_feed_section(snap);
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(room_filter_strip)
+            .when_some(selected_room_skills_bar, |d, bar| d.child(bar))
+            .child(status_filter_row)
+            .when_some(task_creator, |d, form| d.child(form))
+            .child(tasks_section)
+            .child(live_feed_section)
+            .into_any_element()
+    }
+
+    fn office_task_card(
+        &self,
+        compact: bool,
+        snap: &AppSnapshot,
+        task: &OfficeTaskWire,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let room_name = snap
+            .office
+            .rooms
+            .iter()
+            .find(|r| r.id == task.room_id)
+            .map(|r| r.name.as_str())
+            .unwrap_or(task.room_id.as_str());
+        let status_dot = match task.status {
+            OfficeTaskStatus::InProgress => t.status_info,
+            OfficeTaskStatus::AwaitingReview => t.status_warn,
+            OfficeTaskStatus::OnHold => t.text_muted,
+            OfficeTaskStatus::Done => t.status_ok,
+        };
+        let done_count = task.subtasks.iter().filter(|s| s.done).count();
+        let total_count = task.subtasks.len();
+        let progress_ratio = if total_count == 0 { 0.0 } else { done_count as f32 / total_count as f32 };
+        let is_adding_subtask = self.office_ui.active_subtask_task_id.as_deref() == Some(task.id.as_str());
+        let task_id_for_add = task.id.clone();
+
+        let status_actions = [
+            OfficeTaskStatus::InProgress,
+            OfficeTaskStatus::AwaitingReview,
+            OfficeTaskStatus::OnHold,
+            OfficeTaskStatus::Done,
+        ];
+
+        div()
+            .id(SharedString::from(format!("office-task-card-{}", task.id)))
+            .w_full()
+            .min_w_0()
+            .p_4()
+            .rounded(px(RADIUS_CARD_XL))
+            .border_1()
+            .border_color(if task.status == OfficeTaskStatus::AwaitingReview { t.status_warn } else { t.border_strong })
+            .bg(t.surface_elevated)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().size_2().flex_none().rounded_full().bg(status_dot))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(task.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(t.surface_strong)
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(task_status_label(task.status)),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_PILL))
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .bg(t.surface_panel)
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(room_name.to_string()),
+                            ),
+                    )
+                    .when(snap.is_owner, |row| {
+                        row.child(div().flex().flex_wrap().items_center().gap_1().children(
+                            status_actions.into_iter().map(|st| {
+                                let active = task.status == st;
+                                let tid = task.id.clone();
+                                self.chip(
+                                    compact,
+                                    format!("office-task-status-{}-{st:?}", task.id),
+                                    task_status_label(st),
+                                    active,
+                                    cx,
+                                    move |this, _, cx| {
+                                        this.dispatch_office_intent(
+                                            AppIntent::UpdateOfficeTaskStatus { task_id: tid.clone(), status: st },
+                                            Some("업무 상태를 변경했습니다"),
+                                            cx,
+                                        );
+                                    },
+                                )
+                            }),
+                        ))
+                    }),
+            )
+            .when(!task.summary.trim().is_empty(), |col| {
+                col.child(div().text_sm().text_color(t.text_secondary).child(task.summary.clone()))
+            })
+            .when(!task.artifact_ids.is_empty(), |col| {
+                col.child(div().flex().flex_wrap().items_center().gap_1p5().children(task.artifact_ids.iter().map(
+                    |art| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(RADIUS_PILL))
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .bg(t.surface_panel)
+                            .text_xs()
+                            .text_color(t.text_secondary)
+                            .child(lucide_icon(LucideIcon::FileText, 12.0, t.text_accent))
+                            .child(art.clone())
+                    },
+                )))
+            })
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(t.text_secondary)
+                            .child(format!("하위 작업 {done_count}/{total_count} 완료"))
+                            .child(format!("{}%", (progress_ratio * 100.0).round() as u8)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("office-task-progress-{}", task.id)))
+                            .w_full()
+                            .h(px(7.))
+                            .rounded_full()
+                            .bg(t.surface_strong)
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(progress_ratio)).rounded_full().bg(t.accent_primary)),
+                    ),
+            )
+            .child(div().w_full().min_w_0().flex().flex_col().gap_1p5().children(task.subtasks.iter().map(|sub| {
+                let tid_toggle = task.id.clone();
+                let sid_toggle = sub.id.clone();
+                let next_done = !sub.done;
+                let tid_btn = task.id.clone();
+                let sid_btn = sub.id.clone();
+                let tid_del = task.id.clone();
+                let sid_del = sub.id.clone();
+                let time_str = format_hhmm(sub.updated_at);
+                div()
+                    .id(SharedString::from(format!("office-subtask-{}", sub.id)))
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(RADIUS_INPUT_MD))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_panel)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("office-subtask-check-{}", sub.id)))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(compact, |d| d.w(px(32.)).h(px(32.)))
+                            .when(snap.is_owner, |d| {
+                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dispatch_office_intent(
+                                        AppIntent::ToggleOfficeSubtask {
+                                            task_id: tid_toggle.clone(),
+                                            subtask_id: sid_toggle.clone(),
+                                            done: next_done,
+                                        },
+                                        None,
+                                        cx,
+                                    );
+                                }))
+                            })
+                            .child(lucide_icon(
+                                if sub.done { LucideIcon::CheckCircle } else { LucideIcon::Circle },
+                                16.0,
+                                if sub.done { t.status_ok } else { t.text_muted },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(if sub.done { t.text_muted } else { t.text_primary })
+                            .when(sub.done, |d| d.line_through())
+                            .child(sub.title.clone()),
+                    )
+                    .when(!sub.assignee.trim().is_empty(), |row| {
+                        row.child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(RADIUS_PILL))
+                                .bg(t.surface_strong)
+                                .text_xs()
+                                .text_color(t.text_secondary)
+                                .child(sub.assignee.clone()),
+                        )
+                    })
+                    .child(div().text_xs().text_color(t.text_muted).child(time_str))
+                    .when(snap.is_owner, |row| {
+                        row.child(self.office_icon_btn(
+                            compact,
+                            format!("office-subtask-act-{}", sub.id),
+                            if sub.done { LucideIcon::RotateCcw } else { LucideIcon::CheckCircle },
+                            if sub.done { "되돌리기" } else { "확인" },
+                            false,
+                            cx,
+                            move |this, _, cx| {
+                                this.dispatch_office_intent(
+                                    AppIntent::ToggleOfficeSubtask {
+                                        task_id: tid_btn.clone(),
+                                        subtask_id: sid_btn.clone(),
+                                        done: next_done,
+                                    },
+                                    None,
+                                    cx,
+                                );
+                            },
+                        ))
+                        .child(self.office_icon_btn(
+                            compact,
+                            format!("office-subtask-del-{}", sub.id),
+                            LucideIcon::Trash2,
+                            "삭제",
+                            true,
+                            cx,
+                            move |this, _, cx| {
+                                this.dispatch_office_intent(
+                                    AppIntent::DeleteOfficeSubtask {
+                                        task_id: tid_del.clone(),
+                                        subtask_id: sid_del.clone(),
+                                    },
+                                    Some("하위 작업을 삭제했습니다"),
+                                    cx,
+                                );
+                            },
+                        ))
+                    })
+            })))
+            .when(snap.is_owner, |col| {
+                if is_adding_subtask {
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w(px(180.)).child(self.field(&self.office_ui.subtask_title_input)),
+                            )
+                            .child(self.btn_primary(
+                                compact,
+                                format!("office-subtask-submit-{}", task.id),
+                                "추가",
+                                cx,
+                                |this, window, cx| this.submit_active_subtask(window, cx),
+                            ))
+                            .child(self.btn_secondary(
+                                compact,
+                                format!("office-subtask-cancel-{}", task.id),
+                                "취소",
+                                cx,
+                                |this, _, cx| {
+                                    this.office_ui.active_subtask_task_id = None;
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                } else {
+                    col.child(div().flex().items_center().child(self.office_icon_btn(
+                        compact,
+                        format!("office-subtask-open-{}", task.id),
+                        LucideIcon::Plus,
+                        "하위 작업 추가",
+                        false,
+                        cx,
+                        move |this, window, cx| {
+                            this.office_ui.active_subtask_task_id = Some(task_id_for_add.clone());
+                            this.office_ui.subtask_title_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+                            window.focus(&this.office_ui.subtask_title_input.read(cx).focus_handle(cx), cx);
+                            cx.notify();
+                        },
+                    )))
+                }
+            })
+            .into_any_element()
+    }
+
+    fn office_live_feed_section(&self, snap: &AppSnapshot) -> AnyElement {
+        let t = self.theme;
+        div()
+            .id("office-live-feed")
+            .w_full()
+            .min_w_0()
+            .p_4()
+            .rounded(px(RADIUS_CARD_XL))
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(t.surface_elevated)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(lucide_icon(LucideIcon::Activity, 16.0, t.text_accent))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child("live.feed — 오늘의 기록"),
+                    ),
+            )
+            .when(!snap.office.rooms.is_empty(), |col| {
+                col.child(div().w_full().min_w_0().flex().flex_wrap().gap_2().children(snap.office.rooms.iter().map(
+                    |room| {
+                        let bubble = if room.status_bubble.trim().is_empty() {
+                            "대기 중"
+                        } else {
+                            room.status_bubble.as_str()
+                        };
+                        div()
+                            .flex_1()
+                            .min_w(px(200.))
+                            .p_2p5()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .bg(t.surface_panel)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(avatars::pixel_room_avatar(&room.avatar_key, room.status, 32.0, &t))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text_primary)
+                                                    .child(room.name.clone()),
+                                            )
+                                            .when(room.pending_review_count > 0, |r| {
+                                                r.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(t.text_warn)
+                                                        .child(format!("확인 {}", room.pending_review_count)),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .truncate()
+                                            .child(bubble.to_string()),
+                                    ),
+                            )
+                    },
+                )))
+            })
+            .when(snap.office.feed.is_empty(), |col| {
+                col.child(div().text_xs().text_color(t.text_muted).child("아직 기록된 활동이 없습니다."))
+            })
+            .children(snap.office.feed.iter().map(|entry| {
+                let dot = match entry.level.as_str() {
+                    "warn" => t.status_warn,
+                    "error" => t.status_danger,
+                    "ok" => t.status_ok,
+                    _ => t.status_info,
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(RADIUS_INPUT_MD))
+                    .bg(t.surface_panel)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size_1p5().flex_none().rounded_full().bg(dot))
+                    .child(div().text_xs().text_color(t.text_muted).child(format_hhmm(entry.at)))
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(RADIUS_PILL))
+                            .bg(t.surface_strong)
+                            .text_xs()
+                            .text_color(t.text_secondary)
+                            .child(entry.room_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .child(entry.actor.clone()),
+                    )
+                    .child(div().flex_1().min_w_0().text_xs().text_color(t.text_secondary).child(entry.message.clone()))
+            }))
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------ Tab 3: 정기 업무
+
+    fn office_schedules_tab(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+
+        let safety_banner = div()
+            .id("office-schedule-safety-banner")
+            .w_full()
+            .min_w_0()
+            .p_4()
+            .rounded(px(RADIUS_CARD_LG))
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(t.surface_panel)
+            .flex()
+            .items_start()
+            .gap_2()
+            .child(lucide_icon(LucideIcon::Clock, 16.0, t.text_accent))
+            .child(
+                div().flex_1().min_w_0().text_sm().text_color(t.text_secondary).child(
+                    "등록된 정기 업무는 예약 시각에 초안·임시저장까지 자동 준비한 뒤 확인 대기 상태로 멈춥니다. 최종 외부 발행과 비밀번호 입력은 자동 실행되지 않습니다.",
+                ),
+            );
+
+        let toolbar = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child(format!("정기 업무 ({})", snap.office.schedules.len())),
+            )
+            .when(snap.is_owner, |row| {
+                let default_rid =
+                    snap.selected_office_room_id.clone().or_else(|| snap.office.rooms.first().map(|r| r.id.clone()));
+                row.child(self.office_icon_btn(
+                    compact,
+                    "office-add-schedule-btn",
+                    LucideIcon::Plus,
+                    "+ 새 정기 업무",
+                    false,
+                    cx,
+                    move |this, window, cx| this.open_new_schedule_editor(default_rid.clone(), window, cx),
+                ))
+            });
+
+        let editor = (snap.is_owner && self.office_ui.show_schedule_editor)
+            .then(|| self.office_schedule_editor(compact, snap, cx));
+
+        let list = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(snap.office.schedules.is_empty(), |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .p_4()
+                        .rounded(px(RADIUS_CARD_LG))
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .bg(t.surface_panel)
+                        .text_sm()
+                        .text_color(t.text_muted)
+                        .child("등록된 정기 업무가 없습니다."),
+                )
+            })
+            .children(snap.office.schedules.iter().map(|sched| self.office_schedule_card(compact, snap, sched, cx)));
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(safety_banner)
+            .child(toolbar)
+            .when_some(editor, |d, form| d.child(form))
+            .child(list)
+            .into_any_element()
+    }
+
+    fn office_schedule_editor(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let is_editing = self.office_ui.editing_schedule_id.is_some();
+        let current_room = self
+            .office_ui
+            .schedule_room_id
+            .as_deref()
+            .or(snap.selected_office_room_id.as_deref())
+            .or_else(|| snap.office.rooms.first().map(|r| r.id.as_str()));
+        let current_cron = self.office_ui.schedule_cron_input.read(cx).text().trim().to_string();
+
+        div()
+            .id("office-schedule-editor")
+            .w_full()
+            .min_w_0()
+            .p_4()
+            .rounded(px(RADIUS_CARD_XL))
+            .border_1()
+            .border_color(t.border_focus)
+            .bg(t.surface_elevated)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_primary).child(if is_editing {
+                "정기 업무 편집"
+            } else {
+                "새 정기 업무 등록"
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().text_color(t.text_secondary).child("담당 방"))
+                    .child(div().flex().flex_wrap().gap_1p5().children(snap.office.rooms.iter().map(|room| {
+                        let active = current_room == Some(room.id.as_str());
+                        let rid = room.id.clone();
+                        self.chip(
+                            compact,
+                            format!("office-sched-room-{}", room.id),
+                            &room.name,
+                            active,
+                            cx,
+                            move |this, _, cx| {
+                                this.office_ui.schedule_room_id = Some(rid.clone());
+                                cx.notify();
+                            },
+                        )
+                    }))),
+            )
+            .child(self.field(&self.office_ui.schedule_name_input))
+            .child(self.field(&self.office_ui.schedule_prompt_input))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().text_color(t.text_secondary).child("대표 스킬"))
+                    .child(div().flex().flex_wrap().gap_1p5().children(REPRESENTATIVE_SKILL_OPTIONS.iter().map(
+                        |&(label, opt)| {
+                            let active = self.office_ui.schedule_representative_skill.as_deref() == opt;
+                            let opt_owned = opt.map(str::to_string);
+                            self.chip(
+                                compact,
+                                format!("office-sched-skill-{label}"),
+                                label,
+                                active,
+                                cx,
+                                move |this, _, cx| {
+                                    this.office_ui.schedule_representative_skill = opt_owned.clone();
+                                    cx.notify();
+                                },
+                            )
+                        },
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(div().text_xs().text_color(t.text_secondary).child("실행 주기 (Cron)"))
+                    .child(div().flex().flex_wrap().gap_1p5().children(CRON_PRESETS.iter().map(|&(label, expr)| {
+                        let active = current_cron == expr;
+                        let expr_owned = expr.to_string();
+                        self.chip(
+                            compact,
+                            format!("office-cron-preset-{label}"),
+                            label,
+                            active,
+                            cx,
+                            move |this, window, cx| {
+                                this.office_ui
+                                    .schedule_cron_input
+                                    .update(cx, |inp, cx| inp.set_text(&expr_owned, window, cx));
+                                cx.notify();
+                            },
+                        )
+                    })))
+                    .child(self.field(&self.office_ui.schedule_cron_input)),
+            )
+            .when_some(self.office_ui.schedule_form_error.clone(), |d, err| {
+                d.child(div().text_xs().text_color(t.text_danger).child(err))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.btn_primary(compact, "office-schedule-save", "저장", cx, |this, window, cx| {
+                        this.submit_office_schedule(window, cx);
+                    }))
+                    .child(self.btn_secondary(compact, "office-schedule-cancel", "취소", cx, |this, _, cx| {
+                        this.office_ui.show_schedule_editor = false;
+                        this.office_ui.editing_schedule_id = None;
+                        this.office_ui.schedule_form_error = None;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn office_schedule_card(
+        &self,
+        compact: bool,
+        snap: &AppSnapshot,
+        sched: &OfficeScheduleWire,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let room_name = snap
+            .office
+            .rooms
+            .iter()
+            .find(|r| r.id == sched.room_id)
+            .map(|r| r.name.as_str())
+            .unwrap_or(sched.room_id.as_str());
+        let sched_toggle = sched.clone();
+        let sched_edit = sched.clone();
+        let sched_run_id = sched.id.clone();
+        let sched_del_id = sched.id.clone();
+        let sched_del_confirm = sched.id.clone();
+        let confirming_del = self.pending_confirm == Some(ConfirmAction::DeleteOfficeSchedule(sched.id.clone()));
+
+        div()
+            .id(SharedString::from(format!("office-schedule-card-{}", sched.id)))
+            .w_full()
+            .min_w_0()
+            .p_4()
+            .rounded(px(RADIUS_CARD_XL))
+            .border_1()
+            .border_color(t.border_strong)
+            .bg(t.surface_elevated)
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().size_2().flex_none().rounded_full().bg(if sched.enabled {
+                                t.status_ok
+                            } else {
+                                t.text_muted
+                            }))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(sched.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(t.surface_strong)
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(room_name.to_string()),
+                            )
+                            .when_some(sched.representative_skill.clone(), |row, skill| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(RADIUS_PILL))
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .bg(t.surface_panel)
+                                        .text_xs()
+                                        .text_color(t.text_accent)
+                                        .child(skill),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if sched.enabled { t.status_ok } else { t.text_muted })
+                            .child(if sched.enabled { "활성" } else { "일시정지" }),
+                    ),
+            )
+            .child(div().text_sm().text_color(t.text_secondary).child(sched.prompt.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .text_xs()
+                    .text_color(t.text_muted)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(lucide_icon(LucideIcon::Clock, 12.0, t.text_muted))
+                            .child(sched.cron_expr.clone()),
+                    )
+                    .child(format!("다음 실행: {}", format_schedule_time(sched.next_run_at)))
+                    .child(format!("최근 실행: {}", format_schedule_time(sched.last_run_at)))
+                    .when_some(sched.last_status.clone(), |row, st| row.child(format!("최근 결과: {st}"))),
+            )
+            .when(snap.is_owner, |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(self.chip(
+                            compact,
+                            format!("office-sched-toggle-{}", sched.id),
+                            if sched.enabled { "일시정지" } else { "활성화" },
+                            sched.enabled,
+                            cx,
+                            move |this, _, cx| {
+                                this.dispatch_office_intent(
+                                    AppIntent::SaveOfficeSchedule {
+                                        schedule_id: Some(sched_toggle.id.clone()),
+                                        room_id: sched_toggle.room_id.clone(),
+                                        name: sched_toggle.name.clone(),
+                                        prompt: sched_toggle.prompt.clone(),
+                                        representative_skill: sched_toggle.representative_skill.clone(),
+                                        cron_expr: sched_toggle.cron_expr.clone(),
+                                        enabled: !sched_toggle.enabled,
+                                    },
+                                    Some(if sched_toggle.enabled {
+                                        "정기 업무를 일시정지했습니다"
+                                    } else {
+                                        "정기 업무를 활성화했습니다"
+                                    }),
+                                    cx,
+                                );
+                            },
+                        ))
+                        .child(self.office_icon_btn(
+                            compact,
+                            format!("office-sched-run-{}", sched.id),
+                            LucideIcon::Play,
+                            "지금 실행",
+                            false,
+                            cx,
+                            move |this, _, cx| {
+                                this.dispatch_office_intent(
+                                    AppIntent::RunOfficeScheduleNow { schedule_id: sched_run_id.clone() },
+                                    Some("정기 업무 즉시 실행을 요청했습니다"),
+                                    cx,
+                                );
+                            },
+                        ))
+                        .child(self.office_icon_btn(
+                            compact,
+                            format!("office-sched-edit-{}", sched.id),
+                            LucideIcon::Edit3,
+                            "편집",
+                            false,
+                            cx,
+                            move |this, window, cx| this.open_edit_schedule_editor(&sched_edit, window, cx),
+                        ))
+                        .child(if confirming_del {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(self.office_icon_btn(
+                                    compact,
+                                    format!("office-sched-del-ok-{sched_del_id}"),
+                                    LucideIcon::Trash2,
+                                    "정말 삭제",
+                                    true,
+                                    cx,
+                                    move |this, _, cx| {
+                                        this.pending_confirm = None;
+                                        this.dispatch_office_intent(
+                                            AppIntent::DeleteOfficeSchedule { schedule_id: sched_del_confirm.clone() },
+                                            Some("정기 업무를 삭제했습니다"),
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .child(self.btn_secondary(
+                                    compact,
+                                    format!("office-sched-del-cancel-{sched_del_id}"),
+                                    "취소",
+                                    cx,
+                                    |this, _, cx| {
+                                        this.pending_confirm = None;
+                                        cx.notify();
+                                    },
+                                ))
+                                .into_any_element()
+                        } else {
+                            self.office_icon_btn(
+                                compact,
+                                format!("office-sched-del-{sched_del_id}"),
+                                LucideIcon::Trash2,
+                                "삭제",
+                                true,
+                                cx,
+                                move |this, _, cx| {
+                                    this.pending_confirm =
+                                        Some(ConfirmAction::DeleteOfficeSchedule(sched_del_id.clone()));
+                                    cx.notify();
+                                },
+                            )
+                            .into_any_element()
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+}

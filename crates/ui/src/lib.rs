@@ -2,11 +2,13 @@
 //! this renders `AppFacade` projections (`AppSnapshot` / `AdminPanelVm`) and dispatches `AppIntent`s.
 //! Visual styling binds exclusively to `DesignTokens` (`tokens.rs` ↔ root `DESIGN.md` Coinbase).
 
+pub mod avatars;
 pub mod icons;
 pub mod input;
 pub mod markdown;
 pub mod motion;
 pub mod native_ios_input;
+mod office;
 pub mod tokens;
 
 pub use tokens::*;
@@ -21,7 +23,7 @@ use input::{EscapePressed, Submitted, TextInput, selectable_text, selectable_tex
 use pao_client::facade::{
     ActiveSessionVm, AdminResource, AppFacade, AppIntent, AppSection, AppSnapshot, AppearanceMode,
     DEFAULT_CHAT_PAGE_SIZE, DispatchAck, FacadeError, MediaViewState, SessionMode, SessionSummaryVm,
-    agent_display_label, agent_short_label, auto_assign_session_mode, is_always_ask_tool,
+    UnifiedWorkflowCardVm, agent_display_label, agent_short_label, auto_assign_session_mode, is_always_ask_tool,
 };
 use pao_client::{ClientEvent, Connection, Item, TurnMetrics};
 use pao_protocol::*;
@@ -103,6 +105,7 @@ pub type Connector = Box<dyn Fn(&str) -> Result<(Connection, UnboundedReceiver<C
 enum View {
     Home,
     Chat,
+    Office,
     Approvals,
     BrowserView,
     Artifacts,
@@ -141,12 +144,14 @@ const F_PASSWORD: &str = "비밀번호 (수정 시 비우면 유지)";
 
 /// Two-step confirmation state for irreversible destructive actions (`UX-A05`).
 #[derive(Clone, PartialEq, Eq)]
-enum ConfirmAction {
+pub(crate) enum ConfirmAction {
     EmergencyStop,
     CloseSession(SessionId),
     DeleteFavorite(String),
     RevokeDevice(String),
     DeleteAccount(String),
+    DeleteOfficeRoom(String),
+    DeleteOfficeSchedule(String),
 }
 
 struct AccountForm {
@@ -243,6 +248,8 @@ pub struct ChatApp {
     toast_seq: u64,
     /// Monotonic generation for attached transport event loops so re-pairing ignores stale disconnects.
     connection_gen: u64,
+    /// Local editor/form inputs for `AI 사무실` (`crates/ui/src/office.rs`).
+    office_ui: office::OfficeUiState,
 }
 
 fn image_format(p: &Path) -> Option<ImageFormat> {
@@ -272,7 +279,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 /// Translates English host/protocol/network error messages into clear Korean for the UI.
-fn localize_error_message(raw: &str) -> String {
+pub(crate) fn localize_error_message(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "알 수 없는 오류가 발생했습니다.".into();
@@ -323,6 +330,9 @@ fn localize_error_message(raw: &str) -> String {
     }
     if lower.contains("invite") || lower.contains("pairing code") || lower.contains("pair code") {
         return "초대 코드 형식이 올바르지 않거나 만료되었습니다. Mac에서 다시 복사해 주세요.".into();
+    }
+    if lower.contains("requires host owner permission") || lower.contains("owneronlyforbidden") {
+        return "소유자 전용 기능입니다.".into();
     }
     if lower.contains("unauthorized")
         || lower.contains("invalid token")
@@ -716,6 +726,7 @@ impl ChatApp {
             cx.new(|cx| TextInput::new(cx, "새 세션 커스텀 모델 ID (선택)", "").single_line());
         let skill_path_input =
             cx.new(|cx| TextInput::new(cx, "스킬 폴더 경로 (예: /path/to/my-skill)", "").single_line());
+        let office_ui = office::OfficeUiState::new(window, cx);
 
         cx.subscribe_in(&composer, window, |this, _, _: &Submitted, window, cx| this.send_message(window, cx)).detach();
         cx.subscribe_in(&composer, window, |this, _, _: &EscapePressed, _, cx| this.handle_escape(cx)).detach();
@@ -806,6 +817,7 @@ impl ChatApp {
             toast: None,
             toast_seq: 0,
             connection_gen: 0,
+            office_ui,
         };
         if let Some((conn, events)) = conn {
             this.attach(conn, events, cx);
@@ -856,6 +868,7 @@ impl ChatApp {
                 let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::UncertainPublishes));
                 let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Providers));
                 let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Skills));
+                let _ = self.facade.dispatch(AppIntent::RefreshOffice);
             }
             ClientEvent::Host(HostMsg::CommandResult { cmd_id, outcome: Outcome::Ok { session_id: Some(_), .. } })
                 if self.facade.is_pending_create(*cmd_id) =>
@@ -939,6 +952,14 @@ impl ChatApp {
         if trimmed.eq_ignore_ascii_case("home") || trimmed == "홈" {
             return self.open_home(cx);
         }
+        if trimmed.eq_ignore_ascii_case("office")
+            || trimmed.eq_ignore_ascii_case("ai_office")
+            || trimmed.eq_ignore_ascii_case("ai-office")
+            || trimmed == "사무실"
+            || trimmed == "AI 사무실"
+        {
+            return self.open_office(cx);
+        }
         if trimmed.eq_ignore_ascii_case("approvals") || trimmed == "승인함" {
             return self.open_approvals(cx);
         }
@@ -991,6 +1012,13 @@ impl ChatApp {
         self.view = View::Home;
         self.open_select = None;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Home));
+        cx.notify();
+    }
+
+    fn open_office(&mut self, cx: &mut Context<Self>) {
+        self.view = View::Office;
+        self.open_select = None;
+        let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Office));
         cx.notify();
     }
 
@@ -1048,6 +1076,7 @@ impl ChatApp {
         let section = match next {
             View::Home => AppSection::Home,
             View::Chat => AppSection::Chat,
+            View::Office => AppSection::Office,
             View::Approvals => AppSection::Approvals,
             View::BrowserView => AppSection::BrowserView,
             View::Artifacts => AppSection::Artifacts,
@@ -1992,11 +2021,15 @@ impl ChatApp {
     // ------------------------------------------------------------ navigation & sidebar
 
     fn nav_pills(&self, compact: bool, id: &'static str, badge_count: usize, cx: &mut Context<Self>) -> AnyElement {
+        let office_badge = self.facade.overview().office_pending_review_count as usize;
+        let office_label =
+            if office_badge > 0 { format!("AI 사무실 {office_badge}") } else { "AI 사무실".to_string() };
         let approvals_label =
             if badge_count > 0 { format!("승인함 {badge_count}") } else { "승인함".to_string() };
         let current_label = match self.view {
             View::Home => "홈".to_string(),
             View::Chat => "대화".to_string(),
+            View::Office => office_label.clone(),
             View::Approvals => approvals_label.clone(),
             View::BrowserView => "관전".to_string(),
             View::Artifacts => "결과물".to_string(),
@@ -2006,6 +2039,7 @@ impl ChatApp {
         let options = vec![
             ("홈".to_string(), self.view == View::Home, View::Home),
             ("대화".to_string(), self.view == View::Chat, View::Chat),
+            (office_label, self.view == View::Office, View::Office),
             (approvals_label, self.view == View::Approvals, View::Approvals),
             ("관전".to_string(), self.view == View::BrowserView, View::BrowserView),
             ("결과물".to_string(), self.view == View::Artifacts, View::Artifacts),
@@ -2020,6 +2054,7 @@ impl ChatApp {
                 let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                 cx.notify();
             }
+            View::Office => this.open_office(cx),
             View::Approvals => this.open_approvals(cx),
             View::BrowserView => this.open_browser_view(cx),
             View::Artifacts => this.open_artifacts(cx),
@@ -2545,13 +2580,25 @@ impl ChatApp {
                     }
                 }
             }
-            Item::WorkflowPlan { plan_id, title, steps, requires_confirmation, resolution } => {
+            Item::WorkflowPlan {
+                plan_id,
+                title,
+                steps,
+                requires_confirmation,
+                resolution,
+                batch_approval_notice,
+                representative_skill,
+            } => {
                 let status_dot = match resolution {
                     Some(true) => t.status_ok,
                     Some(false) => t.text_muted,
                     None if *requires_confirmation => t.status_info,
                     None => t.status_ok,
                 };
+                let rep_skill =
+                    representative_skill.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                let batch_notice =
+                    batch_approval_notice.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
                 let mut card = div()
                     .id(SharedString::from(format!("workflow-plan-{session_id}-{i}")))
                     .w_full()
@@ -2584,9 +2631,44 @@ impl ChatApp {
                                     .text_color(t.text_secondary)
                                     .child("작업 계획표"),
                             )
+                            .when_some(rep_skill, |row, skill| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(RADIUS_PILL))
+                                        .border_1()
+                                        .border_color(t.border_focus)
+                                        .bg(t.surface_panel)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_accent)
+                                        .child(format!("대표 스킬: {skill}")),
+                                )
+                            })
                             .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
                             .child(div().text_xs().text_color(t.text_muted).child(format!("총 {}단계", steps.len()))),
                     )
+                    .when_some(batch_notice, |col, notice| {
+                        col.child(
+                            div()
+                                .id(SharedString::from(format!("workflow-plan-batch-notice-{session_id}-{i}")))
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(RADIUS_INPUT_MD))
+                                .border_1()
+                                .border_color(t.border_focus)
+                                .bg(t.surface_panel)
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .child(div().mt_1p5().size_2().flex_none().rounded_full().bg(t.status_info))
+                                .child(div().flex_1().min_w_0().text_xs().text_color(t.text_primary).child(notice)),
+                        )
+                    })
                     .children(steps.iter().map(|step| {
                         div()
                             .w_full()
@@ -2745,6 +2827,7 @@ impl ChatApp {
         let t = self.theme;
         let title = match (self.view, session) {
             (View::Home, _) => "홈 · 진행 대시보드".to_string(),
+            (View::Office, _) => "AI 사무실".to_string(),
             (View::Approvals, _) => "승인함 · Uncertain 복구".to_string(),
             (View::BrowserView, _) => "브라우저 관전 (수신 전용)".to_string(),
             (View::Settings, _) => "내 설정 (Personal Settings)".to_string(),
@@ -3074,6 +3157,248 @@ impl ChatApp {
             })
     }
 
+    /// Collapsible live unified workflow progress card rendered inside the parent chat (`ORCH-12`, `ORCH-13`).
+    fn unified_workflow_card(&self, compact: bool, wf: &UnifiedWorkflowCardVm, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let wf_id = wf.workflow_id;
+        let status_dot = if wf.awaiting_review {
+            t.status_warn
+        } else if wf.finished {
+            t.status_ok
+        } else {
+            t.status_info
+        };
+        let status_text = if wf.awaiting_review {
+            "확인 대기"
+        } else if wf.finished {
+            "완료"
+        } else {
+            "진행 중"
+        };
+        let progress_pill = format!("{}/{} · {}", wf.completed_steps, wf.total_steps, status_text);
+        let overall_summary = wf
+            .finished
+            .then(|| wf.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .flatten();
+
+        div()
+            .id(SharedString::from(format!("unified-workflow-{wf_id}")))
+            .w_full()
+            .min_w_0()
+            .max_w(px(760.))
+            .flex_shrink_0()
+            .p_3()
+            .rounded(px(RADIUS_CARD_LG))
+            .border_1()
+            .border_color(if wf.awaiting_review { t.status_warn } else { t.border_strong })
+            .bg(t.surface_elevated)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().size_2().flex_none().rounded_full().bg(status_dot))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(wf.name.clone()),
+                            )
+                            .when(wf.batch_approved, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(RADIUS_PILL))
+                                        .border_1()
+                                        .border_color(t.border_focus)
+                                        .bg(t.surface_panel)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_accent)
+                                        .child("일괄 승인"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(t.surface_strong)
+                                    .text_xs()
+                                    .text_color(if wf.awaiting_review { t.text_warn } else { t.text_secondary })
+                                    .child(progress_pill),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("toggle-unified-workflow-{wf_id}")))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3())
+                            .when(!compact, |d| d.px_2().py_1())
+                            .rounded(px(RADIUS_PILL))
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .bg(t.surface_strong)
+                            .text_xs()
+                            .text_color(t.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(t.border_focus).text_color(t.text_primary))
+                            .active(|s| s.opacity(0.75))
+                            .child(if wf.collapsed { "펼치기" } else { "접기" })
+                            .child(lucide_icon(
+                                if wf.collapsed { LucideIcon::ChevronDown } else { LucideIcon::ChevronUp },
+                                13.0,
+                                t.text_secondary,
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let _ = this.facade.dispatch(AppIntent::ToggleWorkflowCardCollapsed(wf_id));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(!wf.collapsed, |col| {
+                col.child(div().w_full().min_w_0().flex().flex_col().gap_1p5().children(wf.steps.iter().map(|step| {
+                    let step_dot = if step.is_failed {
+                        t.status_danger
+                    } else if step.is_done {
+                        t.status_ok
+                    } else if step.is_running {
+                        t.status_info
+                    } else {
+                        t.text_muted
+                    };
+                    let bounded_summary = step
+                        .summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| truncate_chars(s, 220));
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_2()
+                        .rounded(px(RADIUS_INPUT_MD))
+                        .bg(t.surface_panel)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().size_1p5().flex_none().rounded_full().bg(step_dot))
+                                .when_some(step.role_id.clone(), |row, role| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(t.surface_strong)
+                                            .text_xs()
+                                            .text_color(t.text_secondary)
+                                            .child(role),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .child(step.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(RADIUS_PILL))
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .bg(t.surface_elevated)
+                                        .text_xs()
+                                        .text_color(if step.is_failed {
+                                            t.text_danger
+                                        } else if step.is_done {
+                                            t.status_ok
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .child(step.state_label.clone()),
+                                ),
+                        )
+                        .when_some(bounded_summary, |row, sum| {
+                            row.child(div().w_full().min_w_0().text_xs().text_color(t.text_secondary).child(sum))
+                        })
+                        .when(!step.artifact_ids.is_empty(), |row| {
+                            row.child(div().flex().flex_wrap().items_center().gap_1().children(
+                                step.artifact_ids.iter().map(|art| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(RADIUS_PILL))
+                                        .border_1()
+                                        .border_color(t.border_subtle)
+                                        .bg(t.surface_elevated)
+                                        .text_xs()
+                                        .text_color(t.text_secondary)
+                                        .child(lucide_icon(LucideIcon::FileText, 11.0, t.text_accent))
+                                        .child(art.clone())
+                                }),
+                            ))
+                        })
+                })))
+                .when_some(overall_summary, |body, sum| {
+                    body.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .bg(t.surface_strong)
+                            .text_xs()
+                            .text_color(t.text_primary)
+                            .child(sum),
+                    )
+                })
+            })
+            .into_any_element()
+    }
+
     fn chat(
         &self,
         compact: bool,
@@ -3122,9 +3447,14 @@ impl ChatApp {
                 )
             })
             .unwrap_or_default();
+        let unified_cards: Vec<AnyElement> = session
+            .map(|s| s.unified_workflows.iter().map(|wf| self.unified_workflow_card(compact, wf, cx)).collect())
+            .unwrap_or_default();
         let running = session.is_some_and(|s| s.summary.busy);
         let agent_name = session.map(|s| agent_display_label(s.summary.agent)).unwrap_or("에이전트");
-        let empty = session.is_none_or(|s| s.items.is_empty() && s.streaming.is_empty() && !s.summary.busy);
+        let empty = session.is_none_or(|s| {
+            s.items.is_empty() && s.unified_workflows.is_empty() && s.streaming.is_empty() && !s.summary.busy
+        });
         let has_more_history = session.is_some_and(|s| s.has_more_history);
         let active_sid = session.map(|s| s.summary.id);
         let offset = self.scroll.offset();
@@ -3205,6 +3535,7 @@ impl ChatApp {
                         )
                     })
                     .children(items)
+                    .children(unified_cards)
                     .when(!streaming_blocks.is_empty(), |d| {
                         d.child(
                             div()
@@ -6653,9 +6984,11 @@ impl ChatApp {
         let busy_only = self.facade.session_busy_only();
         let filtered = self.facade.filtered_sessions();
 
-        let items: [(View, &str, LucideIcon, Option<usize>); 7] = [
+        let office_badge = overview.office_pending_review_count as usize;
+        let items: [(View, &str, LucideIcon, Option<usize>); 8] = [
             (View::Home, "홈", LucideIcon::Home, None),
             (View::Chat, "대화", LucideIcon::MessageSquare, None),
+            (View::Office, "AI 사무실", LucideIcon::Building2, (office_badge > 0).then_some(office_badge)),
             (View::Approvals, "승인함", LucideIcon::ShieldCheck, (inbox_badge > 0).then_some(inbox_badge)),
             (View::BrowserView, "관전", LucideIcon::Eye, None),
             (View::Artifacts, "결과물", LucideIcon::Folder, None),
@@ -7046,6 +7379,7 @@ impl ChatApp {
                                         let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                                         cx.notify();
                                     }
+                                    View::Office => this.open_office(cx),
                                     View::Approvals => this.open_approvals(cx),
                                     View::BrowserView => this.open_browser_view(cx),
                                     View::Artifacts => this.open_artifacts(cx),
@@ -7173,6 +7507,7 @@ impl Render for ChatApp {
         let inbox_badge = snap.pending_approvals.len() + snap.uncertain_publishes.len();
         let body: AnyElement = match (self.view, snap.active_session.as_ref()) {
             (View::Home, _) => self.home_view(compact, &snap, cx),
+            (View::Office, _) => self.office_view(compact, &snap, cx),
             (View::Approvals, _) => self.approvals_view(compact, &snap, cx),
             (View::BrowserView, _) => self.browser_view(compact, &snap, cx),
             (View::Settings, _) => self.settings_view(compact, connected, cx),
@@ -7445,6 +7780,8 @@ mod tests {
         // Zero-emoji invariant across all `crates/ui/src/` source files.
         let ui_sources = [
             ("lib.rs", include_str!("lib.rs")),
+            ("avatars.rs", include_str!("avatars.rs")),
+            ("office.rs", include_str!("office.rs")),
             ("icons.rs", include_str!("icons.rs")),
             ("tokens.rs", include_str!("tokens.rs")),
             ("input.rs", include_str!("input.rs")),
@@ -7790,6 +8127,7 @@ mod tests {
             active_activity: Some("Read 실행 중 (crates/ui/src/lib.rs)".to_string()),
             assistant_routes: HashMap::new(),
             assistant_metrics: HashMap::new(),
+            unified_workflows: vec![],
         };
         let (model_info, activity_info) = format_active_work_status(&vm);
         assert_eq!(model_info, "claude-cli · claude-sonnet-4-5 (개발자 · standard)");
@@ -7976,5 +8314,56 @@ mod tests {
             lib_src.contains("connection_gen"),
             "App::attach must guard old event loops with a connection generation counter"
         );
+    }
+
+    #[test]
+    fn ai_office_three_tabs_aside_seven_menus_and_unified_card_have_zero_emojis() {
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        let office_src = include_str!("office.rs");
+
+        // 1. Aside navigation exposes AI Office with LucideIcon::Building2 and all 7 primary menus (`UX-03@2`).
+        let aside_idx = lib_src.find("fn aside_nav(").expect("missing aside_nav");
+        let render_idx = lib_src[aside_idx..].find("impl Render for ChatApp").expect("missing Render impl");
+        let aside_src = &lib_src[aside_idx..aside_idx + render_idx];
+        assert!(aside_src.contains("LucideIcon::Building2"), "aside_nav must render AI Office with Building2 icon");
+        let primary_menus =
+            ["\"대화\"", "\"AI 사무실\"", "\"승인함\"", "\"관전\"", "\"결과물\"", "\"관리\"", "\"내설정\""];
+        let mut prev_pos = 0usize;
+        for menu in primary_menus {
+            let pos = aside_src.find(menu).unwrap_or_else(|| panic!("aside_nav missing menu {menu}"));
+            assert!(pos >= prev_pos, "aside_nav menu {menu} out of expected order");
+            prev_pos = pos;
+        }
+
+        // 2. AI Office 3-tab UI markers and zero forbidden emojis.
+        for token in ["사무실", "업무 현황", "정기 업무", "live.feed", "하위 작업 추가", "pixel_room_avatar"]
+        {
+            assert!(office_src.contains(token), "office.rs missing required token `{token}`");
+        }
+        for (line_no, line) in office_src.lines().enumerate() {
+            for ch in line.chars() {
+                let cp = ch as u32;
+                assert!(
+                    !is_forbidden_ui_emoji_codepoint(cp),
+                    "forbidden emoji/pictogram U+{cp:04X} found in crates/ui/src/office.rs:{}",
+                    line_no + 1
+                );
+            }
+        }
+
+        // 3. Parent chat renders collapsible unified_workflows card and batch_approval_notice.
+        for token in [
+            "unified_workflows",
+            "ToggleWorkflowCardCollapsed",
+            "batch_approval_notice",
+            "representative_skill",
+            "일괄 승인",
+        ] {
+            assert!(lib_src.contains(token), "lib.rs missing required unified workflow token `{token}`");
+        }
+
+        // 4. OwnerOnlyForbidden localizes cleanly to Korean.
+        assert_eq!(localize_error_message(&FacadeError::OwnerOnlyForbidden.to_string()), "소유자 전용 기능입니다.");
     }
 }
