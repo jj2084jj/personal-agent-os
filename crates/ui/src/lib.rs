@@ -3548,6 +3548,45 @@ impl ChatApp {
                     )
                 })
             })
+            .when(wf.awaiting_review, |card| {
+                card.child(
+                    div()
+                        .id(SharedString::from(format!("unified-workflow-review-actions-{wf_id}")))
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .pt_1()
+                        .child(self.btn_primary(
+                            compact,
+                            format!("wf-review-confirm-{wf_id}"),
+                            "확인",
+                            cx,
+                            move |this, _, cx| {
+                                let _ = this.facade.dispatch(AppIntent::ResolveWorkflowReview { workflow_id: wf_id });
+                                this.show_toast("확인 완료 처리했습니다", cx);
+                            },
+                        ))
+                        .child(self.btn_secondary(
+                            compact,
+                            format!("wf-review-ask-{wf_id}"),
+                            "질문하기",
+                            cx,
+                            move |this, window, cx| {
+                                let _ = this.facade.dispatch(AppIntent::ResolveWorkflowReview { workflow_id: wf_id });
+                                this.auto_follow_bottom = true;
+                                this.scroll.scroll_to_bottom();
+                                #[cfg(not(target_os = "ios"))]
+                                window.focus(&this.composer.read(cx).focus_handle(cx), cx);
+                                #[cfg(target_os = "ios")]
+                                let _ = window;
+                                this.show_toast("완료 처리됨 · 이어서 질문이나 수정 요청을 입력하세요", cx);
+                            },
+                        )),
+                )
+            })
             .into_any_element()
     }
 
@@ -8633,6 +8672,23 @@ mod tests {
                 !office_src.contains(forbidden),
                 "office.rs must not duplicate '+' alongside LucideIcon::Plus: found {forbidden}"
             );
+        }
+    }
+
+    #[test]
+    fn awaiting_review_workflow_card_renders_confirm_and_ask_buttons() {
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+
+        for token in [
+            "unified-workflow-review-actions-",
+            "wf-review-confirm-",
+            "wf-review-ask-",
+            "\"확인\"",
+            "\"질문하기\"",
+            "AppIntent::ResolveWorkflowReview",
+        ] {
+            assert!(lib_src.contains(token), "lib.rs missing awaiting_review action token `{token}`");
         }
     }
 }

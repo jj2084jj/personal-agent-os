@@ -4,9 +4,11 @@
 //! Per-Device 3-Level AI Office Access & Live Revocation (`ORCH-15`),
 //! and AI Office Rooms, Subtasks, Live Feed & Guest Isolation (`UX-07`).
 
+mod common;
+
 use futures_util::{SinkExt, StreamExt};
 use pao_core::{Decision, PolicyCtx};
-use pao_host::engine::{Config, Engine};
+use pao_host::engine::Config;
 use pao_protocol::*;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -54,7 +56,8 @@ impl TestServer {
         let hello = pao_e2e::DeviceHello { pair_code: Some(code), device_name: "Guest iPhone".into() };
         let guest_dev = pao_host::devices::authorize(&data_dir, &pub_key, &hello).expect("authorize guest");
 
-        let engine = Engine::spawn(cfg, pao_store::Store::open_in_memory().expect("in-memory store")).expect("engine");
+        let engine = common::spawn_with_skills(cfg, pao_store::Store::open_in_memory().expect("in-memory store"))
+            .expect("engine");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
         let url = format!("ws://{}/ws", listener.local_addr().expect("local addr"));
 
@@ -513,7 +516,7 @@ async fn orch13_batch_approval_allows_intermediate_tools_but_keeps_publish_login
         mcp: Some((PathBuf::from("/usr/bin/true"), PathBuf::from("/usr/bin/true"))),
         ..Config::new(data_dir.clone())
     };
-    let engine = Engine::spawn(cfg, pao_store::Store::open_in_memory().expect("store")).expect("engine");
+    let engine = common::spawn_with_skills(cfg, pao_store::Store::open_in_memory().expect("store")).expect("engine");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("ws://{}/ws", listener.local_addr().expect("addr"));
     let gw = pao_host::server::Gateway::local(engine, "owner-secret".into(), data_dir.clone());
@@ -1009,7 +1012,7 @@ done
     let _guard = TempDirGuard(dir_canon.clone());
     let fake_cli = write_fake_cli(&dir_canon, "fake-dep.sh", fake_dep_script);
     let cfg = Config { claude_bin: fake_cli, mcp: None, ..Config::new(dir_canon.join("data")) };
-    let engine = Engine::spawn(cfg, pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let engine = common::spawn_with_skills(cfg, pao_store::Store::open_in_memory().unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     let gw = pao_host::server::Gateway::local(engine, "tok".into(), dir_canon.join("data"));
@@ -1146,7 +1149,7 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":5,"output_tokens":5}}
         mcp: Some((PathBuf::from("/usr/bin/true"), PathBuf::from("/usr/bin/true"))),
         ..Config::new(dir.join("data"))
     };
-    let engine = Engine::spawn(cfg, pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let engine = common::spawn_with_skills(cfg, pao_store::Store::open_in_memory().unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     let gw = pao_host::server::Gateway::local(engine, "tok".into(), dir.join("data"));
@@ -1218,7 +1221,8 @@ impl OfficeAccessTestServer {
             cfg.claude_bin = fake_claude;
             cfg.mcp = Some((PathBuf::from("/usr/bin/true"), PathBuf::from("/usr/bin/true")));
         }
-        let engine = Engine::spawn(cfg, pao_store::Store::open_in_memory().expect("in-memory store")).expect("engine");
+        let engine = common::spawn_with_skills(cfg, pao_store::Store::open_in_memory().expect("in-memory store"))
+            .expect("engine");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
         let url = format!("ws://{}/ws", listener.local_addr().expect("local addr"));
 
@@ -2023,7 +2027,8 @@ async fn orch15_v2_blog_chat_auto_trigger_builds_runtime_chain_for_owner_and_man
     let kw_dir = std::env::temp_dir().join(format!("pao-kw-check-{}", Uuid::now_v7()));
     let _kw_guard = TempDirGuard(kw_dir.clone());
     std::fs::create_dir_all(kw_dir.join("data")).unwrap();
-    let skills = pao_skills::Registry::load(&kw_dir.join("data")).expect("load builtin skills");
+    common::install_test_skills(&kw_dir.join("data"));
+    let skills = pao_skills::Registry::load(&kw_dir.join("data")).expect("load skills");
     for prompt in [
         "블로그 봇 돌려줘",
         "블로그봇 실행해줘",

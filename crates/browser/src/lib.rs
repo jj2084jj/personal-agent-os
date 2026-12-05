@@ -151,10 +151,48 @@ pub fn untrusted(text: &str) -> String {
     )
 }
 
-/// Only public http(s) navigation; blocks file:/javascript:/data: AND loopback/private/metadata SSRF targets.
+/// Public http(s) + local desktop/LAN navigation; blocks `file:`/`javascript:`/`data:` and cloud metadata SSRF targets.
+/// Set `PAO_ALLOW_LOOPBACK_BROWSER=0` to enforce strict public-only mode.
 pub fn check_url(url: &str) -> Result<(), String> {
-    let allow_loopback = std::env::var("PAO_ALLOW_LOOPBACK_BROWSER").ok().as_deref() == Some("1");
-    check_url_with_policy(url, allow_loopback)
+    let allow_local = std::env::var("PAO_ALLOW_LOOPBACK_BROWSER").ok().as_deref() != Some("0");
+    if allow_local { check_url_allowing_local(url) } else { check_url_with_policy(url, false) }
+}
+
+fn check_url_allowing_local(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.contains(char::is_whitespace) {
+        return Err(format!("only http(s) URLs are allowed: {url}"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .ok_or_else(|| format!("only http(s) URLs are allowed: {url}"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("invalid URL authority: {url}"));
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(format!("missing URL host: {url}"));
+    }
+    if host == "metadata.google.internal" || host.ends_with(".internal") {
+        return Err(format!("blocked metadata host: {host}"));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast(),
+            std::net::IpAddr::V6(v6) => v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        if blocked {
+            return Err(format!("blocked link-local/metadata IP: {ip}"));
+        }
+    }
+    Ok(())
 }
 
 /// Validates http(s) URL and rejects RFC1918/link-local/metadata/unspecified SSRF hosts

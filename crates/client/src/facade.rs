@@ -644,6 +644,11 @@ pub enum AppIntent {
     SetOfficeTaskFilter(OfficeTaskFilter),
     /// Toggles collapse state of a unified workflow progress card inside chat (`ORCH-12`).
     ToggleWorkflowCardCollapsed(WorkflowId),
+    /// Resolves an awaiting-review unified workflow card directly from chat (`확인` or `질문하기` / follow-up),
+    /// transitioning it to completed, dismissing it from the chat tail, and marking any linked AI Office task `Done`.
+    ResolveWorkflowReview {
+        workflow_id: WorkflowId,
+    },
     /// Owner only: creates or updates an AI Office room (`UX-07`).
     SaveOfficeRoom {
         room_id: Option<String>,
@@ -1018,6 +1023,7 @@ pub struct AppFacade<T: CommandTransport = Connection> {
     selected_office_room_id: Option<String>,
     office_task_filter: OfficeTaskFilter,
     collapsed_workflow_cards: HashSet<WorkflowId>,
+    dismissed_workflow_cards: HashSet<WorkflowId>,
 }
 
 impl<T: CommandTransport> AppFacade<T> {
@@ -1045,6 +1051,7 @@ impl<T: CommandTransport> AppFacade<T> {
             selected_office_room_id: None,
             office_task_filter: OfficeTaskFilter::default(),
             collapsed_workflow_cards: HashSet::new(),
+            dismissed_workflow_cards: HashSet::new(),
         }
     }
 
@@ -1306,6 +1313,16 @@ impl<T: CommandTransport> AppFacade<T> {
                     return Err(FacadeError::EmptyMessage);
                 }
                 let session_id = self.selected_session.ok_or(FacadeError::NoActiveSession)?;
+                let finished_wfs: Vec<WorkflowId> = self
+                    .state
+                    .workflows
+                    .iter()
+                    .filter(|wf| wf.parent_session_id == Some(session_id) && wf.finished.is_some())
+                    .map(|wf| wf.id)
+                    .collect();
+                for wf_id in finished_wfs {
+                    self.resolve_workflow_review_for(wf_id);
+                }
                 let id = self.send_cmd(Command::SendMessage { session_id, text: trimmed.to_string() })?;
                 self.pending_send_sessions.insert(session_id, (id, false));
                 Ok(DispatchAck::CommandSent(id))
@@ -1574,6 +1591,13 @@ impl<T: CommandTransport> AppFacade<T> {
                 }
                 Ok(DispatchAck::LocalStateChanged)
             }
+            AppIntent::ResolveWorkflowReview { workflow_id } => {
+                if let Some(cmd_id) = self.resolve_workflow_review_for(workflow_id) {
+                    Ok(DispatchAck::CommandSent(cmd_id))
+                } else {
+                    Ok(DispatchAck::LocalStateChanged)
+                }
+            }
             AppIntent::SaveOfficeRoom { room_id, name, description, avatar_key, skill_ids } => {
                 self.require_office_manage()?;
                 let id =
@@ -1748,11 +1772,34 @@ impl<T: CommandTransport> AppFacade<T> {
         }
     }
 
+    fn resolve_workflow_review_for(&mut self, workflow_id: WorkflowId) -> Option<CommandId> {
+        self.dismissed_workflow_cards.insert(workflow_id);
+        let mut linked_task_id: Option<String> = None;
+        if let Some(wf) = self.state.workflows.iter_mut().find(|w| w.id == workflow_id) {
+            wf.awaiting_review = false;
+            linked_task_id = wf.office_task_id.clone();
+        }
+        if linked_task_id.is_none() {
+            linked_task_id =
+                self.state.office.tasks.iter().find(|t| t.workflow_id == Some(workflow_id)).map(|t| t.id.clone());
+        }
+        if let Some(task_id) = linked_task_id
+            && self.can_manage_office()
+            && self.state.connected
+            && self.transport.is_some()
+        {
+            return self.send_cmd(Command::UpdateOfficeTaskStatus { task_id, status: OfficeTaskStatus::Done }).ok();
+        }
+        None
+    }
+
     fn project_unified_workflows(&self, parent_session_id: SessionId) -> Vec<UnifiedWorkflowCardVm> {
         self.state
             .workflows
             .iter()
-            .filter(|wf| wf.parent_session_id == Some(parent_session_id))
+            .filter(|wf| {
+                wf.parent_session_id == Some(parent_session_id) && !self.dismissed_workflow_cards.contains(&wf.id)
+            })
             .map(|wf| {
                 let mut completed_steps = 0usize;
                 let steps = wf
@@ -4462,5 +4509,177 @@ mod tests {
         assert_eq!(visible_ids, vec![parent], "legacy [Workflow \"...\"] step sessions must be hidden from sidebar");
         let overview_ids: Vec<SessionId> = app.overview().sessions.iter().map(|s| s.id).collect();
         assert_eq!(overview_ids, vec![parent]);
+    }
+
+    #[test]
+    fn resolve_workflow_review_and_followup_send_dismiss_card_and_complete_office_task() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+        app.on_event(&ClientEvent::Host(HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 1,
+            is_owner: true,
+            office_access: OfficeAccessLevel::Manage,
+        }));
+
+        let (parent_id, wf1_id, wf2_id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        app.on_event(&host_ev(
+            1,
+            parent_id,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: "/w".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: Some("room-blog".into()),
+            },
+        ));
+        assert_eq!(app.dispatch(AppIntent::SelectSession(parent_id)), Ok(DispatchAck::LocalStateChanged));
+
+        let make_spec = |name: &str, task_id: Option<&str>| WorkflowSpec {
+            name: name.into(),
+            workspace: "/w".into(),
+            steps: vec![StepSpec {
+                id: "draft".into(),
+                prompt: "초안".into(),
+                depends_on: vec![],
+                isolate: false,
+                timeout_secs: None,
+                role_id: Some("writer".into()),
+                profile_id: None,
+                model: None,
+                agent: None,
+            }],
+            max_parallel: 1,
+            budget_usd: None,
+            model: None,
+            agent: AgentKind::Claude,
+            parent_session_id: Some(parent_id),
+            batch_approved: true,
+            office_room_id: Some("room-blog".into()),
+            office_task_id: task_id.map(str::to_string),
+        };
+
+        // 1. Explicit ResolveWorkflowReview (`확인` / `질문하기`) marks workflow completed,
+        //    removes it from unified_workflows, and updates linked office_task_id -> Done.
+        app.on_event(&host_ev(
+            2,
+            wf1_id,
+            None,
+            EventBody::WorkflowStarted {
+                spec: make_spec("블로그 초안 1", Some("office-task-1")),
+                parent_session_id: Some(parent_id),
+                batch_approved: true,
+                office_room_id: Some("room-blog".into()),
+                office_task_id: Some("office-task-1".into()),
+            },
+        ));
+        app.on_event(&host_ev(
+            3,
+            wf1_id,
+            None,
+            EventBody::WorkflowFinished {
+                ok: true,
+                reason: None,
+                summary: Some("검토 대기".into()),
+                awaiting_review: true,
+            },
+        ));
+        assert_eq!(app.snapshot().active_session.unwrap().unified_workflows.len(), 1);
+
+        assert!(matches!(
+            app.dispatch(AppIntent::ResolveWorkflowReview { workflow_id: wf1_id }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert!(
+            app.snapshot().active_session.unwrap().unified_workflows.is_empty(),
+            "resolved workflow review card must disappear from chat tail"
+        );
+        assert!(
+            !app.snapshot().workflows.iter().find(|w| w.id == wf1_id).unwrap().awaiting_review,
+            "awaiting_review must transition to false (completed)"
+        );
+        assert_eq!(
+            app.transport.as_ref().unwrap().commands.borrow().last().map(|(_, c)| c.clone()),
+            Some(Command::UpdateOfficeTaskStatus { task_id: "office-task-1".into(), status: OfficeTaskStatus::Done })
+        );
+
+        // 2. Sending a follow-up message (추가 질문) while another workflow is awaiting_review
+        //    (linked via OfficeTaskWire.workflow_id) automatically resolves it to Done and dismisses it.
+        let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::OfficeState {
+                snapshot: OfficeSnapshotWire {
+                    rooms: vec![],
+                    tasks: vec![OfficeTaskWire {
+                        id: "office-task-2".into(),
+                        room_id: "room-blog".into(),
+                        title: "블로그 초안 2".into(),
+                        status: OfficeTaskStatus::AwaitingReview,
+                        workflow_id: Some(wf2_id),
+                        session_id: Some(parent_id),
+                        artifact_ids: vec![],
+                        summary: "초안 완료".into(),
+                        subtasks: vec![],
+                        created_at: now,
+                        updated_at: now,
+                    }],
+                    feed: vec![],
+                    schedules: vec![],
+                    total_pending_review: 1,
+                },
+            },
+        }));
+        app.on_event(&host_ev(
+            4,
+            wf2_id,
+            None,
+            EventBody::WorkflowStarted {
+                spec: make_spec("블로그 초안 2", None),
+                parent_session_id: Some(parent_id),
+                batch_approved: true,
+                office_room_id: Some("room-blog".into()),
+                office_task_id: None,
+            },
+        ));
+        app.on_event(&host_ev(
+            5,
+            wf2_id,
+            None,
+            EventBody::WorkflowFinished {
+                ok: true,
+                reason: None,
+                summary: Some("검토 대기 2".into()),
+                awaiting_review: true,
+            },
+        ));
+        assert_eq!(app.snapshot().active_session.unwrap().unified_workflows.len(), 1);
+
+        assert!(matches!(
+            app.dispatch(AppIntent::SendMessage {
+                text: "3번째 문단 톤을 좀 더 부드럽게 고쳐줘".into()
+            }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert!(
+            app.snapshot().active_session.unwrap().unified_workflows.is_empty(),
+            "follow-up message must dismiss finished/awaiting-review card so latest chat stays at bottom"
+        );
+        assert!(
+            !app.snapshot().workflows.iter().find(|w| w.id == wf2_id).unwrap().awaiting_review,
+            "follow-up message must transition awaiting_review to completed"
+        );
+        let cmds = app.transport.as_ref().unwrap().commands.borrow();
+        assert!(cmds.iter().any(|(_, c)| {
+            *c == Command::UpdateOfficeTaskStatus { task_id: "office-task-2".into(), status: OfficeTaskStatus::Done }
+        }));
+        assert!(cmds.iter().any(|(_, c)| {
+            *c == Command::SendMessage {
+                session_id: parent_id, text: "3번째 문단 톤을 좀 더 부드럽게 고쳐줘".into()
+            }
+        }));
     }
 }

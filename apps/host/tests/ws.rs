@@ -1,7 +1,9 @@
 //! Gateway: auth, version negotiation, replay-on-reconnect without duplicates.
 
+mod common;
+
 use futures_util::{SinkExt, StreamExt};
-use pao_host::engine::{Config, Engine};
+use pao_host::engine::Config;
 use pao_protocol::*;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -15,7 +17,7 @@ async fn server() -> (String, std::path::PathBuf) {
     let dir = dir.canonicalize().unwrap();
     let cfg = Config { approval_ttl_ms: 60_000, ..Config::new(dir.join("data")) };
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
-    let engine = Engine::spawn(cfg, pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let engine = common::spawn_with_skills(cfg, pao_store::Store::open_in_memory().unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     tokio::spawn(pao_host::server::serve(
@@ -114,7 +116,8 @@ async fn reconnect_replays_only_missed_events() {
 async fn device_role_cannot_pair_or_revoke_but_can_read() {
     let dir = std::env::temp_dir().join(format!("pao-ws-role-{}", Uuid::now_v7()));
     std::fs::create_dir_all(dir.join("data")).unwrap();
-    let engine = Engine::spawn(Config::new(dir.join("data")), pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let engine =
+        common::spawn_with_skills(Config::new(dir.join("data")), pao_store::Store::open_in_memory().unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     let gw = pao_host::server::Gateway {
@@ -181,7 +184,8 @@ async fn device_role_cannot_pair_or_revoke_but_can_read() {
 async fn per_device_session_token_authenticates_as_device_until_removed() {
     let dir = std::env::temp_dir().join(format!("pao-ws-dev-session-{}", Uuid::now_v7()));
     std::fs::create_dir_all(dir.join("data")).unwrap();
-    let engine = Engine::spawn(Config::new(dir.join("data")), pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let engine =
+        common::spawn_with_skills(Config::new(dir.join("data")), pao_store::Store::open_in_memory().unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     let sessions: pao_host::server::DeviceSessions = Default::default();
@@ -239,7 +243,8 @@ async fn artifacts_are_confined_to_the_session_workspace() {
     std::fs::write(dir.join("outside.txt"), "secret").unwrap();
     std::os::unix::fs::symlink(dir.join("outside.txt"), dir.join("ws/link.txt")).unwrap();
     std::fs::write(dir.join("ws/pic.png"), [0x89, b'P', b'N', b'G']).unwrap();
-    let engine = Engine::spawn(Config::new(dir.join("data")), pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let engine =
+        common::spawn_with_skills(Config::new(dir.join("data")), pao_store::Store::open_in_memory().unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     tokio::spawn(pao_host::server::serve(
@@ -335,7 +340,8 @@ async fn device_role_command_and_query_scoped_to_owner_device() {
         })
         .unwrap();
 
-    let engine = Engine::spawn(Config::new(data_dir.clone()), pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let engine =
+        common::spawn_with_skills(Config::new(data_dir.clone()), pao_store::Store::open_in_memory().unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     let sessions: pao_host::server::DeviceSessions = Default::default();
@@ -527,7 +533,8 @@ async fn ws_protocol_v1_e2e_favorites_providers_and_isolation() {
     let dev_a = pair("Device A");
     let dev_b = pair("Device B");
 
-    let engine = Engine::spawn(Config::new(data_dir.clone()), pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let engine =
+        common::spawn_with_skills(Config::new(data_dir.clone()), pao_store::Store::open_in_memory().unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     let sessions: pao_host::server::DeviceSessions = Default::default();
@@ -731,7 +738,8 @@ async fn browser_live_view_streams_only_while_watching_and_is_never_stored() {
     // SAFETY: set once before the host spawns any child; no other thread reads it concurrently.
     unsafe { std::env::set_var("PAO_FAKE_EGO_PIDS", &pids) };
 
-    let engine = Engine::spawn(Config::new(dir.join("data")), pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let engine =
+        common::spawn_with_skills(Config::new(dir.join("data")), pao_store::Store::open_in_memory().unwrap()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ws", listener.local_addr().unwrap());
     let gw = pao_host::server::Gateway {

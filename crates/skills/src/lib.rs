@@ -377,25 +377,23 @@ mod tests {
     #[test]
     fn builtins_load_and_resolve() {
         let r = Registry::load(&tmp()).unwrap();
-        assert_eq!(r.skills.len(), 7, "{:?}", r.warnings);
-        for id in [
-            "blog-pm",
-            "blog-writer",
-            "blog-evaluator",
-            "naver-blog",
-            "tistory-blog",
-            "browser-operator",
-            "image-inspector",
-        ] {
-            assert!(r.skills.contains_key(id), "missing builtin skill {id}");
+        assert!(r.skills.is_empty(), "{:?}", r.warnings);
+        assert_eq!(r.index(), "");
+    }
+
+    /// The former built-ins, installed the way a user would install them.
+    fn with_fixture_skills() -> PathBuf {
+        let d = tmp();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for entry in std::fs::read_dir(root).unwrap() {
+            install(&d, &entry.unwrap().path()).unwrap();
         }
-        assert_eq!(r.index().lines().count(), 7);
-        assert!(r.load_text("naver-blog").unwrap().contains("blog_draft_save"));
+        d
     }
 
     #[test]
     fn runtime_agent_skills_exist_and_respect_fixed_ceilings() {
-        let skills = Registry::load(&tmp()).unwrap();
+        let skills = Registry::load(&with_fixture_skills()).unwrap();
         let agents = pao_core::orchestration::AgentRegistry::with_defaults();
         for profile in agents.by_plane(pao_core::orchestration::AgentPlane::Runtime) {
             assert!(!profile.skill_ids.is_empty(), "runtime agent {} has no skills", profile.id);
@@ -505,7 +503,7 @@ mod tests {
 
     #[test]
     fn companion_chain_and_default_room_preserve_tool_ceilings() {
-        let r = Registry::load(&tmp()).unwrap();
+        let r = Registry::load(&with_fixture_skills()).unwrap();
 
         let naver = &r.skills["naver-blog"].manifest;
         assert!(naver.representative);

@@ -104,7 +104,11 @@ fn sandbox_settings(deny_read: &[std::path::PathBuf]) -> Value {
             "enabled": true,
             "autoAllowBashIfSandboxed": false,
             "allowUnsandboxedCommands": false,
-            "filesystem": { "denyRead": deny }
+            "filesystem": { "denyRead": deny },
+            "network": {
+                "allowLocalBinding": true,
+                "allowAllUnixSockets": true
+            }
         },
         // Without explicit ask rules Claude Code auto-allows "read-only" commands
         // (`ls`, Read in cwd) and the host never sees them (measured). With these,

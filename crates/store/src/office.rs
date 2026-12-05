@@ -21,9 +21,9 @@ const MAX_OFFICE_PROMPT_CHARS: usize = 8000;
 const MAX_OFFICE_ROOM_SKILLS: usize = 32;
 
 const DEFAULT_ROOMS: &[(&str, &str, &str, &str)] = &[
-    ("blog-room", "블로그실", "블로그 기획·초안 작성·채널 편집을 담당하는 공간", "blog"),
-    ("browser-room", "브라우저실", "웹 탐색·자료 수집·브라우저 자동화를 담당하는 공간", "browser"),
-    ("review-room", "검수실", "결과물 품질 검수·이미지 확인·최종 승인을 담당하는 공간", "review"),
+    ("dev-room", "개발", "AI회사에 개발 직무를 담당한다.", "dev"),
+    ("marketing-room", "마케팅", "AI회사에 마케팅 직무를 담당한다.", "marketing"),
+    ("ops-room", "운영팀", "AI회사에 운영 직무를 담당한다.", "ops"),
 ];
 
 /// Input payload for creating or synchronizing a workflow-backed AI Office task.
@@ -336,13 +336,48 @@ impl Store {
     // AI Office Rooms
     // ========================================================================
 
-    /// Idempotently seeds default role-based rooms (`blog-room`, `browser-room`, `review-room`)
-    /// grouped by `skill.default_room` when `office_rooms` is empty.
-    /// Never overwrites existing rooms or owner customizations on subsequent startups.
+    /// Idempotently seeds default team rooms (`dev-room`, `marketing-room`, `ops-room`)
+    /// grouped by `skill.default_room` when `office_rooms` is empty, and migrates untouched
+    /// legacy default rooms (`blog-room`, `browser-room`, `review-room`) to the new team layout.
+    /// Never overwrites owner customizations on subsequent startups.
     pub fn ensure_default_office_rooms(&self, installed_skills: &[SkillInfo]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         let existing_count: i64 = tx.query_row("SELECT COUNT(*) FROM office_rooms", [], |r| r.get(0))?;
         if existing_count > 0 {
+            let legacy_untouched: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM office_rooms
+                 WHERE is_default = 1 AND (
+                     (id = 'blog-room' AND name = '블로그실') OR
+                     (id = 'browser-room' AND name = '브라우저실') OR
+                     (id = 'review-room' AND name = '검수실')
+                 )",
+                [],
+                |r| r.get(0),
+            )?;
+            if legacy_untouched == 3 && existing_count == 3 {
+                let now = format_utc(now_utc());
+                tx.execute("DELETE FROM office_rooms WHERE id IN ('blog-room', 'browser-room', 'review-room')", [])?;
+                for (sort_order, &(id, name, description, avatar_key)) in DEFAULT_ROOMS.iter().enumerate() {
+                    tx.execute(
+                        "INSERT INTO office_rooms (
+                            id, name, description, avatar_key, skill_ids_json, is_default, sort_order, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, '[]', 1, ?5, ?6, ?7)",
+                        params![id, name, description, avatar_key, sort_order as i64, &now, &now],
+                    )?;
+                }
+                for (old_id, new_id) in
+                    [("browser-room", "dev-room"), ("blog-room", "marketing-room"), ("review-room", "ops-room")]
+                {
+                    tx.execute(
+                        "UPDATE office_tasks SET room_id = ?1, updated_at = ?2 WHERE room_id = ?3",
+                        params![new_id, &now, old_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE office_schedules SET room_id = ?1, updated_at = ?2 WHERE room_id = ?3",
+                        params![new_id, &now, old_id],
+                    )?;
+                }
+            }
             tx.commit()?;
             return Ok(());
         }
@@ -1432,47 +1467,46 @@ mod tests {
     fn default_room_seeding_groups_skills_and_preserves_owner_customizations() {
         let store = Store::open_in_memory().unwrap();
         let skills = vec![
-            sample_skill("blog-pm", Some("blog-room")),
-            sample_skill("naver-blog", Some("blog-room")),
-            sample_skill("blog-pm", Some("blog-room")), // duplicate ignored
-            sample_skill("browser-operator", Some("browser-room")),
-            sample_skill("image-inspector", Some("review-room")),
+            sample_skill("code-agent", Some("dev-room")),
+            sample_skill("naver-blog", Some("marketing-room")),
+            sample_skill("naver-blog", Some("marketing-room")), // duplicate ignored
+            sample_skill("ops-monitor", Some("ops-room")),
             sample_skill("unassigned-helper", None),
         ];
 
         store.ensure_default_office_rooms(&skills).unwrap();
         let snap = store.office_snapshot(&HashMap::new()).unwrap();
         assert_eq!(snap.rooms.len(), 3);
-        assert_eq!(snap.rooms[0].id, "blog-room");
-        assert_eq!(snap.rooms[0].name, "블로그실");
-        assert_eq!(snap.rooms[0].skill_ids, vec!["blog-pm", "naver-blog"]);
+        assert_eq!(snap.rooms[0].id, "dev-room");
+        assert_eq!(snap.rooms[0].name, "개발");
+        assert_eq!(snap.rooms[0].skill_ids, vec!["code-agent"]);
         assert!(snap.rooms[0].is_default);
 
-        assert_eq!(snap.rooms[1].id, "browser-room");
-        assert_eq!(snap.rooms[1].name, "브라우저실");
-        assert_eq!(snap.rooms[1].skill_ids, vec!["browser-operator"]);
+        assert_eq!(snap.rooms[1].id, "marketing-room");
+        assert_eq!(snap.rooms[1].name, "마케팅");
+        assert_eq!(snap.rooms[1].skill_ids, vec!["naver-blog"]);
 
-        assert_eq!(snap.rooms[2].id, "review-room");
-        assert_eq!(snap.rooms[2].name, "검수실");
-        assert_eq!(snap.rooms[2].skill_ids, vec!["image-inspector"]);
+        assert_eq!(snap.rooms[2].id, "ops-room");
+        assert_eq!(snap.rooms[2].name, "운영팀");
+        assert_eq!(snap.rooms[2].skill_ids, vec!["ops-monitor"]);
 
-        // Owner customizes blog-room name & skills.
+        // Owner customizes marketing-room name & skills.
         let edited = store
             .save_office_room(
-                Some("blog-room"),
-                "나의 블로그 스튜디오",
+                Some("marketing-room"),
+                "나의 마케팅 스튜디오",
                 "커스텀 설명",
                 "quill",
                 &["blog-pm".into(), "tistory-blog".into()],
             )
             .unwrap();
-        assert_eq!(edited.name, "나의 블로그 스튜디오");
+        assert_eq!(edited.name, "나의 마케팅 스튜디오");
         assert!(edited.is_default);
 
         // Subsequent startup seeding must NOT overwrite owner customizations.
-        store.ensure_default_office_rooms(&[sample_skill("naver-blog", Some("blog-room"))]).unwrap();
-        let after = store.get_office_room("blog-room").unwrap().unwrap();
-        assert_eq!(after.name, "나의 블로그 스튜디오");
+        store.ensure_default_office_rooms(&[sample_skill("naver-blog", Some("marketing-room"))]).unwrap();
+        let after = store.get_office_room("marketing-room").unwrap().unwrap();
+        assert_eq!(after.name, "나의 마케팅 스튜디오");
         assert_eq!(after.description, "커스텀 설명");
         assert_eq!(after.avatar_key, "quill");
         assert_eq!(after.skill_ids, vec!["blog-pm", "tistory-blog"]);
@@ -1526,17 +1560,17 @@ mod tests {
         assert!(!store.delete_office_room("nonexistent-room").unwrap());
 
         // Deleting default room is rejected with clear error.
-        assert!(store.delete_office_room("blog-room").is_err());
+        assert!(store.delete_office_room("dev-room").is_err());
 
         // Deleting custom room succeeds, re-homes its task to default fallback room, and disables its schedule.
         assert!(store.delete_office_room(&custom.id).unwrap());
         assert!(store.get_office_room(&custom.id).unwrap().is_none());
 
         let rehomed_task = store.get_office_task(&task.id).unwrap().unwrap();
-        assert_eq!(rehomed_task.room_id, "blog-room");
+        assert_eq!(rehomed_task.room_id, "dev-room");
 
         let rehomed_sched = store.get_office_schedule(&sched.id).unwrap().unwrap();
-        assert_eq!(rehomed_sched.room_id, "blog-room");
+        assert_eq!(rehomed_sched.room_id, "dev-room");
         assert!(!rehomed_sched.enabled);
         assert!(rehomed_sched.next_run_at.is_none());
     }
@@ -1551,7 +1585,7 @@ mod tests {
         let created = store
             .upsert_workflow_office_task(&WorkflowTaskUpsert {
                 workflow_id: wf_id,
-                room_id: "blog-room".into(),
+                room_id: "dev-room".into(),
                 title: "성수동 카페 포스팅".into(),
                 status: OfficeTaskStatus::InProgress,
                 session_id: Some(sess_id),
@@ -1585,7 +1619,7 @@ mod tests {
         let synced = store
             .upsert_workflow_office_task(&WorkflowTaskUpsert {
                 workflow_id: wf_id,
-                room_id: "blog-room".into(),
+                room_id: "dev-room".into(),
                 title: "성수동 카페 포스팅".into(),
                 status: OfficeTaskStatus::AwaitingReview,
                 session_id: None,
@@ -1621,13 +1655,13 @@ mod tests {
         for i in 0..(OFFICE_FEED_MAX_ITEMS + 15) {
             let at = base + chrono::Duration::seconds(i as i64);
             // Passing empty room_name verifies automatic resolution from office_rooms.
-            store.append_office_feed_at("blog-room", "", "blog-writer", &format!("event #{i}"), "INFO", at).unwrap();
+            store.append_office_feed_at("dev-room", "", "blog-writer", &format!("event #{i}"), "INFO", at).unwrap();
         }
 
         let snap = store.office_snapshot(&HashMap::new()).unwrap();
         assert_eq!(snap.feed.len(), OFFICE_FEED_MAX_ITEMS);
         assert_eq!(snap.feed[0].message, format!("event #{}", OFFICE_FEED_MAX_ITEMS + 14));
-        assert_eq!(snap.feed[0].room_name, "블로그실");
+        assert_eq!(snap.feed[0].room_name, "개발");
         assert_eq!(snap.feed[0].level, "info");
         assert_eq!(snap.feed[OFFICE_FEED_MAX_ITEMS - 1].message, "event #15");
     }
@@ -1644,7 +1678,7 @@ mod tests {
             let err = store.save_office_schedule(
                 &OfficeScheduleInput {
                     schedule_id: None,
-                    room_id: "blog-room".into(),
+                    room_id: "dev-room".into(),
                     name: "잘못된 스케줄".into(),
                     prompt: "글 작성".into(),
                     representative_skill: Some("blog-pm".into()),
@@ -1661,7 +1695,7 @@ mod tests {
             .save_office_schedule(
                 &OfficeScheduleInput {
                     schedule_id: None,
-                    room_id: "blog-room".into(),
+                    room_id: "dev-room".into(),
                     name: "아침 블로그 초안".into(),
                     prompt: "오늘의 AI 뉴스 정리".into(),
                     representative_skill: Some("blog-pm".into()),
@@ -1679,7 +1713,7 @@ mod tests {
             .save_office_schedule(
                 &OfficeScheduleInput {
                     schedule_id: None,
-                    room_id: "browser-room".into(),
+                    room_id: "marketing-room".into(),
                     name: "비활성 작업".into(),
                     prompt: "체크".into(),
                     representative_skill: None,
@@ -1720,31 +1754,31 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         store.ensure_default_office_rooms(&[]).unwrap();
 
-        let t1 = store.create_office_task("blog-room", "포스팅 1", "초안 완료", None, None).unwrap();
-        let _t2 = store.create_office_task("blog-room", "포스팅 2", "작성 중", None, None).unwrap();
-        let t3 = store.create_office_task("review-room", "이미지 검수", "확인 필요", None, None).unwrap();
+        let t1 = store.create_office_task("dev-room", "포스팅 1", "초안 완료", None, None).unwrap();
+        let _t2 = store.create_office_task("dev-room", "포스팅 2", "작성 중", None, None).unwrap();
+        let t3 = store.create_office_task("ops-room", "이미지 검수", "확인 필요", None, None).unwrap();
         store.update_office_task_status(&t1.id, OfficeTaskStatus::AwaitingReview, None).unwrap();
         store.update_office_task_status(&t3.id, OfficeTaskStatus::AwaitingReview, None).unwrap();
 
         let mut overlays = HashMap::new();
-        overlays.insert("blog-room".to_string(), (OfficeRoomStatus::Working, "블로그 초안 다듬는 중".to_string()));
+        overlays.insert("dev-room".to_string(), (OfficeRoomStatus::Working, "블로그 초안 다듬는 중".to_string()));
 
         let snap = store.office_snapshot(&overlays).unwrap();
         assert_eq!(snap.total_pending_review, 2);
 
-        let blog = snap.rooms.iter().find(|r| r.id == "blog-room").unwrap();
+        let blog = snap.rooms.iter().find(|r| r.id == "dev-room").unwrap();
         assert_eq!(blog.pending_review_count, 1);
         assert_eq!(blog.active_task_count, 1);
         assert_eq!(blog.status, OfficeRoomStatus::Working);
         assert_eq!(blog.status_bubble, "블로그 초안 다듬는 중");
 
-        let browser = snap.rooms.iter().find(|r| r.id == "browser-room").unwrap();
+        let browser = snap.rooms.iter().find(|r| r.id == "marketing-room").unwrap();
         assert_eq!(browser.pending_review_count, 0);
         assert_eq!(browser.active_task_count, 0);
         assert_eq!(browser.status, OfficeRoomStatus::Idle);
         assert!(browser.status_bubble.is_empty());
 
-        let review = snap.rooms.iter().find(|r| r.id == "review-room").unwrap();
+        let review = snap.rooms.iter().find(|r| r.id == "ops-room").unwrap();
         assert_eq!(review.pending_review_count, 1);
         assert_eq!(review.status, OfficeRoomStatus::AwaitingReview);
     }
@@ -1839,9 +1873,9 @@ mod tests {
         assert!(store.save_office_room(None, "ok", "ok", "office", &["Bad/Skill".into()]).is_err());
 
         // Task & subtask bounds (4000 Unicode chars allowed for unabridged reports, 4001 rejected).
-        assert!(store.create_office_task("blog-room", &"가".repeat(161), "ok", None, None).is_err());
-        assert!(store.create_office_task("blog-room", "ok", &"가".repeat(4001), None, None).is_err());
-        let task = store.create_office_task("blog-room", "정상 태스크", &"가".repeat(4000), None, None).unwrap();
+        assert!(store.create_office_task("dev-room", &"가".repeat(161), "ok", None, None).is_err());
+        assert!(store.create_office_task("dev-room", "ok", &"가".repeat(4001), None, None).is_err());
+        let task = store.create_office_task("dev-room", "정상 태스크", &"가".repeat(4000), None, None).unwrap();
         assert_eq!(task.summary.chars().count(), 4000);
         assert!(store.update_office_task_status(&task.id, OfficeTaskStatus::Done, Some(&"가".repeat(4001))).is_err());
         assert!(store.add_office_subtask(&task.id, &"가".repeat(161), "owner").is_err());
@@ -1854,7 +1888,7 @@ mod tests {
                 .save_office_schedule(
                     &OfficeScheduleInput {
                         schedule_id: Some("bad:id".into()),
-                        room_id: "blog-room".into(),
+                        room_id: "dev-room".into(),
                         name: "ok".into(),
                         prompt: "ok".into(),
                         representative_skill: None,
@@ -1870,7 +1904,7 @@ mod tests {
                 .save_office_schedule(
                     &OfficeScheduleInput {
                         schedule_id: None,
-                        room_id: "blog-room".into(),
+                        room_id: "dev-room".into(),
                         name: "가".repeat(161),
                         prompt: "ok".into(),
                         representative_skill: None,
@@ -1886,7 +1920,7 @@ mod tests {
                 .save_office_schedule(
                     &OfficeScheduleInput {
                         schedule_id: None,
-                        room_id: "blog-room".into(),
+                        room_id: "dev-room".into(),
                         name: "ok".into(),
                         prompt: "가".repeat(8001),
                         representative_skill: None,
@@ -1902,7 +1936,7 @@ mod tests {
                 .save_office_schedule(
                     &OfficeScheduleInput {
                         schedule_id: None,
-                        room_id: "blog-room".into(),
+                        room_id: "dev-room".into(),
                         name: "ok".into(),
                         prompt: "ok".into(),
                         representative_skill: Some("Invalid Skill!".into()),
