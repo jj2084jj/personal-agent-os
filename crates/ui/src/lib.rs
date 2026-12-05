@@ -217,6 +217,8 @@ pub struct ChatApp {
     expanded_approvals: HashSet<ApprovalId>,
     /// Tool execution rows whose full stdout/stderr is currently expanded (`UX-09`).
     expanded_tools: HashSet<String>,
+    /// Chat user prompt indices whose full multiline text is currently expanded (`UX-09`).
+    expanded_chat_prompts: HashSet<usize>,
     view: View,
     previous_view: View,
     admin_tab: AdminTab,
@@ -284,6 +286,88 @@ fn truncate_chars(s: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// Pure UTF-8-safe 2-line collapsible preview helper (`UX-09`, Strict DRY).
+///
+/// Preserves explicit newlines while soft-wrapping lines longer than `max_chars_per_line`
+/// Unicode scalar characters. Returns `(preview, is_truncated)`.
+pub(crate) fn preview_two_lines(text: &str, max_chars_per_line: usize) -> (String, bool) {
+    let width = max_chars_per_line.max(1);
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_end();
+    if trimmed.is_empty() {
+        return (String::new(), false);
+    }
+
+    let mut visual_lines: Vec<(String, bool)> = Vec::with_capacity(2);
+    let mut truncated = false;
+
+    'outer: for (para_idx, raw_line) in trimmed.split('\n').enumerate() {
+        let chars: Vec<char> = raw_line.chars().collect();
+        if chars.is_empty() {
+            if visual_lines.len() >= 2 {
+                truncated = true;
+                break;
+            }
+            visual_lines.push((String::new(), para_idx > 0));
+            continue;
+        }
+        let mut offset = 0usize;
+        while offset < chars.len() {
+            if visual_lines.len() >= 2 {
+                truncated = true;
+                break 'outer;
+            }
+            let end = (offset + width).min(chars.len());
+            let chunk: String = chars[offset..end].iter().collect();
+            let is_new_para = para_idx > 0 && offset == 0;
+            visual_lines.push((chunk, is_new_para));
+            offset = end;
+        }
+    }
+
+    if !truncated {
+        return (trimmed.to_string(), false);
+    }
+
+    if let Some((last_line, _)) = visual_lines.last_mut() {
+        let last_chars: Vec<char> = last_line.chars().collect();
+        let cut = if last_chars.len() >= width { width.saturating_sub(1) } else { last_chars.len() };
+        let prefix: String = last_chars[..cut].iter().collect();
+        *last_line = format!("{}…", prefix.trim_end());
+    }
+
+    let mut out = String::new();
+    for (idx, (line, is_new_para)) in visual_lines.into_iter().enumerate() {
+        if idx > 0 && is_new_para {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    (out, true)
+}
+
+/// Renders multiline text cleanly as stacked `div()` lines preserving explicit newlines (`UX-09`).
+pub(crate) fn render_multiline_text(text: &str, color: Hsla) -> gpui::Div {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_end();
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .text_sm()
+        .line_height(relative(1.45))
+        .text_color(color)
+        .children(trimmed.split('\n').map(|line| {
+            if line.is_empty() {
+                div().w_full().min_h(px(12.))
+            } else {
+                div().w_full().min_w_0().child(line.to_string())
+            }
+        }))
 }
 
 /// Translates English host/protocol/network error messages into clear Korean for the UI.
@@ -805,6 +889,7 @@ impl ChatApp {
             last_loaded_total: None,
             expanded_approvals: HashSet::new(),
             expanded_tools: HashSet::new(),
+            expanded_chat_prompts: HashSet::new(),
             view: View::Chat,
             previous_view: View::Chat,
             admin_tab: AdminTab::Devices,
@@ -1136,6 +1221,7 @@ impl ChatApp {
             self.aside_open = false;
         }
         self.open_select = None;
+        self.expanded_chat_prompts.clear();
         self.auto_follow_bottom = true;
         cx.notify();
     }
@@ -1335,6 +1421,7 @@ impl ChatApp {
                 Ok(_) => {
                     self.last_sent_prompt = Some(text);
                     self.facade.set_last_error(None);
+                    self.expanded_chat_prompts.clear();
                     self.view = View::Chat;
                     let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                     if self.was_compact {
@@ -2078,6 +2165,38 @@ impl ChatApp {
         })
     }
 
+    /// Subtle pill toggle button for 2-line collapsible previews (`UX-09`, shared across Chat & Office).
+    pub(crate) fn expand_collapse_toggle(
+        &self,
+        compact: bool,
+        id: impl Into<SharedString>,
+        expanded: bool,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let t = self.theme;
+        div()
+            .id(id.into())
+            .flex_none()
+            .flex()
+            .items_center()
+            .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3())
+            .when(!compact, |d| d.px_2().py_1())
+            .rounded(px(RADIUS_PILL))
+            .border_1()
+            .border_color(t.border_subtle)
+            .bg(t.surface_elevated)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_accent)
+            .cursor_pointer()
+            .hover(move |s| s.border_color(t.border_focus))
+            .active(|s| s.opacity(0.72))
+            .child(if expanded { "접기" } else { "더 보기" })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
+    }
+
     // ------------------------------------------------------------ chat
 
     #[allow(clippy::too_many_arguments)]
@@ -2107,9 +2226,12 @@ impl ChatApp {
             Item::User(text) => {
                 let text_copy = text.clone();
                 let text_resend = text.clone();
+                let (preview, is_truncated) = preview_two_lines(text, if compact { 38 } else { 72 });
+                let is_expanded = self.expanded_chat_prompts.contains(&i);
+                let display_text = if is_truncated && !is_expanded { preview } else { text.clone() };
                 let selectable = selectable_text_fit(
                     SharedString::from(format!("sel-user-{session_id}-{i}")),
-                    text.clone(),
+                    display_text,
                     vec![],
                     sel_bg,
                     window,
@@ -2146,8 +2268,23 @@ impl ChatApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_1()
+                                    .when(is_truncated, |row| {
+                                        row.child(self.expand_collapse_toggle(
+                                            compact,
+                                            format!("chat-prompt-toggle-{i}"),
+                                            is_expanded,
+                                            cx,
+                                            move |this, _, cx| {
+                                                if !this.expanded_chat_prompts.remove(&i) {
+                                                    this.expanded_chat_prompts.insert(i);
+                                                }
+                                                cx.notify();
+                                            },
+                                        ))
+                                    })
                                     .child(self.copy_button(
                                         compact,
                                         format!("copy-user-{session_id}-{i}"),
@@ -4326,6 +4463,7 @@ impl ChatApp {
                     .hover(move |st| st.border_color(t.border_focus))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let _ = this.facade.dispatch(AppIntent::SelectSession(id));
+                        this.expanded_chat_prompts.clear();
                         this.view = View::Chat;
                         let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                         this.scroll.scroll_to_bottom();
@@ -4586,6 +4724,7 @@ impl ChatApp {
                                 cx,
                                 move |this, _, cx| {
                                     let _ = this.facade.dispatch(AppIntent::SelectSession(sid));
+                                    this.expanded_chat_prompts.clear();
                                     this.view = View::Chat;
                                     let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                                     this.scroll.scroll_to_bottom();
@@ -7298,6 +7437,7 @@ impl ChatApp {
                                             .child(format!("[{}] {name}{badge}", agent_short_label(s.agent)))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 let _ = this.facade.dispatch(AppIntent::SelectSession(id));
+                                                this.expanded_chat_prompts.clear();
                                                 this.view = View::Chat;
                                                 this.open_select = None;
                                                 let _ =
@@ -8533,15 +8673,100 @@ mod tests {
             "snap.office_access.can_read()",
             "snap.office_access.can_manage()",
             "이 기기에는 AI 사무실 접근 권한이 차단되어 있습니다. Mac의 AI 관리 → 기기에서 이 기기의 권한(읽기 전용 또는 관리 허용)을 켜면 바로 열립니다.",
-            "읽기 전용 권한으로 AI 사무실을 보고 있습니다. 방·업무 편집은 Mac의 AI 관리 → 기기에서 '관리 허용'으로 바꾸면 사용할 수 있습니다. (정기 업무 생성·실행은 보안상 Mac 소유자 전용)",
-            "office-schedule-owner-only-notice",
-            "let can_edit_schedules = snap.is_owner;",
+            "읽기 전용 권한으로 AI 사무실을 보고 있습니다. 방·업무·정기 업무 관리는 Mac의 AI 관리 → 기기에서 '관리 허용'으로 바꾸면 사용할 수 있습니다.",
         ] {
-            assert!(office_src.contains(token), "office.rs missing ORCH-15 / F-01 token `{token}`");
+            assert!(office_src.contains(token), "office.rs missing ORCH-15@2 token `{token}`");
         }
         assert!(
-            !office_src.contains(".when(snap.is_owner,"),
-            "office.rs room/task mutation controls must gate on can_manage and schedules on can_edit_schedules"
+            !office_src.contains("office-schedule-owner-only-notice"),
+            "office.rs must remove owner-only schedule notice once Manage devices can edit schedules (ORCH-15@2)"
         );
+        assert!(
+            !office_src.contains(".when(snap.is_owner,"),
+            "office.rs room/task/schedule mutation controls must gate on can_manage"
+        );
+    }
+
+    #[test]
+    fn preview_two_lines_collapses_long_korean_and_multiline_text_without_losing_short_text() {
+        // Short single-line and 2-line texts remain untouched and not truncated.
+        assert_eq!(preview_two_lines("", 38), (String::new(), false));
+        assert_eq!(preview_two_lines("   \n  ", 38), (String::new(), false));
+        assert_eq!(
+            preview_two_lines("성수동 카페 후기 초안 작성해줘", 38),
+            ("성수동 카페 후기 초안 작성해줘".into(), false)
+        );
+        assert_eq!(
+            preview_two_lines("첫째 줄 요약입니다.\n둘째 줄 요약입니다.", 38),
+            ("첫째 줄 요약입니다.\n둘째 줄 요약입니다.".into(), false)
+        );
+        // Trailing newline alone does not count as a 3rd visible line.
+        assert_eq!(preview_two_lines("첫째 줄\n둘째 줄\n\n", 38), ("첫째 줄\n둘째 줄".into(), false));
+
+        // 3+ explicit lines collapse to 2 lines while preserving the newline between line 1 and line 2.
+        let three_lines = "실패 원인: 네이버 로그인 세션 만료\n조치 방법: 브라우저에서 재로그인\n추가 로그: HTTP 401";
+        let (preview, truncated) = preview_two_lines(three_lines, 38);
+        assert!(truncated);
+        assert_eq!(preview, "실패 원인: 네이버 로그인 세션 만료\n조치 방법: 브라우저에서 재로그인…");
+        assert!(preview.contains('\n'), "explicit newline between lines 1 and 2 must be preserved");
+
+        // Long single-line Korean string (> 2 * width chars) truncates cleanly on UTF-8 char boundaries.
+        let long_korean = "가".repeat(90);
+        let (preview_long, truncated_long) = preview_two_lines(&long_korean, 38);
+        assert!(truncated_long);
+        assert!(preview_long.ends_with('…'));
+        assert_eq!(preview_long.chars().count(), 38 * 2);
+
+        // Exact 2 * width chars fits without truncation.
+        let exact_two = "나".repeat(76);
+        assert_eq!(preview_two_lines(&exact_two, 38), (exact_two.clone(), false));
+
+        // Line 1 short + line 2 longer than width truncates line 2 within width chars and keeps newline.
+        let mixed = format!("제목 요약\n{}", "다".repeat(50));
+        let (preview_mixed, truncated_mixed) = preview_two_lines(&mixed, 38);
+        assert!(truncated_mixed);
+        let mut lines = preview_mixed.split('\n');
+        assert_eq!(lines.next(), Some("제목 요약"));
+        let second = lines.next().expect("second line must exist");
+        assert!(second.ends_with('…'));
+        assert_eq!(second.chars().count(), 38);
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn office_and_chat_support_two_line_expand_collapse_and_no_double_plus_buttons() {
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        let office_src = include_str!("office.rs");
+
+        // Chat user bubble uses preview_two_lines + expanded_chat_prompts + chat-prompt-toggle-{i}.
+        for token in
+            ["expanded_chat_prompts", "preview_two_lines(text,", "chat-prompt-toggle-{i}", "\"더 보기\"", "\"접기\""]
+        {
+            assert!(lib_src.contains(token), "lib.rs missing UX-09 chat collapsible token `{token}`");
+        }
+
+        // Office task summary & schedule prompt use preview_two_lines + toggle buttons.
+        for token in [
+            "expanded_task_summaries",
+            "expanded_schedule_prompts",
+            "office-task-summary-toggle-",
+            "office-sched-prompt-toggle-",
+            "crate::preview_two_lines(&task.summary,",
+            "crate::preview_two_lines(&sched.prompt,",
+            "\"새 방 추가\"",
+            "\"새 업무\"",
+            "\"새 정기 업무\"",
+        ] {
+            assert!(office_src.contains(token), "office.rs missing UX-09 / ORCH-15@2 token `{token}`");
+        }
+
+        // Duplicate '+' labels next to LucideIcon::Plus must never appear in office.rs.
+        for forbidden in ["\"+ 새 방 추가\"", "\"+ 새 업무\"", "\"+ 새 정기 업무\""] {
+            assert!(
+                !office_src.contains(forbidden),
+                "office.rs must not duplicate '+' alongside LucideIcon::Plus: found {forbidden}"
+            );
+        }
     }
 }
