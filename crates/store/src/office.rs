@@ -16,7 +16,7 @@ use std::time::SystemTime;
 pub const OFFICE_FEED_MAX_ITEMS: usize = 200;
 
 const MAX_OFFICE_TITLE_CHARS: usize = 160;
-const MAX_OFFICE_DESC_CHARS: usize = 2000;
+const MAX_OFFICE_DESC_CHARS: usize = 4000;
 const MAX_OFFICE_PROMPT_CHARS: usize = 8000;
 const MAX_OFFICE_ROOM_SKILLS: usize = 32;
 
@@ -463,6 +463,44 @@ impl Store {
 
     pub fn get_office_room(&self, room_id: &str) -> Result<Option<OfficeRoomWire>> {
         load_room_wire(&self.conn, room_id)
+    }
+
+    /// Lists all registered AI Office rooms ordered by `sort_order`, `created_at`, and `id`.
+    pub fn list_office_rooms(&self) -> Result<Vec<OfficeRoomWire>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, description, avatar_key, skill_ids_json, is_default
+             FROM office_rooms
+             ORDER BY sort_order ASC, created_at ASC, id ASC",
+        )?;
+        let raw_rows: Vec<(String, String, String, String, Vec<String>, bool)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    parse_json_vec(r.get(4)?, 4)?,
+                    r.get::<_, i64>(5)? != 0,
+                ))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        let mut rooms = Vec::with_capacity(raw_rows.len());
+        for (id, name, description, avatar_key, skill_ids, is_default) in raw_rows {
+            let (pending_review_count, active_task_count) = load_room_counts(&self.conn, &id)?;
+            rooms.push(OfficeRoomWire {
+                id,
+                name,
+                description,
+                avatar_key,
+                skill_ids,
+                is_default,
+                status: derive_room_status(pending_review_count, active_task_count),
+                status_bubble: String::new(),
+                pending_review_count,
+                active_task_count,
+            });
+        }
+        Ok(rooms)
     }
 
     /// Deletes a custom AI Office room.
@@ -1794,17 +1832,18 @@ mod tests {
 
         // Room text & skill bounds.
         assert!(store.save_office_room(None, &"가".repeat(161), "ok", "office", &[]).is_err());
-        assert!(store.save_office_room(None, "ok", &"가".repeat(2001), "office", &[]).is_err());
+        assert!(store.save_office_room(None, "ok", &"가".repeat(4001), "office", &[]).is_err());
         assert!(store.save_office_room(None, "ok", "ok", "bad/avatar", &[]).is_err());
         let too_many_skills: Vec<String> = (0..33).map(|i| format!("skill-{i}")).collect();
         assert!(store.save_office_room(None, "ok", "ok", "office", &too_many_skills).is_err());
         assert!(store.save_office_room(None, "ok", "ok", "office", &["Bad/Skill".into()]).is_err());
 
-        // Task & subtask bounds.
+        // Task & subtask bounds (4000 Unicode chars allowed for unabridged reports, 4001 rejected).
         assert!(store.create_office_task("blog-room", &"가".repeat(161), "ok", None, None).is_err());
-        assert!(store.create_office_task("blog-room", "ok", &"가".repeat(2001), None, None).is_err());
-        let task = store.create_office_task("blog-room", "정상 태스크", "요약", None, None).unwrap();
-        assert!(store.update_office_task_status(&task.id, OfficeTaskStatus::Done, Some(&"가".repeat(2001))).is_err());
+        assert!(store.create_office_task("blog-room", "ok", &"가".repeat(4001), None, None).is_err());
+        let task = store.create_office_task("blog-room", "정상 태스크", &"가".repeat(4000), None, None).unwrap();
+        assert_eq!(task.summary.chars().count(), 4000);
+        assert!(store.update_office_task_status(&task.id, OfficeTaskStatus::Done, Some(&"가".repeat(4001))).is_err());
         assert!(store.add_office_subtask(&task.id, &"가".repeat(161), "owner").is_err());
         assert!(store.add_office_subtask(&task.id, "ok", &"가".repeat(161)).is_err());
 

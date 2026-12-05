@@ -50,7 +50,16 @@ fn verify_real_dir(path: &Path) -> Result<(), Outcome> {
 }
 
 impl Engine {
-    fn resolve_runtime_role_id(&self, skill_or_role: Option<&str>, room_id: &str) -> String {
+    pub(super) fn can_manage_office_scope(&self, scope: &OwnershipScope) -> bool {
+        match scope {
+            OwnershipScope::Owner => true,
+            OwnershipScope::Device { device_id, .. } => {
+                crate::devices::office_access(&self.cfg.data_dir, device_id).can_manage()
+            }
+        }
+    }
+
+    pub(super) fn resolve_runtime_role_id(&self, skill_or_role: Option<&str>, room_id: &str) -> String {
         if let Some(id) = skill_or_role.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(profile) = self.resolve_runtime_profile(id) {
                 return profile.id.clone();
@@ -63,6 +72,110 @@ impl Engine {
             "review" | "review-room" => "blog-evaluator".to_string(),
             _ => "blog-pm".to_string(),
         }
+    }
+
+    /// Builds a Runtime-plane workflow step chain whose `role_id`s strictly match each step's
+    /// required tools (preventing `blog-pm` / `allowed_tools` mismatches across schedules and chat triggers).
+    pub(super) fn build_office_workflow_steps(
+        &self,
+        title: &str,
+        prompt: &str,
+        representative_skill: Option<&str>,
+        room_id: &str,
+        profile_id: Option<&str>,
+        agent: AgentKind,
+    ) -> Vec<StepSpec> {
+        let rep = representative_skill.map(str::trim).filter(|s| !s.is_empty());
+        let room = room_id.trim();
+        let make_step =
+            |id: &str, step_prompt: String, depends_on: Vec<String>, role_id: String, tier: ModelTier| StepSpec {
+                id: id.to_string(),
+                prompt: step_prompt,
+                depends_on,
+                isolate: false,
+                timeout_secs: Some(600),
+                role_id: Some(role_id),
+                profile_id: profile_id.map(str::to_string),
+                model: profile_id.map(|pid| self.resolve_model_for_tier(pid, agent, tier)),
+                agent: Some(agent),
+            };
+
+        if matches!(rep, Some("naver-blog" | "tistory-blog")) || (rep.is_none() && matches!(room, "blog-room" | "blog"))
+        {
+            let channel_skill = match rep {
+                Some("tistory-blog") => "tistory-blog",
+                _ => "naver-blog",
+            };
+            let collect_prompt = format!(
+                "[작업: {title} — 1/3 자료·현황 수집]\n{prompt}\n\n\
+                 필요 시 `mcp__pao__skill_load`로 `browser-operator` 스킬을 로드한 뒤, \
+                 열린 브라우저 에디터·사진·메모·체험단/캠페인 가이드·장소 정보를 `mcp__pao__browser_snapshot`·`mcp__pao__browser_screenshot` 등으로 확인하세요. \
+                 확인된 사실, 필수 가이드 조건, 이미지 목록과 배치 힌트만 근거와 함께 간결하게 요약 보고하세요. \
+                 확인되지 않은 정보는 추측하지 말고 누락 사항을 명시하세요."
+            );
+            let write_prompt = format!(
+                "[작업: {title} — 2/3 초안 작성]\n{prompt}\n\n\
+                 필요 시 `mcp__pao__skill_load`로 `blog-writer` 스킬을 로드한 뒤, \
+                 앞 단계(`collect-context`)에서 확인된 사실과 사용자 지침만 근거로 완성도 높은 블로그 초안(제목·본문·사진 배치 안내·태그)을 작성하세요. \
+                 모든 사실 주장은 확인된 근거에 연결하고, 출처 없는 추측이나 과장은 금지합니다."
+            );
+            let save_prompt = format!(
+                "[작업: {title} — 3/3 임시저장 및 검수 요약]\n{prompt}\n\n\
+                 필요 시 `mcp__pao__skill_load`로 `{channel_skill}` 스킬을 로드한 뒤, \
+                 앞 단계(`write-draft`) 초안을 `mcp__pao__blog_draft_save`로 임시저장하고 `mcp__pao__blog_draft_read`로 재조회 검증하세요.\n\
+                 [안전 규칙] 초안 임시저장 및 검증까지만 진행하세요. \
+                 최종 외부 발행(mcp__pao__blog_publish)이나 저장된 계정 로그인(mcp__pao__browser_login)은 절대 자동 실행하지 말고, \
+                 사용자 검수 대기 상태로 결과와 확인 포인트를 요약 보고하세요."
+            );
+            return vec![
+                make_step(
+                    "collect-context",
+                    collect_prompt,
+                    Vec::new(),
+                    "browser-operator".into(),
+                    ModelTier::Balanced,
+                ),
+                make_step(
+                    "write-draft",
+                    write_prompt,
+                    vec!["collect-context".into()],
+                    "blog-writer".into(),
+                    ModelTier::Balanced,
+                ),
+                make_step(
+                    "save-draft",
+                    save_prompt,
+                    vec!["write-draft".into()],
+                    "channel-editor".into(),
+                    ModelTier::Balanced,
+                ),
+            ];
+        }
+
+        if matches!(rep, Some("browser-operator")) || (rep.is_none() && matches!(room, "browser-room" | "browser")) {
+            let browser_prompt = format!(
+                "[작업: {title}]\n{prompt}\n\n\
+                 필요 시 `mcp__pao__skill_load`로 `browser-operator` 스킬을 로드한 뒤 요청된 브라우저 확인·작업을 수행하세요. \
+                 [안전 규칙] 저장된 계정 로그인(mcp__pao__browser_login)이나 외부 최종 발행은 자동 실행하지 말고 사용자 확인이 필요하면 중단 후 원인과 선택지를 보고하세요."
+            );
+            return vec![make_step(
+                "browser-task",
+                browser_prompt,
+                Vec::new(),
+                "browser-operator".into(),
+                ModelTier::Balanced,
+            )];
+        }
+
+        let role_id = self.resolve_runtime_role_id(rep, room);
+        let (_, tier) = workflow::workflow_step_role_meta(&role_id);
+        let step_prompt = format!(
+            "[작업: {title}]\n{prompt}\n\n\
+             [안전 규칙] 초안 작성 및 임시저장까지만 준비하세요. \
+             최종 외부 발행(mcp__pao__blog_publish)이나 저장된 계정 로그인(mcp__pao__browser_login)은 절대 실행하지 말고, \
+             사용자 검수 대기 상태로 요약 보고하세요."
+        );
+        vec![make_step("prepare-draft", step_prompt, Vec::new(), role_id, tier)]
     }
     pub(super) fn ensure_office_rooms_seeded(&mut self) -> pao_store::Result<()> {
         let infos = skill_infos_from_registry(&self.skills);
@@ -126,25 +239,8 @@ impl Engine {
     }
 
     pub(super) fn handle_office_command(&mut self, cmd: Command, scope: &OwnershipScope) -> Res {
-        let is_schedule_edit_cmd =
-            matches!(cmd, Command::SaveOfficeSchedule { .. } | Command::DeleteOfficeSchedule { .. });
-        if is_schedule_edit_cmd {
-            if !matches!(scope, OwnershipScope::Owner) {
-                return Err(err(
-                    ErrorCode::Unauthorized,
-                    "only the Mac owner can create, edit, or delete scheduled AI Office workflows",
-                ));
-            }
-        } else {
-            let can_manage = match scope {
-                OwnershipScope::Owner => true,
-                OwnershipScope::Device { device_id, .. } => {
-                    crate::devices::office_access(&self.cfg.data_dir, device_id).can_manage()
-                }
-            };
-            if !can_manage {
-                return Err(err(ErrorCode::Unauthorized, "AI Office manage permission required"));
-            }
+        if !self.can_manage_office_scope(scope) {
+            return Err(err(ErrorCode::Unauthorized, "AI Office manage permission required"));
         }
         let actor = match scope {
             OwnershipScope::Owner => "owner",
@@ -408,28 +504,18 @@ impl Engine {
                 return Err(outcome);
             }
         };
-        let role_id = Some(self.resolve_runtime_role_id(schedule.representative_skill.as_deref(), &schedule.room_id));
-        let step_prompt = format!(
-            "[정기 작업: {}]\n{}\n\n\
-             [안전 규칙] 초안 작성 및 임시저장까지만 준비하세요. \
-             최종 외부 발행(mcp__pao__blog_publish)이나 저장된 계정 로그인(mcp__pao__browser_login)은 절대 실행하지 말고, \
-             사용자 검수 대기 상태로 요약 보고하세요.",
-            schedule.name, schedule.prompt
+        let steps = self.build_office_workflow_steps(
+            &schedule.name,
+            &schedule.prompt,
+            schedule.representative_skill.as_deref(),
+            &schedule.room_id,
+            None,
+            AgentKind::Claude,
         );
         let spec = WorkflowSpec {
             name: schedule.name.clone(),
             workspace,
-            steps: vec![StepSpec {
-                id: "prepare-draft".into(),
-                prompt: step_prompt,
-                depends_on: Vec::new(),
-                isolate: false,
-                timeout_secs: Some(600),
-                role_id,
-                profile_id: None,
-                model: None,
-                agent: Some(AgentKind::Claude),
-            }],
+            steps,
             max_parallel: 1,
             budget_usd: self.cfg.task_budget_usd.or(Some(2.0)),
             model: None,

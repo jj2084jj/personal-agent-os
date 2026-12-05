@@ -1175,6 +1175,28 @@ impl Engine {
             (s.profile_id.clone(), s.agent, s.model.clone(), s.requested_model.clone(), s.workspace.clone())
         };
 
+        let office_dispatch = if !prompt_explicitly_allows_skill_bypass(&text) && self.can_manage_office_scope(scope) {
+            self.detect_office_dispatch_with_explicit(&text)
+                .filter(|(_, _, explicit)| *explicit || (self.cfg.mcp.is_some() && agent != AgentKind::Mock))
+                .map(|(room_id, rep_skill, _)| (room_id, rep_skill))
+        } else {
+            None
+        };
+        if let Some((room_id, rep_skill)) = office_dispatch {
+            self.emit(session_id, Some(task_id), EventBody::TaskCreated { text: text.clone() }).map_err(db)?;
+            apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
+            return self.handle_complex_auto_plan(
+                session_id,
+                task_id,
+                &profile_id,
+                agent,
+                workspace,
+                &text,
+                scope,
+                Some((room_id, rep_skill)),
+            );
+        }
+
         let is_auto = requested_model.as_deref().is_some_and(is_auto_model);
         if !is_auto {
             if let Some(s) = self.sessions.get_mut(&session_id) {
@@ -1244,7 +1266,16 @@ impl Engine {
         apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
 
         if complexity == TaskComplexity::Complex {
-            return self.handle_complex_auto_plan(session_id, task_id, &profile_id, agent, workspace, &text, scope);
+            return self.handle_complex_auto_plan(
+                session_id,
+                task_id,
+                &profile_id,
+                agent,
+                workspace,
+                &text,
+                scope,
+                None,
+            );
         }
 
         // Single-turn Auto routing (`Simple` / `Standard`, `ORCH-07`, `ORCH-09`).
@@ -1370,6 +1401,64 @@ impl Engine {
         Ok(Outcome::Ok { session_id: Some(session_id), task_id: Some(task_id) })
     }
 
+    #[allow(dead_code)]
+    pub(super) fn detect_office_dispatch_for_prompt(&self, prompt: &str) -> Option<(String, Option<String>)> {
+        self.detect_office_dispatch_with_explicit(prompt).map(|(room_id, rep_skill, _)| (room_id, rep_skill))
+    }
+
+    fn detect_office_dispatch_with_explicit(&self, prompt: &str) -> Option<(String, Option<String>, bool)> {
+        let lower = prompt.to_lowercase();
+        let detected_skill = detect_required_skill_for_prompt(prompt, &self.skills);
+        let rep_skill =
+            detected_skill.filter(|id| self.skills.skills.get(id).is_some_and(|s| s.manifest.representative));
+        let rooms = self.store.list_office_rooms().unwrap_or_default();
+        let room_rep_skill = |room: &OfficeRoomWire| -> Option<String> {
+            room.skill_ids
+                .iter()
+                .find(|id| self.skills.skills.get(id.as_str()).is_some_and(|s| s.manifest.representative))
+                .cloned()
+        };
+
+        // 1. Registered room name match (prefer longer/more specific names first).
+        let mut rooms_by_len: Vec<&OfficeRoomWire> = rooms.iter().filter(|r| !r.name.trim().is_empty()).collect();
+        rooms_by_len.sort_by_key(|a| std::cmp::Reverse(a.name.chars().count()));
+        for room in rooms_by_len {
+            let name_lower = room.name.trim().to_lowercase();
+            if lower.contains(&name_lower) {
+                let effective_skill = rep_skill.clone().or_else(|| room_rep_skill(room));
+                return Some((room.id.clone(), effective_skill, true));
+            }
+        }
+
+        // 2. Explicit AI Office keyword + action verb.
+        let mentions_office = lower.contains("ai 사무실") || lower.contains("사무실");
+        let has_action_verb =
+            ["돌려", "실행", "진행", "작업", "써", "작성", "시작", "부탁"].iter().any(|v| lower.contains(v));
+        if mentions_office && has_action_verb {
+            let target_room = rep_skill
+                .as_deref()
+                .and_then(|id| self.skills.skills.get(id).and_then(|s| s.manifest.default_room.clone()))
+                .or_else(|| rooms.first().map(|r| r.id.clone()))
+                .unwrap_or_else(|| "blog-room".to_string());
+            let effective_skill =
+                rep_skill.clone().or_else(|| rooms.iter().find(|r| r.id == target_room).and_then(room_rep_skill));
+            return Some((target_room, effective_skill, true));
+        }
+
+        // 3. Representative skill detected from prompt (e.g. naver-blog, tistory-blog, browser-operator).
+        if let Some(skill_id) = rep_skill {
+            let target_room = self
+                .skills
+                .skills
+                .get(&skill_id)
+                .and_then(|s| s.manifest.default_room.clone())
+                .unwrap_or_else(|| "blog-room".to_string());
+            return Some((target_room, Some(skill_id), false));
+        }
+
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_complex_auto_plan(
         &mut self,
@@ -1380,66 +1469,79 @@ impl Engine {
         workspace: PathBuf,
         text: &str,
         scope: &OwnershipScope,
+        office_dispatch: Option<(String, Option<String>)>,
     ) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
-        let representative_skill = detect_required_skill_for_prompt(text, &self.skills)
-            .filter(|id| self.skills.skills.get(id).is_some_and(|s| s.manifest.representative));
-        let office_room_id = representative_skill
-            .as_deref()
-            .and_then(|id| self.skills.skills.get(id).and_then(|s| s.manifest.default_room.clone()));
-        let batch_approval_notice = representative_skill.as_ref().map(|_| {
+        let (dispatched_room_id, dispatched_skill) = match office_dispatch {
+            Some((room_id, skill)) => (Some(room_id), skill),
+            None => (None, None),
+        };
+        let representative_skill = dispatched_skill.or_else(|| {
+            detect_required_skill_for_prompt(text, &self.skills)
+                .filter(|id| self.skills.skills.get(id).is_some_and(|s| s.manifest.representative))
+        });
+        let office_room_id = dispatched_room_id.or_else(|| {
+            representative_skill
+                .as_deref()
+                .and_then(|id| self.skills.skills.get(id).and_then(|s| s.manifest.default_room.clone()))
+        });
+        let can_manage_office = self.can_manage_office_scope(scope);
+        let batch_approval_notice = (representative_skill.is_some() && matches!(scope, OwnershipScope::Owner)).then(|| {
             "시작 시 1회 일괄 승인 시 중간 스킬·브라우저·임시저장까지 자동 실행되며, 최종 외부 발행·비밀번호 입력만 별도 확인합니다."
                 .to_string()
         });
 
+        let title = make_plan_title(text);
+        let is_office_pipeline = office_room_id.is_some() || representative_skill.is_some();
+        let needs_inline_mcp_office =
+            matches!(representative_skill.as_deref(), Some("naver-blog" | "tistory-blog" | "browser-operator"))
+                || matches!(office_room_id.as_deref(), Some("blog-room" | "browser-room"));
+        let (wf_agent, wf_profile_id): (AgentKind, &str) =
+            if needs_inline_mcp_office && agent != AgentKind::Mock && !pao_agents::supports_inline_mcp(agent) {
+                (AgentKind::Claude, "claude-cli")
+            } else {
+                (agent, profile_id)
+            };
+
         let mut wire_steps = Vec::new();
         let mut step_specs = Vec::new();
-        if let Some(rep_id) = representative_skill.as_deref() {
-            let chain: Vec<(String, String)> = self
-                .skills
-                .companion_chain(rep_id)
-                .into_iter()
-                .map(|m| (m.id.clone(), m.description.clone()))
-                .collect();
-            let mut prev_step_id: Option<String> = None;
-            for (idx, (skill_id, desc)) in chain.into_iter().enumerate() {
-                let tier = match skill_id.as_str() {
-                    "blog-pm" => ModelTier::Reasoning,
-                    "image-inspector" => ModelTier::Vision,
-                    _ => ModelTier::Balanced,
+        if is_office_pipeline {
+            let target_room = office_room_id.as_deref().unwrap_or("blog-room");
+            let built_steps = self.build_office_workflow_steps(
+                &title,
+                text,
+                representative_skill.as_deref(),
+                target_room,
+                Some(wf_profile_id),
+                wf_agent,
+            );
+            for (idx, step) in built_steps.into_iter().enumerate() {
+                let role_id = step
+                    .role_id
+                    .clone()
+                    .unwrap_or_else(|| self.resolve_runtime_role_id(representative_skill.as_deref(), target_room));
+                let (role_label, tier) = workflow::workflow_step_role_meta(&role_id);
+                let step_model =
+                    step.model.clone().unwrap_or_else(|| self.resolve_model_for_tier(wf_profile_id, wf_agent, tier));
+                let summary = match step.id.as_str() {
+                    "collect-context" => "브라우저 에디터·사진·메모·장소 정보 수집 및 사실 정리".to_string(),
+                    "write-draft" => "확인된 근거 기반 블로그 초안(제목·본문·태그) 작성".to_string(),
+                    "save-draft" => "초안 임시저장 및 재조회 검수 요약 (자동 발행 금지)".to_string(),
+                    "browser-task" => "브라우저 확인·탐색 작업 수행".to_string(),
+                    _ => format!("{role_label} 단계 실행"),
                 };
-                let step_model = self.resolve_model_for_tier(profile_id, agent, tier);
-                let step_id = format!("step-{}-{skill_id}", idx + 1);
-                let step_id: String = step_id.chars().take(32).collect();
-                let depends_on = prev_step_id.iter().cloned().collect::<Vec<_>>();
-                let step_prompt = format!(
-                    "대표 스킬 `{rep_id}` 흐름의 `{skill_id}` 단계를 수행하세요. \
-                     필요 시 `mcp__pao__skill_load`로 `{skill_id}` 스킬을 로드하고, \
-                     원본 요청에 맞춰 결과를 간결하게 요약·산출물로 정리하세요.\n요청: {text}"
-                );
                 wire_steps.push(PlannedStepWire {
-                    id: step_id.clone(),
-                    role_id: skill_id.clone(),
-                    role_label: skill_id.clone(),
+                    id: step.id.clone(),
+                    role_id: role_id.clone(),
+                    role_label: role_label.to_string(),
                     tier: tier.as_str().to_string(),
-                    profile_id: profile_id.to_string(),
-                    model: step_model.clone(),
+                    profile_id: step.profile_id.clone().unwrap_or_else(|| wf_profile_id.to_string()),
+                    model: step_model,
                     parallel_group: idx,
-                    summary: desc,
-                    depends_on: depends_on.clone(),
+                    summary,
+                    depends_on: step.depends_on.clone(),
                 });
-                step_specs.push(StepSpec {
-                    id: step_id.clone(),
-                    prompt: step_prompt,
-                    depends_on,
-                    isolate: false,
-                    timeout_secs: None,
-                    role_id: Some(skill_id),
-                    profile_id: Some(profile_id.to_string()),
-                    model: Some(step_model),
-                    agent: Some(agent),
-                });
-                prev_step_id = Some(step_id);
+                step_specs.push(step);
             }
         }
         if step_specs.is_empty() {
@@ -1471,20 +1573,18 @@ impl Engine {
             }
         }
 
-        let title = make_plan_title(text);
-        let is_owner = matches!(scope, OwnershipScope::Owner);
         let spec = WorkflowSpec {
             name: title.clone(),
             workspace,
             steps: step_specs,
-            max_parallel: 2,
+            max_parallel: if is_office_pipeline { 1 } else { 2 },
             budget_usd: self.cfg.task_budget_usd,
             model: None,
-            agent,
+            agent: wf_agent,
             parent_session_id: Some(session_id),
             // Never grant batch approval without explicit Owner plan approval (`ORCH-13`).
             batch_approved: false,
-            office_room_id: if is_owner { office_room_id } else { None },
+            office_room_id: if can_manage_office { office_room_id } else { None },
             office_task_id: None,
         };
         if let Err(reason) = pao_core::validate_workflow(&spec) {
@@ -1770,7 +1870,14 @@ impl Engine {
         if let Ok(r) = pao_skills::Registry::load(&self.cfg.data_dir) {
             self.skills = r;
         }
-        let required_skill = detect_required_skill_for_prompt(text, &self.skills);
+        let mut required_skill = detect_required_skill_for_prompt(text, &self.skills);
+        if let Some(role_id) = self.sessions.get(&session_id).and_then(|s| s.role_id.as_deref())
+            && let Some(profile) = self.resolve_runtime_profile(role_id)
+            && let Some(ref detected) = required_skill
+            && !profile.skill_ids.iter().any(|id| id == detected)
+        {
+            required_skill = profile.skill_ids.iter().find(|id| self.skills.skills.contains_key(id.as_str())).cloned();
+        }
         let is_owner = matches!(self.owner_of(session_id), OwnershipScope::Owner);
         let bypass_confirmed = is_owner && prompt_explicitly_allows_skill_bypass(text);
         let (agent, profile_id) = {
@@ -2675,9 +2782,21 @@ pub fn detect_required_skill_for_prompt(prompt: &str, skills: &pao_skills::Regis
         }
     }
     if skills.skills.contains_key("naver-blog")
-        && ["네이버 블로그", "스마트에디터", "블로그 발행", "블로그 글", "naver blog"]
-            .iter()
-            .any(|kw| lower.contains(kw))
+        && [
+            "네이버 블로그",
+            "스마트에디터",
+            "블로그 발행",
+            "블로그 글",
+            "블로그 봇",
+            "블로그봇",
+            "블로그 써",
+            "블로그 작성",
+            "블로그 후기",
+            "맛집 후기",
+            "naver blog",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
     {
         return Some("naver-blog".to_string());
     }
