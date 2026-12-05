@@ -65,6 +65,14 @@ impl Role {
     }
 }
 
+fn device_office_access(data_dir: &std::path::Path, role: &Role) -> OfficeAccessLevel {
+    match role {
+        Role::Owner => OfficeAccessLevel::Manage,
+        Role::Device(Some(identity)) => crate::devices::office_access(data_dir, &identity.id),
+        Role::Device(None) => OfficeAccessLevel::Off,
+    }
+}
+
 struct Ctx {
     gateway: Gateway,
     device_sessions: DeviceSessions,
@@ -150,7 +158,12 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
     let Some(mut sub) = ctx.gateway.engine.subscribe(resume_from.unwrap_or(0)).await else { return };
     if !send(
         &mut socket,
-        &HostMsg::Welcome { protocol: version, latest_seq: sub.latest_seq, is_owner: matches!(role, Role::Owner) },
+        &HostMsg::Welcome {
+            protocol: version,
+            latest_seq: sub.latest_seq,
+            is_owner: matches!(role, Role::Owner),
+            office_access: device_office_access(&ctx.gateway.data_dir, &role),
+        },
     )
     .await
     {
@@ -172,7 +185,15 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
             live = sub.live.recv() => match live {
                 Ok(m) => {
                     let visible = match &m {
-                        HostMsg::Event(ev) => ctx.gateway.engine.can_access(&scope, ev.session_id),
+                        HostMsg::Event(ev) => match &ev.body {
+                            EventBody::DeviceOfficeAccessChanged { device_id, .. } => {
+                                matches!(&role, Role::Device(Some(identity)) if identity.id == *device_id)
+                            }
+                            EventBody::OfficeStateUpdated { .. } => {
+                                device_office_access(&ctx.gateway.data_dir, &role).can_read()
+                            }
+                            _ => ctx.gateway.engine.can_access(&scope, ev.session_id),
+                        },
                         HostMsg::Delta { session_id, .. } => ctx.gateway.engine.can_access(&scope, *session_id),
                         _ => true,
                     };
@@ -228,7 +249,7 @@ async fn dispatch_command(
         }
         (
             OwnershipScope::Device { .. },
-            Command::SaveOfficeRoom { .. }
+            cmd @ (Command::SaveOfficeRoom { .. }
             | Command::DeleteOfficeRoom { .. }
             | Command::CreateOfficeTask { .. }
             | Command::UpdateOfficeTaskStatus { .. }
@@ -237,12 +258,15 @@ async fn dispatch_command(
             | Command::DeleteOfficeSubtask { .. }
             | Command::SaveOfficeSchedule { .. }
             | Command::DeleteOfficeSchedule { .. }
-            | Command::RunOfficeScheduleNow { .. },
+            | Command::RunOfficeScheduleNow { .. }),
         ) => {
-            return Outcome::Err {
-                code: ErrorCode::Unauthorized,
-                message: "only the Mac owner can manage AI Office".into(),
-            };
+            if !device_office_access(&gateway.data_dir, role).can_manage() {
+                return Outcome::Err {
+                    code: ErrorCode::Unauthorized,
+                    message: "AI Office manage permission required".into(),
+                };
+            }
+            cmd
         }
         (OwnershipScope::Device { device_id, .. }, Command::CreateSession { agent, model, workspace }) => {
             let strict = role.has_paired_identity();
@@ -284,11 +308,34 @@ async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScope, query: Q
                         OwnershipScope::Owner => true,
                         OwnershipScope::Device { device_id, .. } => &d.id == device_id,
                     })
-                    .map(|d| DeviceInfo { id: d.id, name: d.name, paired_at: d.paired_at })
+                    .map(|d| DeviceInfo {
+                        id: d.id,
+                        name: d.name,
+                        paired_at: d.paired_at,
+                        office_access: d.office_access,
+                    })
                     .collect(),
             },
             Err(e) => err(e),
         },
+        Query::SetDeviceOfficeAccess { .. } if *role != Role::Owner => {
+            err("only the Mac owner can update device AI Office permissions".into())
+        }
+        Query::SetDeviceOfficeAccess { id, access } => {
+            let target_id = id.trim();
+            match crate::devices::set_office_access(&ctx.data_dir, target_id, access) {
+                Ok(_) => {
+                    ctx.engine
+                        .broadcast_live_event(EventBody::DeviceOfficeAccessChanged {
+                            device_id: target_id.to_string(),
+                            access,
+                        })
+                        .await;
+                    QueryResult::Done
+                }
+                Err(e) => err(e),
+            }
+        }
         Query::CreateInvite | Query::RevokeDevice { .. } if *role != Role::Owner => {
             err("only the Mac itself can pair or revoke devices".into())
         }
@@ -497,8 +544,8 @@ async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScope, query: Q
             Err(e) => err(e),
         },
         Query::OfficeState => {
-            if *role != Role::Owner {
-                err("owner permission required".into())
+            if !device_office_access(&ctx.data_dir, role).can_read() {
+                err("AI Office permission required".into())
             } else {
                 match ctx.engine.office_snapshot().await {
                     Ok(snapshot) => QueryResult::OfficeState { snapshot },

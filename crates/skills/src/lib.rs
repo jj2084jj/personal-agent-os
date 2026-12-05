@@ -257,6 +257,15 @@ impl Registry {
         out
     }
 
+    /// Returns `true` when `a` and `b` are the same skill or one lists the other in its
+    /// declared `companion_chain` (representative skill <-> its companion skills, e.g.
+    /// `naver-blog` + `browser-operator` + `image-inspector`). Sibling companions of the
+    /// same representative that do not list each other (e.g. `blog-writer` + `browser-operator`)
+    /// are intentionally NOT companions so their tool ceilings keep intersecting.
+    pub fn are_companion_skills(&self, a: &str, b: &str) -> bool {
+        a == b || self.companion_chain(a).iter().any(|m| m.id == b) || self.companion_chain(b).iter().any(|m| m.id == a)
+    }
+
     /// Returns the skill's default AI Office room ID, or `"general-room"` when unset.
     pub fn default_room_for(&self, id: &str) -> &str {
         self.skills
@@ -506,6 +515,14 @@ mod tests {
         assert_eq!(r.default_room_for("image-inspector"), "review-room");
         assert_eq!(r.default_room_for("browser-operator"), "browser-room");
         assert_eq!(r.default_room_for("nonexistent-skill"), "general-room");
+        assert!(r.are_companion_skills("browser-operator", "naver-blog"));
+        assert!(r.are_companion_skills("browser-operator", "image-inspector"));
+        assert!(r.are_companion_skills("naver-blog", "image-inspector"));
+        assert!(
+            !r.are_companion_skills("blog-writer", "browser-operator"),
+            "sibling companions that do not list each other must keep intersecting tool ceilings"
+        );
+        assert!(!r.are_companion_skills("naver-blog", "nonexistent-skill"));
 
         let chain_ids: Vec<&str> = r.companion_chain("naver-blog").into_iter().map(|m| m.id.as_str()).collect();
         assert_eq!(

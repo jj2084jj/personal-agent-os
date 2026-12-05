@@ -8,8 +8,8 @@ use pao_client::facade::{
     SessionSummaryVm, UncertainPublishVm, UserPreferencesVm,
 };
 use pao_protocol::{
-    AgentKind, ApprovalId, ApprovalResponse, Command, CommandId, HostMsg, OfficeSnapshotWire, OfficeTaskStatus, Query,
-    RoutingPreferencesWire, SessionId, Uuid, WorkflowId,
+    AgentKind, ApprovalId, ApprovalResponse, Command, CommandId, HostMsg, OfficeAccessLevel, OfficeSnapshotWire,
+    OfficeTaskStatus, Query, RoutingPreferencesWire, SessionId, Uuid, WorkflowId,
 };
 use pao_vault::KeyStore;
 use serde::{Deserialize, Serialize};
@@ -454,6 +454,8 @@ pub struct FfiSnapshot {
     pub connected: bool,
     #[serde(default = "default_true")]
     pub is_owner: bool,
+    #[serde(default)]
+    pub office_access: OfficeAccessLevel,
     pub status: String,
     pub last_error: Option<String>,
     pub section: FfiSection,
@@ -484,6 +486,7 @@ impl From<&AppSnapshot> for FfiSnapshot {
         Self {
             connected: s.connected,
             is_owner: s.is_owner,
+            office_access: s.office_access,
             status: s.status.clone(),
             last_error: s.last_error.clone(),
             section: s.section.into(),
@@ -624,6 +627,10 @@ pub enum FfiIntent {
     RunOfficeScheduleNow {
         schedule_id: String,
     },
+    SetDeviceOfficeAccess {
+        id: String,
+        access: OfficeAccessLevel,
+    },
 }
 
 impl From<FfiIntent> for AppIntent {
@@ -692,6 +699,7 @@ impl From<FfiIntent> for AppIntent {
             },
             FfiIntent::DeleteOfficeSchedule { schedule_id } => Self::DeleteOfficeSchedule { schedule_id },
             FfiIntent::RunOfficeScheduleNow { schedule_id } => Self::RunOfficeScheduleNow { schedule_id },
+            FfiIntent::SetDeviceOfficeAccess { id, access } => Self::SetDeviceOfficeAccess { id, access },
         }
     }
 }
@@ -737,6 +745,7 @@ fn facade_error_code(err: &FacadeError) -> &'static str {
         FacadeError::SecretInFavoriteForbidden => "secret_in_favorite_forbidden",
         FacadeError::FavoriteNotFound => "favorite_not_found",
         FacadeError::OwnerOnlyForbidden => "owner_only_forbidden",
+        FacadeError::InvalidInput(_) => "invalid_input",
     }
 }
 
@@ -1189,11 +1198,19 @@ mod tests {
         assert_eq!(snap.office_pending_review_count, 2);
 
         // Guest welcome flips is_owner to false and blocks Office mutations across FFI.
-        let guest_welcome =
-            FfiEvent::Host { msg: Box::new(HostMsg::Welcome { protocol: 1, latest_seq: 1, is_owner: false }) };
+        let guest_welcome = FfiEvent::Host {
+            msg: Box::new(HostMsg::Welcome {
+                protocol: 1,
+                latest_seq: 1,
+                is_owner: false,
+                office_access: OfficeAccessLevel::Off,
+            }),
+        };
         let _ = handle.on_event_json(&serde_json::to_string(&guest_welcome).unwrap());
         let guest_snap: FfiSnapshot = serde_json::from_str(&handle.snapshot_json()).unwrap();
         assert!(!guest_snap.is_owner);
+        assert_eq!(guest_snap.office_access, OfficeAccessLevel::Off);
+        assert_eq!(guest_snap.office, OfficeSnapshotWire::default());
 
         let blocked: FfiDispatchResult = serde_json::from_str(
             &handle.dispatch_intent(
@@ -1210,5 +1227,138 @@ mod tests {
         .unwrap();
         assert!(!blocked.ok);
         assert_eq!(blocked.error_code.as_deref(), Some("owner_only_forbidden"));
+
+        // Non-owner cannot call SetDeviceOfficeAccess.
+        let blocked_set: FfiDispatchResult = serde_json::from_str(
+            &handle.dispatch_intent(
+                &serde_json::to_string(&FfiIntent::SetDeviceOfficeAccess {
+                    id: "dev-1".into(),
+                    access: OfficeAccessLevel::Manage,
+                })
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        assert!(!blocked_set.ok);
+        assert_eq!(blocked_set.error_code.as_deref(), Some("owner_only_forbidden"));
+
+        // Live DeviceOfficeAccessChanged -> Manage unlocks SaveOfficeRoom across FFI.
+        let upgrade_ev = FfiEvent::Host {
+            msg: Box::new(HostMsg::Event(pao_protocol::Event {
+                seq: 0,
+                id: Uuid::now_v7(),
+                at: 0,
+                session_id: Uuid::nil(),
+                task_id: None,
+                body: pao_protocol::EventBody::DeviceOfficeAccessChanged {
+                    device_id: "dev-self".into(),
+                    access: OfficeAccessLevel::Manage,
+                },
+            })),
+        };
+        assert!(handle.on_event_json(&serde_json::to_string(&upgrade_ev).unwrap()).contains(r#""ok":true"#));
+        let upgraded_snap: FfiSnapshot = serde_json::from_str(&handle.snapshot_json()).unwrap();
+        assert_eq!(upgraded_snap.office_access, OfficeAccessLevel::Manage);
+
+        let allowed: FfiDispatchResult = serde_json::from_str(
+            &handle.dispatch_intent(
+                &serde_json::to_string(&FfiIntent::SaveOfficeRoom {
+                    room_id: None,
+                    name: "Allowed".into(),
+                    description: "desc".into(),
+                    avatar_key: "desk".into(),
+                    skill_ids: vec![],
+                })
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        assert!(allowed.ok);
+
+        // Owner Welcome enables SetDeviceOfficeAccess and validates empty id -> invalid_input.
+        let owner_welcome = FfiEvent::Host {
+            msg: Box::new(HostMsg::Welcome {
+                protocol: 1,
+                latest_seq: 2,
+                is_owner: true,
+                office_access: OfficeAccessLevel::Manage,
+            }),
+        };
+        let _ = handle.on_event_json(&serde_json::to_string(&owner_welcome).unwrap());
+        let bad_id: FfiDispatchResult = serde_json::from_str(
+            &handle.dispatch_intent(
+                &serde_json::to_string(&FfiIntent::SetDeviceOfficeAccess {
+                    id: "   ".into(),
+                    access: OfficeAccessLevel::ReadOnly,
+                })
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        assert!(!bad_id.ok);
+        assert_eq!(bad_id.error_code.as_deref(), Some("invalid_input"));
+
+        let ok_set: FfiDispatchResult = serde_json::from_str(
+            &handle.dispatch_intent(
+                &serde_json::to_string(&FfiIntent::SetDeviceOfficeAccess {
+                    id: "dev-1".into(),
+                    access: OfficeAccessLevel::ReadOnly,
+                })
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        assert!(ok_set.ok);
+        assert!(ok_set.ack.as_deref().is_some_and(|a| a.starts_with("query_sent:")));
+    }
+
+    #[test]
+    fn ffi_snapshot_projects_auto_session_title_and_defaults_missing_office_access() {
+        let mut handle: FfiClientHandle<OfflineTransport> = FfiClientHandle::new(Some(OfflineTransport));
+        let sid = Uuid::now_v7();
+        let tid = Uuid::now_v7();
+
+        let created = FfiEvent::Host {
+            msg: Box::new(HostMsg::Event(pao_protocol::Event {
+                seq: 1,
+                id: Uuid::now_v7(),
+                at: 100,
+                session_id: sid,
+                task_id: None,
+                body: pao_protocol::EventBody::SessionCreated {
+                    agent: AgentKind::Claude,
+                    model: Some("sonnet".into()),
+                    workspace: "/work".into(),
+                    parent_session_id: None,
+                    hidden_from_sidebar: false,
+                    office_room_id: None,
+                },
+            })),
+        };
+        assert!(handle.on_event_json(&serde_json::to_string(&created).unwrap()).contains(r#""ok":true"#));
+
+        let prompt = FfiEvent::Host {
+            msg: Box::new(HostMsg::Event(pao_protocol::Event {
+                seq: 2,
+                id: Uuid::now_v7(),
+                at: 200,
+                session_id: sid,
+                task_id: Some(tid),
+                body: pao_protocol::EventBody::TaskCreated { text: "### 주간 회의\n핵심 안건 정리".into() },
+            })),
+        };
+        assert!(handle.on_event_json(&serde_json::to_string(&prompt).unwrap()).contains(r#""ok":true"#));
+
+        let raw_snap = handle.snapshot_json();
+        let snap: FfiSnapshot = serde_json::from_str(&raw_snap).unwrap();
+        assert_eq!(snap.office_access, OfficeAccessLevel::Off);
+        assert_eq!(snap.sessions.len(), 1);
+        assert_eq!(snap.sessions[0].title.as_deref(), Some("주간 회의 핵심 안건 정리"));
+
+        // Legacy FfiSnapshot JSON omitting `office_access` deserializes cleanly with default Off.
+        let mut val: serde_json::Value = serde_json::from_str(&raw_snap).unwrap();
+        val.as_object_mut().unwrap().remove("office_access");
+        let legacy: FfiSnapshot = serde_json::from_value(val).unwrap();
+        assert_eq!(legacy.office_access, OfficeAccessLevel::Off);
     }
 }

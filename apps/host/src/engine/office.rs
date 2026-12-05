@@ -37,7 +37,146 @@ fn task_status_label(status: OfficeTaskStatus) -> &'static str {
     }
 }
 
+fn verify_real_dir(path: &Path) -> Result<(), Outcome> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| err(ErrorCode::Internal, format!("schedule workspace metadata: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(err(
+            ErrorCode::BadRequest,
+            format!("schedule workspace `{}` must be a real directory, not a symlink", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 impl Engine {
+    pub(super) fn can_manage_office_scope(&self, scope: &OwnershipScope) -> bool {
+        match scope {
+            OwnershipScope::Owner => true,
+            OwnershipScope::Device { device_id, .. } => {
+                crate::devices::office_access(&self.cfg.data_dir, device_id).can_manage()
+            }
+        }
+    }
+
+    pub(super) fn resolve_runtime_role_id(&self, skill_or_role: Option<&str>, room_id: &str) -> String {
+        if let Some(id) = skill_or_role.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(profile) = self.resolve_runtime_profile(id) {
+                return profile.id.clone();
+            }
+            return "blog-pm".to_string();
+        }
+        match room_id.trim() {
+            "blog" | "blog-room" => "blog-pm".to_string(),
+            "browser" | "browser-room" => "browser-operator".to_string(),
+            "review" | "review-room" => "blog-evaluator".to_string(),
+            _ => "blog-pm".to_string(),
+        }
+    }
+
+    /// Builds a Runtime-plane workflow step chain whose `role_id`s strictly match each step's
+    /// required tools (preventing `blog-pm` / `allowed_tools` mismatches across schedules and chat triggers).
+    pub(super) fn build_office_workflow_steps(
+        &self,
+        title: &str,
+        prompt: &str,
+        representative_skill: Option<&str>,
+        room_id: &str,
+        profile_id: Option<&str>,
+        agent: AgentKind,
+    ) -> Vec<StepSpec> {
+        let rep = representative_skill.map(str::trim).filter(|s| !s.is_empty());
+        let room = room_id.trim();
+        let make_step =
+            |id: &str, step_prompt: String, depends_on: Vec<String>, role_id: String, tier: ModelTier| StepSpec {
+                id: id.to_string(),
+                prompt: step_prompt,
+                depends_on,
+                isolate: false,
+                timeout_secs: Some(600),
+                role_id: Some(role_id),
+                profile_id: profile_id.map(str::to_string),
+                model: profile_id.map(|pid| self.resolve_model_for_tier(pid, agent, tier)),
+                agent: Some(agent),
+            };
+
+        if matches!(rep, Some("naver-blog" | "tistory-blog")) || (rep.is_none() && matches!(room, "blog-room" | "blog"))
+        {
+            let channel_skill = match rep {
+                Some("tistory-blog") => "tistory-blog",
+                _ => "naver-blog",
+            };
+            let collect_prompt = format!(
+                "[작업: {title} — 1/3 자료·현황 수집]\n{prompt}\n\n\
+                 필요 시 `mcp__pao__skill_load`로 `browser-operator` 스킬을 로드한 뒤, \
+                 열린 브라우저 에디터·사진·메모·체험단/캠페인 가이드·장소 정보를 `mcp__pao__browser_snapshot`·`mcp__pao__browser_screenshot` 등으로 확인하세요. \
+                 확인된 사실, 필수 가이드 조건, 이미지 목록과 배치 힌트만 근거와 함께 간결하게 요약 보고하세요. \
+                 확인되지 않은 정보는 추측하지 말고 누락 사항을 명시하세요."
+            );
+            let write_prompt = format!(
+                "[작업: {title} — 2/3 초안 작성]\n{prompt}\n\n\
+                 필요 시 `mcp__pao__skill_load`로 `blog-writer` 스킬을 로드한 뒤, \
+                 앞 단계(`collect-context`)에서 확인된 사실과 사용자 지침만 근거로 완성도 높은 블로그 초안(제목·본문·사진 배치 안내·태그)을 작성하세요. \
+                 모든 사실 주장은 확인된 근거에 연결하고, 출처 없는 추측이나 과장은 금지합니다."
+            );
+            let save_prompt = format!(
+                "[작업: {title} — 3/3 임시저장 및 검수 요약]\n{prompt}\n\n\
+                 필요 시 `mcp__pao__skill_load`로 `{channel_skill}` 스킬을 로드한 뒤, \
+                 앞 단계(`write-draft`) 초안을 `mcp__pao__blog_draft_save`로 임시저장하고 `mcp__pao__blog_draft_read`로 재조회 검증하세요.\n\
+                 [안전 규칙] 초안 임시저장 및 검증까지만 진행하세요. \
+                 최종 외부 발행(mcp__pao__blog_publish)이나 저장된 계정 로그인(mcp__pao__browser_login)은 절대 자동 실행하지 말고, \
+                 사용자 검수 대기 상태로 결과와 확인 포인트를 요약 보고하세요."
+            );
+            return vec![
+                make_step(
+                    "collect-context",
+                    collect_prompt,
+                    Vec::new(),
+                    "browser-operator".into(),
+                    ModelTier::Balanced,
+                ),
+                make_step(
+                    "write-draft",
+                    write_prompt,
+                    vec!["collect-context".into()],
+                    "blog-writer".into(),
+                    ModelTier::Balanced,
+                ),
+                make_step(
+                    "save-draft",
+                    save_prompt,
+                    vec!["write-draft".into()],
+                    "channel-editor".into(),
+                    ModelTier::Balanced,
+                ),
+            ];
+        }
+
+        if matches!(rep, Some("browser-operator")) || (rep.is_none() && matches!(room, "browser-room" | "browser")) {
+            let browser_prompt = format!(
+                "[작업: {title}]\n{prompt}\n\n\
+                 필요 시 `mcp__pao__skill_load`로 `browser-operator` 스킬을 로드한 뒤 요청된 브라우저 확인·작업을 수행하세요. \
+                 [안전 규칙] 저장된 계정 로그인(mcp__pao__browser_login)이나 외부 최종 발행은 자동 실행하지 말고 사용자 확인이 필요하면 중단 후 원인과 선택지를 보고하세요."
+            );
+            return vec![make_step(
+                "browser-task",
+                browser_prompt,
+                Vec::new(),
+                "browser-operator".into(),
+                ModelTier::Balanced,
+            )];
+        }
+
+        let role_id = self.resolve_runtime_role_id(rep, room);
+        let (_, tier) = workflow::workflow_step_role_meta(&role_id);
+        let step_prompt = format!(
+            "[작업: {title}]\n{prompt}\n\n\
+             [안전 규칙] 초안 작성 및 임시저장까지만 준비하세요. \
+             최종 외부 발행(mcp__pao__blog_publish)이나 저장된 계정 로그인(mcp__pao__browser_login)은 절대 실행하지 말고, \
+             사용자 검수 대기 상태로 요약 보고하세요."
+        );
+        vec![make_step("prepare-draft", step_prompt, Vec::new(), role_id, tier)]
+    }
     pub(super) fn ensure_office_rooms_seeded(&mut self) -> pao_store::Result<()> {
         let infos = skill_infos_from_registry(&self.skills);
         self.store.ensure_default_office_rooms(&infos)
@@ -48,19 +187,17 @@ impl Engine {
         self.store.office_snapshot(&self.office_bubbles)
     }
 
+    /// Sends a live-only event (`seq: 0`) over the broadcast channel without appending to `events.db`.
+    pub(super) fn broadcast_live_event(&self, body: EventBody) {
+        let ev = Event { id: Uuid::now_v7(), seq: 0, at: now_ms(), session_id: Uuid::nil(), task_id: None, body };
+        let _ = self.live.send(HostMsg::Event(ev));
+    }
+
     pub(super) fn emit_office_state(&mut self) -> pao_store::Result<OfficeSnapshotWire> {
         let snapshot = self.office_snapshot()?;
         // Live-only broadcast (`seq: 0`): AI Office tables are already durable in SQLite,
         // so do not bloat the append-only `events` table with full snapshot blobs.
-        let ev = Event {
-            id: Uuid::now_v7(),
-            seq: 0,
-            at: now_ms(),
-            session_id: Uuid::nil(),
-            task_id: None,
-            body: EventBody::OfficeStateUpdated { snapshot: snapshot.clone() },
-        };
-        let _ = self.live.send(HostMsg::Event(ev));
+        self.broadcast_live_event(EventBody::OfficeStateUpdated { snapshot: snapshot.clone() });
         Ok(snapshot)
     }
 
@@ -102,9 +239,13 @@ impl Engine {
     }
 
     pub(super) fn handle_office_command(&mut self, cmd: Command, scope: &OwnershipScope) -> Res {
-        if !matches!(scope, OwnershipScope::Owner) {
-            return Err(err(ErrorCode::Unauthorized, "only the Mac owner can manage AI Office"));
+        if !self.can_manage_office_scope(scope) {
+            return Err(err(ErrorCode::Unauthorized, "AI Office manage permission required"));
         }
+        let actor = match scope {
+            OwnershipScope::Owner => "owner",
+            OwnershipScope::Device { device_id, .. } => device_id.as_str(),
+        };
         self.ensure_office_rooms_seeded().map_err(office_store_err)?;
 
         match cmd {
@@ -116,7 +257,7 @@ impl Engine {
                 let _ = self.store.append_office_feed(
                     &room.id,
                     &room.name,
-                    "owner",
+                    actor,
                     &format!("방 설정 저장: {}", room.name),
                     "info",
                 );
@@ -132,7 +273,7 @@ impl Engine {
                 }
                 self.clear_office_room_bubble(&room_id);
                 let label = if prev_name.is_empty() { room_id.as_str() } else { prev_name.as_str() };
-                let _ = self.store.append_office_feed(&room_id, label, "owner", &format!("방 삭제: {label}"), "info");
+                let _ = self.store.append_office_feed(&room_id, label, actor, &format!("방 삭제: {label}"), "info");
                 self.emit_office_state().map_err(office_store_err)?;
                 Ok(Outcome::Ok { session_id: None, task_id: None })
             }
@@ -142,7 +283,7 @@ impl Engine {
                 let _ = self.store.append_office_feed(
                     &task.room_id,
                     "",
-                    "owner",
+                    actor,
                     &format!("작업 추가: {}", task.title),
                     "info",
                 );
@@ -161,7 +302,7 @@ impl Engine {
                 let _ = self.store.append_office_feed(
                     &task.room_id,
                     "",
-                    "owner",
+                    actor,
                     &format!("작업 상태 변경: {} ({})", task.title, task_status_label(status)),
                     "info",
                 );
@@ -179,7 +320,7 @@ impl Engine {
                 let _ = self.store.append_office_feed(
                     &room_id,
                     "",
-                    "owner",
+                    actor,
                     &format!("하위 작업 추가: {}", sub.title),
                     "info",
                 );
@@ -202,7 +343,7 @@ impl Engine {
                 let _ = self.store.append_office_feed(
                     &room_id,
                     "",
-                    "owner",
+                    actor,
                     &format!("하위 작업 {state_text}: {}", sub.title),
                     "info",
                 );
@@ -220,7 +361,7 @@ impl Engine {
                 if !deleted {
                     return Err(err(ErrorCode::NotFound, format!("office subtask not found: {subtask_id}")));
                 }
-                let _ = self.store.append_office_feed(&room_id, "", "owner", "하위 작업 삭제", "info");
+                let _ = self.store.append_office_feed(&room_id, "", actor, "하위 작업 삭제", "info");
                 self.emit_office_state().map_err(office_store_err)?;
                 Ok(Outcome::Ok { session_id: None, task_id: None })
             }
@@ -233,6 +374,20 @@ impl Engine {
                 cron_expr,
                 enabled,
             } => {
+                if let Some(skill_id) = representative_skill.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let is_installed = self.skills.skills.contains_key(skill_id);
+                    let is_runtime_skill = self
+                        .agent_registry
+                        .find_by_skill(skill_id)
+                        .into_iter()
+                        .any(|p| p.plane == pao_core::orchestration::AgentPlane::Runtime);
+                    if !is_installed || !is_runtime_skill {
+                        return Err(err(
+                            ErrorCode::BadRequest,
+                            format!("invalid or unauthorized representative_skill `{skill_id}`"),
+                        ));
+                    }
+                }
                 let sched = self
                     .store
                     .save_office_schedule(
@@ -251,7 +406,7 @@ impl Engine {
                 let _ = self.store.append_office_feed(
                     &sched.room_id,
                     "",
-                    "owner",
+                    actor,
                     &format!("정기 작업 저장: {} ({})", sched.name, sched.cron_expr),
                     "info",
                 );
@@ -269,7 +424,7 @@ impl Engine {
                 if !deleted {
                     return Err(err(ErrorCode::NotFound, format!("office schedule not found: {schedule_id}")));
                 }
-                let _ = self.store.append_office_feed(&room_id, "", "owner", "정기 작업 삭제", "info");
+                let _ = self.store.append_office_feed(&room_id, "", actor, "정기 작업 삭제", "info");
                 self.emit_office_state().map_err(office_store_err)?;
                 Ok(Outcome::Ok { session_id: None, task_id: None })
             }
@@ -277,6 +432,32 @@ impl Engine {
                 let Some(sched) = self.store.get_office_schedule(&schedule_id).map_err(office_store_err)? else {
                     return Err(err(ErrorCode::NotFound, format!("office schedule not found: {schedule_id}")));
                 };
+                let already_running = self
+                    .workflows
+                    .values()
+                    .any(|run| !run.finished && run.scheduled_by.as_deref() == Some(sched.id.as_str()));
+                if already_running {
+                    return Err(err(
+                        ErrorCode::InvalidState,
+                        format!("office schedule `{}` is already running", sched.id),
+                    ));
+                }
+                // Remote Manage devices are capped to 1 active scheduled workflow at a time to prevent cost fan-out.
+                if matches!(scope, OwnershipScope::Device { .. })
+                    && self.workflows.values().any(|run| !run.finished && run.scheduled_by.is_some())
+                {
+                    return Err(err(
+                        ErrorCode::InvalidState,
+                        "another scheduled AI Office workflow is already running",
+                    ));
+                }
+                let _ = self.store.append_office_feed(
+                    &sched.room_id,
+                    "",
+                    actor,
+                    &format!("정기 작업 즉시 실행: {}", sched.name),
+                    "info",
+                );
                 self.trigger_office_schedule(sched)
             }
             _ => unreachable!("non-office command routed to handle_office_command"),
@@ -323,33 +504,18 @@ impl Engine {
                 return Err(outcome);
             }
         };
-        let role_id = schedule.representative_skill.clone().or_else(|| match schedule.room_id.as_str() {
-            "blog-room" => Some("blog-writer".to_string()),
-            "browser-room" => Some("browser-operator".to_string()),
-            "review-room" => Some("blog-evaluator".to_string()),
-            _ => None,
-        });
-        let step_prompt = format!(
-            "[정기 작업: {}]\n{}\n\n\
-             [안전 규칙] 초안 작성 및 임시저장까지만 준비하세요. \
-             최종 외부 발행(mcp__pao__blog_publish)이나 저장된 계정 로그인(mcp__pao__browser_login)은 절대 실행하지 말고, \
-             사용자 검수 대기 상태로 요약 보고하세요.",
-            schedule.name, schedule.prompt
+        let steps = self.build_office_workflow_steps(
+            &schedule.name,
+            &schedule.prompt,
+            schedule.representative_skill.as_deref(),
+            &schedule.room_id,
+            None,
+            AgentKind::Claude,
         );
         let spec = WorkflowSpec {
             name: schedule.name.clone(),
             workspace,
-            steps: vec![StepSpec {
-                id: "prepare-draft".into(),
-                prompt: step_prompt,
-                depends_on: Vec::new(),
-                isolate: false,
-                timeout_secs: Some(600),
-                role_id,
-                profile_id: None,
-                model: None,
-                agent: Some(AgentKind::Claude),
-            }],
+            steps,
             max_parallel: 1,
             budget_usd: self.cfg.task_budget_usd.or(Some(2.0)),
             model: None,
@@ -400,12 +566,21 @@ impl Engine {
             .take(64)
             .collect();
         let root = std::env::temp_dir().join("pao-office-schedules");
+        if std::fs::symlink_metadata(&root).is_ok() {
+            verify_real_dir(&root)?;
+        }
         let dir = root.join(if safe_id.is_empty() { "default".to_string() } else { safe_id });
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            verify_real_dir(&dir)?;
+        }
         std::fs::create_dir_all(&dir).map_err(|e| err(ErrorCode::Internal, format!("schedule workspace: {e}")))?;
+        verify_real_dir(&root)?;
+        verify_real_dir(&dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| err(ErrorCode::Internal, format!("schedule workspace root permissions: {e}")))?;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| err(ErrorCode::Internal, format!("schedule workspace permissions: {e}")))?;
         }

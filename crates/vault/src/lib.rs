@@ -4,9 +4,9 @@
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
-use std::sync::atomic::{Ordering, compiler_fence};
+use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 
 /// Per-account Keychain items from before the vault (read for compatibility).
 const LEGACY_SERVICE: &str = "dev.pao.account";
@@ -71,16 +71,31 @@ pub fn pao_home() -> Option<PathBuf> {
     }
 }
 
-/// Writes bytes atomically via a sibling `.tmp` file with mode `0600` and `sync_all()`.
+/// Writes bytes atomically via a unique sibling `.tmp.<pid>.<seq>` file with mode `0600` and `sync_all()`.
 pub fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
+    tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    let mut f =
-        OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
-    f.write_all(bytes).map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+    let write_res = (|| -> Result<(), String> {
+        #[cfg(unix)]
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())
+    })();
+    drop(f);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
 /// Serializes `value` as pretty JSON and writes it atomically (`0600` + `sync_all()`).
@@ -634,6 +649,36 @@ mod tests {
 
         ks.set("dev.pao.test", "room-a", "secret-2").unwrap();
         assert_eq!(ks.get("dev.pao.test", "room-a").unwrap().as_deref(), Some("secret-2"));
+    }
+
+    #[test]
+    fn write_bytes_atomic_uses_unique_temp_files_mode_0600_and_leaves_no_tmp_files() {
+        let dir = std::env::temp_dir().join(format!("pao-vault-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("devices.json");
+
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let p = target.clone();
+                scope.spawn(move || {
+                    for j in 0..10 {
+                        let payload = format!(r#"{{"worker":{i},"iter":{j}}}"#);
+                        write_bytes_atomic(&p, payload.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "expected no leftover temp files, found: {leftovers:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Real Keychain + vault file. Run with --ignored.

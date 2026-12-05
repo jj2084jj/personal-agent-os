@@ -13,6 +13,8 @@ pub(super) struct Run {
     tasks: HashMap<usize, TaskId>,
     /// Bounded concise summary recorded for each completed step (`ORCH-12`).
     step_summaries: HashMap<usize, String>,
+    /// Unabridged human-readable agent report per step for AI Office UI (`UX-09`, capped at 4000 Unicode chars).
+    step_full_reports: HashMap<usize, String>,
     /// Artifact reference IDs produced by each step (`ORCH-12`).
     step_artifacts: HashMap<usize, Vec<String>>,
     pub(super) office_room_id: Option<String>,
@@ -24,6 +26,9 @@ pub(super) struct Run {
 
 /// Hard upper bound (bytes) for step summaries passed between workflow steps and emitted over wire (`ORCH-12`).
 const STEP_SUMMARY_MAX_BYTES: usize = 900;
+
+/// Upper bound (Unicode chars) for human-readable workflow reports persisted to `office_tasks.summary` (`UX-09`).
+const OFFICE_REPORT_MAX_CHARS: usize = 4000;
 
 impl Engine {
     pub(super) fn apply_workflow(&mut self, ev: &Event) {
@@ -39,6 +44,7 @@ impl Engine {
                         started_at: HashMap::new(),
                         tasks: HashMap::new(),
                         step_summaries: HashMap::new(),
+                        step_full_reports: HashMap::new(),
                         step_artifacts: HashMap::new(),
                         office_room_id: office_room_id.clone().or_else(|| spec.office_room_id.clone()),
                         office_task_id: office_task_id.clone().or_else(|| spec.office_task_id.clone()),
@@ -89,6 +95,7 @@ impl Engine {
         spec.workspace = s.workspace.clone();
         spec.agent = s.agent;
         spec.model = s.model.clone();
+        spec.parent_session_id = Some(session_id);
         // AI-proposed workflows cannot smuggle arbitrary per-step providers or models.
         for step in &mut spec.steps {
             step.agent = None;
@@ -110,10 +117,11 @@ impl Engine {
         scheduled_by: Option<String>,
     ) -> Res {
         let bad = |m: String| err(ErrorCode::BadRequest, m);
-        if !matches!(scope, OwnershipScope::Owner) {
-            if spec.batch_approved {
-                return Err(err(ErrorCode::Unauthorized, "only the Mac owner can run batch-approved workflows"));
-            }
+        if !matches!(scope, OwnershipScope::Owner) && spec.batch_approved {
+            return Err(err(ErrorCode::Unauthorized, "only the Mac owner can run batch-approved workflows"));
+        }
+        let can_manage_office = self.can_manage_office_scope(&scope);
+        if !can_manage_office {
             spec.office_room_id = None;
             spec.office_task_id = None;
         }
@@ -190,8 +198,7 @@ impl Engine {
                 return Err(bad("isolated steps need the workspace to be a git repository".into()));
             }
         }
-        let is_owner = matches!(scope, OwnershipScope::Owner);
-        let office_room_id = if is_owner { self.resolve_office_room_for_workflow(&spec) } else { None };
+        let office_room_id = if can_manage_office { self.resolve_office_room_for_workflow(&spec) } else { None };
         spec.office_room_id = office_room_id.clone();
 
         let id = Uuid::now_v7();
@@ -217,7 +224,7 @@ impl Engine {
             run.scheduled_by = scheduled_by;
             run.office_room_id = office_room_id.clone();
         }
-        if is_owner
+        if can_manage_office
             && let Some(room_id) = office_room_id.as_deref()
             && let Some(task_id) = self.sync_workflow_office_started(id, room_id, &spec_for_office).map_err(db)?
             && let Some(run) = self.workflows.get_mut(&id)
@@ -264,9 +271,14 @@ impl Engine {
                 artifact_ids: artifact_ids.clone(),
             },
         )?;
-        if matches!(self.owner_of(wf), OwnershipScope::Owner)
+        if self.can_manage_office_scope(&self.owner_of(wf))
             && let Some(room_id) = office_room_id.as_deref()
         {
+            let office_summary = if matches!(state, StepState::Done) {
+                self.workflows.get(&wf).map(|run| build_workflow_office_summary(run, true, None))
+            } else {
+                summary.clone()
+            };
             self.sync_workflow_office_step(
                 wf,
                 room_id,
@@ -274,7 +286,7 @@ impl Engine {
                 &step_id,
                 &state,
                 parent_session_id,
-                summary.as_deref(),
+                office_summary.as_deref(),
                 &artifact_ids,
             )?;
         }
@@ -300,13 +312,14 @@ impl Engine {
                 let parent_session_id = run.spec.parent_session_id;
                 let awaiting_review = ok && (scheduled_by.is_some() || office_room_id.is_some());
                 let final_summary = build_workflow_final_summary(run, ok, reason.as_deref());
+                let office_summary = build_workflow_office_summary(run, ok, reason.as_deref());
                 let all_artifacts = collect_workflow_artifacts(run);
                 self.emit(
                     wf,
                     None,
-                    EventBody::WorkflowFinished { ok, reason, summary: Some(final_summary.clone()), awaiting_review },
+                    EventBody::WorkflowFinished { ok, reason, summary: Some(final_summary), awaiting_review },
                 )?;
-                if matches!(self.owner_of(wf), OwnershipScope::Owner)
+                if self.can_manage_office_scope(&self.owner_of(wf))
                     && let Some(room_id) = office_room_id.as_deref()
                 {
                     self.sync_workflow_office_finished(
@@ -316,7 +329,7 @@ impl Engine {
                         ok,
                         awaiting_review,
                         parent_session_id,
-                        &final_summary,
+                        &office_summary,
                         &all_artifacts,
                         scheduled_by.as_deref(),
                     )?;
@@ -392,7 +405,10 @@ impl Engine {
         let owner = self.owner_of(wf);
         let step_agent = step.agent.unwrap_or(spec.agent);
         let step_model = step.model.clone().or_else(|| spec.model.clone());
-        let hidden_from_sidebar = spec.parent_session_id.is_some() || is_scheduled;
+        let _ = is_scheduled;
+        // Internal workflow step sessions (`[Workflow "..."]`) are always hidden from the user's
+        // chat sidebar (`ORCH-12`); progress surfaces via the parent chat card and AI Office.
+        let hidden_from_sidebar = true;
         let session_id = match self.create_session_with_meta(
             step_agent,
             step_model.clone(),
@@ -482,12 +498,24 @@ impl Engine {
             TaskState::Completed => {
                 let step_id = self.workflows[&wf].spec.steps[i].id.clone();
                 let artifact_ids = self.task_artifacts.get(&task_id).cloned().unwrap_or_default();
-                let summary =
-                    summarize_step_output(self.last_message.get(&task_id).map(String::as_str), &step_id, &artifact_ids);
+                let raw_reply = self.last_message.get(&task_id).map(String::as_str);
+                let summary = summarize_step_output(raw_reply, &step_id, &artifact_ids);
+                let full_report = format_step_full_report(raw_reply, &step_id, &artifact_ids);
+                if let Some(run) = self.workflows.get_mut(&wf) {
+                    run.step_full_reports.insert(i, full_report);
+                }
                 self.step_changed_with_result(wf, i, StepState::Done, Some(summary), artifact_ids)?;
                 self.schedule(wf)
             }
-            TaskState::Failed { reason } => self.fail_step(wf, i, reason.clone()),
+            TaskState::Failed { reason } => {
+                if let Some(raw_reply) = self.last_message.get(&task_id).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    let report = truncate_unicode_chars(raw_reply, OFFICE_REPORT_MAX_CHARS);
+                    if let Some(run) = self.workflows.get_mut(&wf) {
+                        run.step_full_reports.insert(i, report);
+                    }
+                }
+                self.fail_step(wf, i, reason.clone())
+            }
             other => self.fail_step(wf, i, format!("task ended as {other:?}")),
         }
     }
@@ -590,7 +618,7 @@ fn worktree(repo: &std::path::Path, wf: WorkflowId, step: &str) -> Result<PathBu
     path.canonicalize().map_err(|e| e.to_string())
 }
 
-fn workflow_step_role_meta(role_id: &str) -> (&'static str, ModelTier) {
+pub(super) fn workflow_step_role_meta(role_id: &str) -> (&'static str, ModelTier) {
     match role_id {
         "explorer" => ("탐색·분석", ModelTier::Fast),
         "verifier" => ("검증·요약", ModelTier::Fast),
@@ -599,6 +627,7 @@ fn workflow_step_role_meta(role_id: &str) -> (&'static str, ModelTier) {
         "designer" => ("UI·디자인", ModelTier::Balanced),
         "qa" | "blog-evaluator" | "image-inspector" => ("품질 검수", ModelTier::Balanced),
         "blog-writer" | "naver-blog" | "tistory-blog" => ("블로그 작성", ModelTier::Balanced),
+        "channel-editor" => ("채널 편집", ModelTier::Balanced),
         "browser-operator" => ("브라우저 작업", ModelTier::Balanced),
         _ => ("워크플로 에이전트", ModelTier::Balanced),
     }
@@ -677,6 +706,29 @@ fn collect_workflow_artifacts(run: &Run) -> Vec<String> {
     out
 }
 
+fn truncate_unicode_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    while out.ends_with(char::is_whitespace) {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+fn format_step_full_report(raw: Option<&str>, step_id: &str, artifacts: &[String]) -> String {
+    if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        return truncate_unicode_chars(trimmed, OFFICE_REPORT_MAX_CHARS);
+    }
+    summarize_step_output(None, step_id, artifacts)
+}
+
 fn build_workflow_final_summary(run: &Run, ok: bool, reason: Option<&str>) -> String {
     if !ok {
         let r = reason.unwrap_or("일부 단계가 완료되지 않았습니다.");
@@ -692,5 +744,36 @@ fn build_workflow_final_summary(run: &Run, ok: bool, reason: Option<&str>) -> St
         format!("{} 완료 ({}단계)", run.spec.name, run.spec.steps.len())
     } else {
         truncate_utf8_bytes(&parts.join(" | "), STEP_SUMMARY_MAX_BYTES)
+    }
+}
+
+/// Builds the unabridged, multi-paragraph human-readable workflow report for `office_tasks.summary` (`UX-09`).
+/// Uses `step_full_reports` (falling back to `step_summaries`), joins steps with `"\n\n"`,
+/// preserves newlines, and caps strictly at `OFFICE_REPORT_MAX_CHARS` (4000 Unicode chars).
+fn build_workflow_office_summary(run: &Run, ok: bool, reason: Option<&str>) -> String {
+    let mut sections = Vec::new();
+    if !ok {
+        let r = reason.unwrap_or("일부 단계가 완료되지 않았습니다.");
+        sections.push(format!("{}: {r}", run.spec.name));
+    }
+    let single_step_ok = ok && run.spec.steps.len() == 1;
+    for (i, step) in run.spec.steps.iter().enumerate() {
+        if let Some(report) = run.step_full_reports.get(&i).or_else(|| run.step_summaries.get(&i)) {
+            let trimmed = report.trim();
+            if !trimmed.is_empty() {
+                if single_step_ok {
+                    sections.push(trimmed.to_string());
+                } else {
+                    sections.push(format!("[{}]\n{trimmed}", step.id));
+                }
+            }
+        } else if let StepState::Failed { reason: step_reason } = &run.states[i] {
+            sections.push(format!("[{}] 실패: {step_reason}", step.id));
+        }
+    }
+    if sections.is_empty() {
+        format!("{} 완료 ({}단계)", run.spec.name, run.spec.steps.len())
+    } else {
+        truncate_unicode_chars(&sections.join("\n\n"), OFFICE_REPORT_MAX_CHARS)
     }
 }

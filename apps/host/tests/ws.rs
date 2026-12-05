@@ -58,7 +58,15 @@ async fn rejects_bad_token_and_incompatible_version() {
 async fn reconnect_replays_only_missed_events() {
     let (url, ws_dir) = server().await;
     let (mut ws, m) = connect(&url, "secret", PROTOCOL_VERSION, None).await;
-    assert_eq!(m, HostMsg::Welcome { protocol: PROTOCOL_VERSION, latest_seq: 0, is_owner: true });
+    assert_eq!(
+        m,
+        HostMsg::Welcome {
+            protocol: PROTOCOL_VERSION,
+            latest_seq: 0,
+            is_owner: true,
+            office_access: pao_protocol::OfficeAccessLevel::Manage,
+        }
+    );
 
     let cmd_id = Uuid::now_v7();
     let create = Command::CreateSession { agent: AgentKind::Mock, model: None, workspace: ws_dir };

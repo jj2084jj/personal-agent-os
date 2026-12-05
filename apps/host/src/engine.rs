@@ -186,6 +186,7 @@ enum Msg {
     Command { cmd_id: CommandId, cmd: Command, scope: OwnershipScope, reply: oneshot::Sender<Outcome> },
     Subscribe { after: u64, reply: oneshot::Sender<Subscription> },
     OfficeState { reply: oneshot::Sender<Result<OfficeSnapshotWire, String>> },
+    BroadcastLive { body: EventBody, ack: oneshot::Sender<()> },
     Agent { session_id: SessionId, generation: u64, ev: AgentEvent },
     Tick,
     Shutdown,
@@ -235,6 +236,14 @@ impl EngineHandle {
         let (reply, rx) = oneshot::channel();
         let _ = self.tx.send(Msg::OfficeState { reply });
         rx.await.unwrap_or_else(|_| Err("engine stopped".into()))
+    }
+
+    /// Sends a live-only event (`seq: 0`) to connected subscribers without writing to `events.db`.
+    pub async fn broadcast_live_event(&self, body: EventBody) {
+        let (ack, rx) = oneshot::channel();
+        if self.tx.send(Msg::BroadcastLive { body, ack }).is_ok() {
+            let _ = rx.await;
+        }
     }
 
     /// Responds to an approval request with `ApproveOnce` using a fresh command ID.
@@ -302,7 +311,11 @@ struct Session {
     allowed: HashSet<String>,
     /// Tools allowed by the skill active in the current turn.
     skill_tools: Option<Vec<String>>,
-    /// Exact skill ID activated in the current turn (`ORCH-11`, `ADR-030`).
+    /// All skill IDs currently contributing to `skill_tools` in this session.
+    loaded_skills: Vec<String>,
+    /// Skill IDs activated in the current turn (`ORCH-11`, `ADR-030`).
+    loaded_skills_in_turn: Vec<String>,
+    /// Exact skill ID activated most recently in the current turn (`ORCH-11`, `ADR-030`).
     active_skill_id: Option<String>,
     /// Skill required by the active turn's prompt, if detected (`ORCH-11`, `ADR-030`).
     required_skill_for_turn: Option<String>,
@@ -330,6 +343,7 @@ struct Session {
 impl Session {
     fn reset_turn_safety_state(&mut self) {
         self.active_skill_id = None;
+        self.loaded_skills_in_turn.clear();
         self.required_skill_for_turn = None;
         self.bypass_skill_confirmed = false;
         self.high_cost_tool_count_in_turn = 0;
@@ -370,6 +384,8 @@ pub struct Engine {
     workflows: HashMap<WorkflowId, workflow::Run>,
     /// Last agent message per task (context handed to dependent workflow steps).
     last_message: HashMap<TaskId, String>,
+    /// Per-command idempotency cache binding each `CommandId` to its issuing `OwnershipScope` (`F-07`).
+    commands: HashMap<CommandId, (OwnershipScope, Outcome)>,
     /// Live AI Office room status + speech bubble overlays (`UX-07`).
     office_bubbles: HashMap<String, (OfficeRoomStatus, String)>,
     /// In-flight tool calls that may produce artifacts once `ToolFinished { ok: true }` arrives.
@@ -420,6 +436,7 @@ impl Engine {
             pending_workflow_plans: HashMap::new(),
             workflows: HashMap::new(),
             last_message: HashMap::new(),
+            commands: HashMap::new(),
             office_bubbles: HashMap::new(),
             pending_tool_artifacts: HashMap::new(),
             task_artifacts: HashMap::new(),
@@ -547,6 +564,8 @@ impl Engine {
                         current_task: None,
                         allowed: HashSet::new(),
                         skill_tools: None,
+                        loaded_skills: Vec::new(),
+                        loaded_skills_in_turn: Vec::new(),
                         active_skill_id: None,
                         required_skill_for_turn: None,
                         bypass_skill_confirmed: false,
@@ -680,11 +699,16 @@ impl Engine {
     async fn handle(&mut self, msg: Msg) -> pao_store::Result<()> {
         match msg {
             Msg::Command { cmd_id, cmd, scope, reply } => {
-                let outcome = match self.store.command_outcome(cmd_id)? {
-                    Some(prev) => self.authorize_cached_outcome(&scope, prev),
+                let cached = match self.commands.get(&cmd_id) {
+                    Some((_, o)) => Some(o.clone()),
+                    None => self.store.command_outcome(cmd_id)?,
+                };
+                let outcome = match cached {
+                    Some(prev) => self.authorize_cached_outcome(cmd_id, &scope, prev),
                     None => {
                         let o = self.command_scoped(cmd, &scope).await.unwrap_or_else(|e| e);
                         self.store.save_command(cmd_id, &o)?;
+                        self.commands.insert(cmd_id, (scope, o.clone()));
                         o
                     }
                 };
@@ -701,6 +725,10 @@ impl Engine {
                 let res = self.office_snapshot().map_err(|e| e.to_string());
                 let _ = reply.send(res);
             }
+            Msg::BroadcastLive { body, ack } => {
+                self.broadcast_live_event(body);
+                let _ = ack.send(());
+            }
             Msg::Agent { session_id, generation, ev } => {
                 if self.sessions.get(&session_id).is_some_and(|s| s.generation == generation) {
                     self.agent_event(session_id, ev)?;
@@ -716,9 +744,16 @@ impl Engine {
         Ok(())
     }
 
-    fn authorize_cached_outcome(&self, scope: &OwnershipScope, prev: Outcome) -> Outcome {
+    fn authorize_cached_outcome(&self, cmd_id: CommandId, scope: &OwnershipScope, prev: Outcome) -> Outcome {
         if matches!(scope, OwnershipScope::Owner) {
             return prev;
+        }
+        if let Some((cached_scope, cached_outcome)) = self.commands.get(&cmd_id) {
+            return if cached_scope == scope {
+                cached_outcome.clone()
+            } else {
+                err(ErrorCode::Unauthorized, "command belongs to another principal")
+            };
         }
         match &prev {
             Outcome::Ok { session_id: Some(sid), .. } if !self.has_access(scope, *sid) => {
@@ -734,6 +769,14 @@ impl Engine {
             }
             _ => prev,
         }
+    }
+
+    pub(super) fn resolve_runtime_profile(&self, role_id: &str) -> Option<&pao_core::orchestration::AgentProfile> {
+        use pao_core::orchestration::AgentPlane;
+        self.agent_registry
+            .get(role_id)
+            .filter(|p| p.plane == AgentPlane::Runtime)
+            .or_else(|| self.agent_registry.find_by_skill(role_id).into_iter().find(|p| p.plane == AgentPlane::Runtime))
     }
 
     async fn command_scoped(&mut self, cmd: Command, scope: &OwnershipScope) -> Res {
@@ -1139,6 +1182,28 @@ impl Engine {
             (s.profile_id.clone(), s.agent, s.model.clone(), s.requested_model.clone(), s.workspace.clone())
         };
 
+        let office_dispatch = if !prompt_explicitly_allows_skill_bypass(&text) && self.can_manage_office_scope(scope) {
+            self.detect_office_dispatch_with_explicit(&text)
+                .filter(|(_, _, explicit)| *explicit || (self.cfg.mcp.is_some() && agent != AgentKind::Mock))
+                .map(|(room_id, rep_skill, _)| (room_id, rep_skill))
+        } else {
+            None
+        };
+        if let Some((room_id, rep_skill)) = office_dispatch {
+            self.emit(session_id, Some(task_id), EventBody::TaskCreated { text: text.clone() }).map_err(db)?;
+            apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
+            return self.handle_complex_auto_plan(
+                session_id,
+                task_id,
+                &profile_id,
+                agent,
+                workspace,
+                &text,
+                scope,
+                Some((room_id, rep_skill)),
+            );
+        }
+
         let is_auto = requested_model.as_deref().is_some_and(is_auto_model);
         if !is_auto {
             if let Some(s) = self.sessions.get_mut(&session_id) {
@@ -1208,7 +1273,16 @@ impl Engine {
         apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
 
         if complexity == TaskComplexity::Complex {
-            return self.handle_complex_auto_plan(session_id, task_id, &profile_id, agent, workspace, &text, scope);
+            return self.handle_complex_auto_plan(
+                session_id,
+                task_id,
+                &profile_id,
+                agent,
+                workspace,
+                &text,
+                scope,
+                None,
+            );
         }
 
         // Single-turn Auto routing (`Simple` / `Standard`, `ORCH-07`, `ORCH-09`).
@@ -1334,6 +1408,64 @@ impl Engine {
         Ok(Outcome::Ok { session_id: Some(session_id), task_id: Some(task_id) })
     }
 
+    #[allow(dead_code)]
+    pub(super) fn detect_office_dispatch_for_prompt(&self, prompt: &str) -> Option<(String, Option<String>)> {
+        self.detect_office_dispatch_with_explicit(prompt).map(|(room_id, rep_skill, _)| (room_id, rep_skill))
+    }
+
+    fn detect_office_dispatch_with_explicit(&self, prompt: &str) -> Option<(String, Option<String>, bool)> {
+        let lower = prompt.to_lowercase();
+        let detected_skill = detect_required_skill_for_prompt(prompt, &self.skills);
+        let rep_skill =
+            detected_skill.filter(|id| self.skills.skills.get(id).is_some_and(|s| s.manifest.representative));
+        let rooms = self.store.list_office_rooms().unwrap_or_default();
+        let room_rep_skill = |room: &OfficeRoomWire| -> Option<String> {
+            room.skill_ids
+                .iter()
+                .find(|id| self.skills.skills.get(id.as_str()).is_some_and(|s| s.manifest.representative))
+                .cloned()
+        };
+
+        // 1. Registered room name match (prefer longer/more specific names first).
+        let mut rooms_by_len: Vec<&OfficeRoomWire> = rooms.iter().filter(|r| !r.name.trim().is_empty()).collect();
+        rooms_by_len.sort_by_key(|a| std::cmp::Reverse(a.name.chars().count()));
+        for room in rooms_by_len {
+            let name_lower = room.name.trim().to_lowercase();
+            if lower.contains(&name_lower) {
+                let effective_skill = rep_skill.clone().or_else(|| room_rep_skill(room));
+                return Some((room.id.clone(), effective_skill, true));
+            }
+        }
+
+        // 2. Explicit AI Office keyword + action verb.
+        let mentions_office = lower.contains("ai 사무실") || lower.contains("사무실");
+        let has_action_verb =
+            ["돌려", "실행", "진행", "작업", "써", "작성", "시작", "부탁"].iter().any(|v| lower.contains(v));
+        if mentions_office && has_action_verb {
+            let target_room = rep_skill
+                .as_deref()
+                .and_then(|id| self.skills.skills.get(id).and_then(|s| s.manifest.default_room.clone()))
+                .or_else(|| rooms.first().map(|r| r.id.clone()))
+                .unwrap_or_else(|| "blog-room".to_string());
+            let effective_skill =
+                rep_skill.clone().or_else(|| rooms.iter().find(|r| r.id == target_room).and_then(room_rep_skill));
+            return Some((target_room, effective_skill, true));
+        }
+
+        // 3. Representative skill detected from prompt (e.g. naver-blog, tistory-blog, browser-operator).
+        if let Some(skill_id) = rep_skill {
+            let target_room = self
+                .skills
+                .skills
+                .get(&skill_id)
+                .and_then(|s| s.manifest.default_room.clone())
+                .unwrap_or_else(|| "blog-room".to_string());
+            return Some((target_room, Some(skill_id), false));
+        }
+
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_complex_auto_plan(
         &mut self,
@@ -1344,66 +1476,79 @@ impl Engine {
         workspace: PathBuf,
         text: &str,
         scope: &OwnershipScope,
+        office_dispatch: Option<(String, Option<String>)>,
     ) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
-        let representative_skill = detect_required_skill_for_prompt(text, &self.skills)
-            .filter(|id| self.skills.skills.get(id).is_some_and(|s| s.manifest.representative));
-        let office_room_id = representative_skill
-            .as_deref()
-            .and_then(|id| self.skills.skills.get(id).and_then(|s| s.manifest.default_room.clone()));
-        let batch_approval_notice = representative_skill.as_ref().map(|_| {
+        let (dispatched_room_id, dispatched_skill) = match office_dispatch {
+            Some((room_id, skill)) => (Some(room_id), skill),
+            None => (None, None),
+        };
+        let representative_skill = dispatched_skill.or_else(|| {
+            detect_required_skill_for_prompt(text, &self.skills)
+                .filter(|id| self.skills.skills.get(id).is_some_and(|s| s.manifest.representative))
+        });
+        let office_room_id = dispatched_room_id.or_else(|| {
+            representative_skill
+                .as_deref()
+                .and_then(|id| self.skills.skills.get(id).and_then(|s| s.manifest.default_room.clone()))
+        });
+        let can_manage_office = self.can_manage_office_scope(scope);
+        let batch_approval_notice = (representative_skill.is_some() && matches!(scope, OwnershipScope::Owner)).then(|| {
             "시작 시 1회 일괄 승인 시 중간 스킬·브라우저·임시저장까지 자동 실행되며, 최종 외부 발행·비밀번호 입력만 별도 확인합니다."
                 .to_string()
         });
 
+        let title = make_plan_title(text);
+        let is_office_pipeline = office_room_id.is_some() || representative_skill.is_some();
+        let needs_inline_mcp_office =
+            matches!(representative_skill.as_deref(), Some("naver-blog" | "tistory-blog" | "browser-operator"))
+                || matches!(office_room_id.as_deref(), Some("blog-room" | "browser-room"));
+        let (wf_agent, wf_profile_id): (AgentKind, &str) =
+            if needs_inline_mcp_office && agent != AgentKind::Mock && !pao_agents::supports_inline_mcp(agent) {
+                (AgentKind::Claude, "claude-cli")
+            } else {
+                (agent, profile_id)
+            };
+
         let mut wire_steps = Vec::new();
         let mut step_specs = Vec::new();
-        if let Some(rep_id) = representative_skill.as_deref() {
-            let chain: Vec<(String, String)> = self
-                .skills
-                .companion_chain(rep_id)
-                .into_iter()
-                .map(|m| (m.id.clone(), m.description.clone()))
-                .collect();
-            let mut prev_step_id: Option<String> = None;
-            for (idx, (skill_id, desc)) in chain.into_iter().enumerate() {
-                let tier = match skill_id.as_str() {
-                    "blog-pm" => ModelTier::Reasoning,
-                    "image-inspector" => ModelTier::Vision,
-                    _ => ModelTier::Balanced,
+        if is_office_pipeline {
+            let target_room = office_room_id.as_deref().unwrap_or("blog-room");
+            let built_steps = self.build_office_workflow_steps(
+                &title,
+                text,
+                representative_skill.as_deref(),
+                target_room,
+                Some(wf_profile_id),
+                wf_agent,
+            );
+            for (idx, step) in built_steps.into_iter().enumerate() {
+                let role_id = step
+                    .role_id
+                    .clone()
+                    .unwrap_or_else(|| self.resolve_runtime_role_id(representative_skill.as_deref(), target_room));
+                let (role_label, tier) = workflow::workflow_step_role_meta(&role_id);
+                let step_model =
+                    step.model.clone().unwrap_or_else(|| self.resolve_model_for_tier(wf_profile_id, wf_agent, tier));
+                let summary = match step.id.as_str() {
+                    "collect-context" => "브라우저 에디터·사진·메모·장소 정보 수집 및 사실 정리".to_string(),
+                    "write-draft" => "확인된 근거 기반 블로그 초안(제목·본문·태그) 작성".to_string(),
+                    "save-draft" => "초안 임시저장 및 재조회 검수 요약 (자동 발행 금지)".to_string(),
+                    "browser-task" => "브라우저 확인·탐색 작업 수행".to_string(),
+                    _ => format!("{role_label} 단계 실행"),
                 };
-                let step_model = self.resolve_model_for_tier(profile_id, agent, tier);
-                let step_id = format!("step-{}-{skill_id}", idx + 1);
-                let step_id: String = step_id.chars().take(32).collect();
-                let depends_on = prev_step_id.iter().cloned().collect::<Vec<_>>();
-                let step_prompt = format!(
-                    "대표 스킬 `{rep_id}` 흐름의 `{skill_id}` 단계를 수행하세요. \
-                     필요 시 `mcp__pao__skill_load`로 `{skill_id}` 스킬을 로드하고, \
-                     원본 요청에 맞춰 결과를 간결하게 요약·산출물로 정리하세요.\n요청: {text}"
-                );
                 wire_steps.push(PlannedStepWire {
-                    id: step_id.clone(),
-                    role_id: skill_id.clone(),
-                    role_label: skill_id.clone(),
+                    id: step.id.clone(),
+                    role_id: role_id.clone(),
+                    role_label: role_label.to_string(),
                     tier: tier.as_str().to_string(),
-                    profile_id: profile_id.to_string(),
-                    model: step_model.clone(),
+                    profile_id: step.profile_id.clone().unwrap_or_else(|| wf_profile_id.to_string()),
+                    model: step_model,
                     parallel_group: idx,
-                    summary: desc,
-                    depends_on: depends_on.clone(),
+                    summary,
+                    depends_on: step.depends_on.clone(),
                 });
-                step_specs.push(StepSpec {
-                    id: step_id.clone(),
-                    prompt: step_prompt,
-                    depends_on,
-                    isolate: false,
-                    timeout_secs: None,
-                    role_id: Some(skill_id),
-                    profile_id: Some(profile_id.to_string()),
-                    model: Some(step_model),
-                    agent: Some(agent),
-                });
-                prev_step_id = Some(step_id);
+                step_specs.push(step);
             }
         }
         if step_specs.is_empty() {
@@ -1435,20 +1580,18 @@ impl Engine {
             }
         }
 
-        let title = make_plan_title(text);
-        let is_owner = matches!(scope, OwnershipScope::Owner);
         let spec = WorkflowSpec {
             name: title.clone(),
             workspace,
             steps: step_specs,
-            max_parallel: 2,
+            max_parallel: if is_office_pipeline { 1 } else { 2 },
             budget_usd: self.cfg.task_budget_usd,
             model: None,
-            agent,
+            agent: wf_agent,
             parent_session_id: Some(session_id),
             // Never grant batch approval without explicit Owner plan approval (`ORCH-13`).
             batch_approved: false,
-            office_room_id: if is_owner { office_room_id } else { None },
+            office_room_id: if can_manage_office { office_room_id } else { None },
             office_task_id: None,
         };
         if let Err(reason) = pao_core::validate_workflow(&spec) {
@@ -1734,7 +1877,14 @@ impl Engine {
         if let Ok(r) = pao_skills::Registry::load(&self.cfg.data_dir) {
             self.skills = r;
         }
-        let required_skill = detect_required_skill_for_prompt(text, &self.skills);
+        let mut required_skill = detect_required_skill_for_prompt(text, &self.skills);
+        if let Some(role_id) = self.sessions.get(&session_id).and_then(|s| s.role_id.as_deref())
+            && let Some(profile) = self.resolve_runtime_profile(role_id)
+            && let Some(ref detected) = required_skill
+            && !profile.skill_ids.iter().any(|id| id == detected)
+        {
+            required_skill = profile.skill_ids.iter().find(|id| self.skills.skills.contains_key(id.as_str())).cloned();
+        }
         let is_owner = matches!(self.owner_of(session_id), OwnershipScope::Owner);
         let bypass_confirmed = is_owner && prompt_explicitly_allows_skill_bypass(text);
         let (agent, profile_id) = {
@@ -2068,6 +2218,9 @@ impl Engine {
                     && let Some(s) = self.sessions.get_mut(&session_id)
                 {
                     s.active_skill_id = Some(loaded_id.to_string());
+                    if !s.loaded_skills_in_turn.iter().any(|id| id == loaded_id) {
+                        s.loaded_skills_in_turn.push(loaded_id.to_string());
+                    }
                 }
 
                 // Stream-only guards apply ONLY to runtimes without a pre-execution permission hook
@@ -2077,7 +2230,7 @@ impl Engine {
                     && !supports_permission_hook(s.agent)
                 {
                     if let Some(req_skill) = s.required_skill_for_turn.as_deref()
-                        && s.active_skill_id.as_deref() != Some(req_skill)
+                        && !s.loaded_skills_in_turn.iter().any(|id| id == req_skill)
                         && !s.bypass_skill_confirmed
                         && is_skill_bypass_tool(&name)
                     {
@@ -2370,10 +2523,12 @@ impl Engine {
                 skill_tools: s.skill_tools.as_deref(),
                 batch_approved_workflow: s.batch_approved_workflow,
             };
-            if let Some(profile) = s.role_id.as_deref().and_then(|id| self.agent_registry.get(id)) {
-                pao_core::orchestration::evaluate_agent_action(profile, &tool, &input, &ctx)
-            } else {
-                pao_core::evaluate(&tool, &input, &ctx)
+            match s.role_id.as_deref() {
+                Some(id) => match self.resolve_runtime_profile(id) {
+                    Some(profile) => pao_core::orchestration::evaluate_agent_action(profile, &tool, &input, &ctx),
+                    None => Decision::Deny(format!("role `{id}` is not an allowed Runtime agent profile")),
+                },
+                None => pao_core::evaluate(&tool, &input, &ctx),
             }
         };
         if !matches!(decision, Decision::Deny(_)) {
@@ -2390,7 +2545,7 @@ impl Engine {
                 if !s.bypass_skill_confirmed
                     && is_skill_bypass_tool(&tool)
                     && let Some(req_skill) = s.required_skill_for_turn.as_deref()
-                    && s.active_skill_id.as_deref() != Some(req_skill)
+                    && !s.loaded_skills_in_turn.iter().any(|id| id == req_skill)
                 {
                     Some(req_skill.to_string())
                 } else {
@@ -2455,19 +2610,45 @@ impl Engine {
         self.emit(session_id, Some(task_id), EventBody::PolicyDecision { tool, allowed, reason })?;
         if let Some((skill_id, version, allowed_tools)) = skill {
             let effective_tools = if let Some(s) = self.sessions.get_mut(&session_id) {
+                let is_companion_load = !s.loaded_skills.is_empty()
+                    && s.loaded_skills.iter().all(|prev| self.skills.are_companion_skills(prev, &skill_id));
                 let mut narrowed = match s.skill_tools.as_deref() {
+                    Some(existing) if is_companion_load => {
+                        let mut merged = existing.to_vec();
+                        for pat in allowed_tools {
+                            if !merged.iter().any(|e| e == &pat) {
+                                merged.push(pat);
+                            }
+                        }
+                        merged
+                    }
                     Some(existing) => pao_core::intersect_tool_patterns(existing, &allowed_tools),
                     None => allowed_tools,
                 };
-                if let Some(profile) = s
-                    .role_id
-                    .as_deref()
-                    .and_then(|id| self.agent_registry.get(id))
-                    .filter(|p| p.plane == pao_core::orchestration::AgentPlane::Runtime)
-                {
-                    narrowed = filter_tools_against_profile(&narrowed, profile);
+                if let Some(role_id) = s.role_id.as_deref() {
+                    let profile = self
+                        .agent_registry
+                        .get(role_id)
+                        .filter(|p| p.plane == pao_core::orchestration::AgentPlane::Runtime)
+                        .or_else(|| {
+                            self.agent_registry
+                                .find_by_skill(role_id)
+                                .into_iter()
+                                .find(|p| p.plane == pao_core::orchestration::AgentPlane::Runtime)
+                        });
+                    if let Some(profile) = profile {
+                        narrowed = filter_tools_against_profile(&narrowed, profile);
+                    } else {
+                        narrowed.clear();
+                    }
                 }
                 s.skill_tools = Some(narrowed.clone());
+                if !s.loaded_skills.iter().any(|id| id == &skill_id) {
+                    s.loaded_skills.push(skill_id.clone());
+                }
+                if !s.loaded_skills_in_turn.iter().any(|id| id == &skill_id) {
+                    s.loaded_skills_in_turn.push(skill_id.clone());
+                }
                 s.active_skill_id = Some(skill_id.clone());
                 narrowed
             } else {
@@ -2628,9 +2809,21 @@ pub fn detect_required_skill_for_prompt(prompt: &str, skills: &pao_skills::Regis
         }
     }
     if skills.skills.contains_key("naver-blog")
-        && ["네이버 블로그", "스마트에디터", "블로그 발행", "블로그 글", "naver blog"]
-            .iter()
-            .any(|kw| lower.contains(kw))
+        && [
+            "네이버 블로그",
+            "스마트에디터",
+            "블로그 발행",
+            "블로그 글",
+            "블로그 봇",
+            "블로그봇",
+            "블로그 써",
+            "블로그 작성",
+            "블로그 후기",
+            "맛집 후기",
+            "naver blog",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
     {
         return Some("naver-blog".to_string());
     }

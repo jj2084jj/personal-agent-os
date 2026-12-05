@@ -16,6 +16,7 @@ use pao_client::facade::{AppIntent, AppSnapshot, FacadeError, OfficeTab, OfficeT
 use pao_protocol::{
     DateTime, OfficeRoomStatus, OfficeRoomWire, OfficeScheduleWire, OfficeTaskStatus, OfficeTaskWire, Utc,
 };
+use std::collections::HashSet;
 
 const CRON_PRESETS: &[(&str, &str)] =
     &[("매일 오전 9시", "0 9 * * *"), ("매주 월 오전 9시", "0 9 * * 1"), ("매시간", "0 * * * *")];
@@ -57,6 +58,11 @@ pub(crate) struct OfficeUiState {
     pub schedule_cron_input: Entity<TextInput>,
     pub schedule_enabled: bool,
     pub schedule_form_error: Option<String>,
+
+    /// Task card IDs whose full multiline summary is expanded (`UX-09`).
+    pub expanded_task_summaries: HashSet<String>,
+    /// Schedule card IDs whose full multiline prompt is expanded (`UX-09`).
+    pub expanded_schedule_prompts: HashSet<String>,
 }
 
 impl OfficeUiState {
@@ -119,6 +125,8 @@ impl OfficeUiState {
             schedule_cron_input,
             schedule_enabled: true,
             schedule_form_error: None,
+            expanded_task_summaries: HashSet::new(),
+            expanded_schedule_prompts: HashSet::new(),
         }
     }
 }
@@ -177,7 +185,9 @@ impl ChatApp {
                 true
             }
             Err(FacadeError::OwnerOnlyForbidden) => {
-                self.facade.set_last_error(Some("소유자 전용 기능입니다.".into()));
+                self.facade.set_last_error(Some(
+                    "AI 사무실 관리 권한이 필요합니다. Mac의 AI 관리 → 기기에서 '관리 허용'으로 설정하세요.".into(),
+                ));
                 cx.notify();
                 false
             }
@@ -401,11 +411,13 @@ impl ChatApp {
             .on_click(cx.listener(move |this, _, window, cx| on(this, window, cx)))
     }
 
-    /// Main entry point for the `AI 사무실` view (`UX-07`, `ORCH-14`).
+    /// Main entry point for the `AI 사무실` view (`UX-07`, `ORCH-14`, `ORCH-15`).
     pub(crate) fn office_view(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let active_tab = snap.office_tab;
         let pending_total = snap.office_pending_review_count;
+        let can_read = snap.is_owner || snap.office_access.can_read();
+        let can_manage = snap.is_owner || snap.office_access.can_manage();
 
         let tab_bar = div()
             .w_full()
@@ -471,6 +483,7 @@ impl ChatApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .min_w_0()
@@ -478,55 +491,109 @@ impl ChatApp {
                             .child(
                                 div().font_weight(FontWeight::SEMIBOLD).text_color(t.text_primary).child("AI 사무실"),
                             )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(t.surface_strong)
-                                    .text_xs()
-                                    .text_color(t.text_secondary)
-                                    .child(format!(
-                                        "방 {}개 · 업무 {}건",
-                                        snap.office.rooms.len(),
-                                        snap.office.tasks.len()
-                                    )),
-                            ),
+                            .when(can_read, |row| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(t.surface_strong)
+                                        .text_xs()
+                                        .text_color(t.text_secondary)
+                                        .child(format!(
+                                            "방 {}개 · 업무 {}건",
+                                            snap.office.rooms.len(),
+                                            snap.office.tasks.len()
+                                        )),
+                                )
+                            })
+                            .when(!can_read, |row| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(t.surface_strong)
+                                        .text_xs()
+                                        .text_color(t.text_danger)
+                                        .child("접근 차단"),
+                                )
+                            })
+                            .when(can_read && !can_manage, |row| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(t.surface_strong)
+                                        .text_xs()
+                                        .text_color(t.text_secondary)
+                                        .child("읽기 전용"),
+                                )
+                            }),
                     )
-                    .child(self.btn_secondary(compact, "office-refresh", "새로고침", cx, |this, _, cx| {
-                        let _ = this.facade.dispatch(AppIntent::RefreshOffice);
-                        this.show_toast("AI 사무실 상태를 새로고침했습니다", cx);
-                    })),
+                    .when(can_read, |row| {
+                        row.child(self.btn_secondary(compact, "office-refresh", "새로고침", cx, |this, _, cx| {
+                            let _ = this.facade.dispatch(AppIntent::RefreshOffice);
+                            this.show_toast("AI 사무실 상태를 새로고침했습니다", cx);
+                        }))
+                    }),
             )
-            .child(tab_bar);
+            .when(can_read, |col| col.child(tab_bar));
 
-        let readonly_banner = (!snap.is_owner).then(|| {
-            div()
-                .id("office-readonly-banner")
-                .w_full()
-                .min_w_0()
-                .px_4()
-                .py_3()
-                .rounded(px(RADIUS_CARD_LG))
-                .border_1()
-                .border_color(t.border_strong)
-                .bg(t.surface_panel)
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_sm()
-                .text_color(t.text_secondary)
-                .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
-                .child(div().flex_1().min_w_0().child(
-                    "소유자 전용 관리 영역입니다. 방 편집·하위 작업 변경·정기 업무 등록은 소유자 계정에서만 가능합니다.",
-                ))
-        });
-
-        let tab_body = match active_tab {
-            OfficeTab::Office => self.office_rooms_tab(compact, snap, cx),
-            OfficeTab::WorkStatus => self.office_work_status_tab(compact, snap, cx),
-            OfficeTab::Schedules => self.office_schedules_tab(compact, snap, cx),
+        let readonly_banner = if !can_read {
+            Some(
+                div()
+                    .id("office-readonly-banner")
+                    .w_full()
+                    .min_w_0()
+                    .px_4()
+                    .py_3()
+                    .rounded(px(RADIUS_CARD_LG))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .bg(t.surface_panel)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(t.text_secondary)
+                    .child(div().size_2().flex_none().rounded_full().bg(t.status_danger))
+                    .child(div().flex_1().min_w_0().child(
+                        "이 기기에는 AI 사무실 접근 권한이 차단되어 있습니다. Mac의 AI 관리 → 기기에서 이 기기의 권한(읽기 전용 또는 관리 허용)을 켜면 바로 열립니다.",
+                    )),
+            )
+        } else if !can_manage {
+            Some(
+                div()
+                    .id("office-readonly-banner")
+                    .w_full()
+                    .min_w_0()
+                    .px_4()
+                    .py_3()
+                    .rounded(px(RADIUS_CARD_LG))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .bg(t.surface_panel)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(t.text_secondary)
+                    .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
+                    .child(div().flex_1().min_w_0().child(
+                        "읽기 전용 권한으로 AI 사무실을 보고 있습니다. 방·업무·정기 업무 관리는 Mac의 AI 관리 → 기기에서 '관리 허용'으로 바꾸면 사용할 수 있습니다.",
+                    )),
+            )
+        } else {
+            None
         };
+
+        let tab_body = can_read.then(|| match active_tab {
+            OfficeTab::Office => self.office_rooms_tab(compact, can_manage, snap, cx),
+            OfficeTab::WorkStatus => self.office_work_status_tab(compact, can_manage, snap, cx),
+            OfficeTab::Schedules => self.office_schedules_tab(compact, can_manage, snap, cx),
+        });
 
         div()
             .id("office-view")
@@ -541,13 +608,19 @@ impl ChatApp {
             .gap_4()
             .child(header)
             .when_some(readonly_banner, |d, b| d.child(b))
-            .child(tab_body)
+            .when_some(tab_body, |d, body| d.child(body))
             .into_any_element()
     }
 
     // ------------------------------------------------------------ Tab 1: 사무실
 
-    fn office_rooms_tab(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
+    fn office_rooms_tab(
+        &self,
+        compact: bool,
+        can_manage: bool,
+        snap: &AppSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = self.theme;
         let pending = snap.office_pending_review_count;
 
@@ -632,19 +705,19 @@ impl ChatApp {
                     .text_color(t.text_primary)
                     .child(format!("사무실 방 ({})", snap.office.rooms.len())),
             )
-            .when(snap.is_owner, |d| {
+            .when(can_manage, |d| {
                 d.child(self.office_icon_btn(
                     compact,
                     "office-add-room-btn",
                     LucideIcon::Plus,
-                    "+ 새 방 추가",
+                    "새 방 추가",
                     false,
                     cx,
                     |this, window, cx| this.open_new_room_editor(window, cx),
                 ))
             });
 
-        let editor = (snap.is_owner && self.office_ui.show_room_editor).then(|| self.office_room_editor(compact, cx));
+        let editor = (can_manage && self.office_ui.show_room_editor).then(|| self.office_room_editor(compact, cx));
 
         let rooms_grid: AnyElement = if snap.office.rooms.is_empty() {
             div()
@@ -665,25 +738,16 @@ impl ChatApp {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .children(snap.office.rooms.iter().map(|room| self.office_room_card(true, snap.is_owner, room, cx)))
+                .children(snap.office.rooms.iter().map(|room| self.office_room_card(true, can_manage, room, cx)))
                 .into_any_element()
         } else {
             let mut rows = Vec::new();
             for pair in snap.office.rooms.chunks(2) {
                 let mut row = div().w_full().min_w_0().flex().gap_3();
-                row = row.child(div().flex_1().min_w_0().child(self.office_room_card(
-                    false,
-                    snap.is_owner,
-                    &pair[0],
-                    cx,
-                )));
+                row = row.child(div().flex_1().min_w_0().child(self.office_room_card(false, can_manage, &pair[0], cx)));
                 if let Some(second) = pair.get(1) {
-                    row = row.child(div().flex_1().min_w_0().child(self.office_room_card(
-                        false,
-                        snap.is_owner,
-                        second,
-                        cx,
-                    )));
+                    row =
+                        row.child(div().flex_1().min_w_0().child(self.office_room_card(false, can_manage, second, cx)));
                 } else {
                     row = row.child(div().flex_1().min_w_0());
                 }
@@ -708,7 +772,7 @@ impl ChatApp {
     fn office_room_card(
         &self,
         compact: bool,
-        is_owner: bool,
+        can_manage: bool,
         room: &OfficeRoomWire,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -805,7 +869,7 @@ impl ChatApp {
                                 col.child(div().text_xs().text_color(t.text_secondary).child(room.description.clone()))
                             }),
                     )
-                    .when(is_owner, |row| {
+                    .when(can_manage, |row| {
                         row.child(self.office_icon_btn(
                             compact,
                             format!("office-edit-room-{}", room.id),
@@ -1038,7 +1102,13 @@ impl ChatApp {
 
     // ------------------------------------------------------------ Tab 2: 업무 현황
 
-    fn office_work_status_tab(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
+    fn office_work_status_tab(
+        &self,
+        compact: bool,
+        can_manage: bool,
+        snap: &AppSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = self.theme;
         let selected_room_id = snap.selected_office_room_id.as_deref();
         let selected_room = selected_room_id.and_then(|rid| snap.office.rooms.iter().find(|r| r.id == rid));
@@ -1138,14 +1208,14 @@ impl ChatApp {
                     },
                 )
             })))
-            .when(snap.is_owner, |row| {
+            .when(can_manage, |row| {
                 let default_rid =
                     selected_room_id.map(str::to_string).or_else(|| snap.office.rooms.first().map(|r| r.id.clone()));
                 row.child(self.office_icon_btn(
                     compact,
                     "office-new-task-toggle",
                     LucideIcon::Plus,
-                    "+ 새 업무",
+                    "새 업무",
                     false,
                     cx,
                     move |this, window, cx| {
@@ -1160,7 +1230,7 @@ impl ChatApp {
                 ))
             });
 
-        let task_creator = (snap.is_owner && self.office_ui.show_task_creator).then(|| {
+        let task_creator = (can_manage && self.office_ui.show_task_creator).then(|| {
             let current_task_room = self
                 .office_ui
                 .task_room_id
@@ -1254,7 +1324,9 @@ impl ChatApp {
                         .child("선택한 조건에 해당하는 업무가 없습니다."),
                 )
             })
-            .children(filtered_tasks.into_iter().map(|task| self.office_task_card(compact, snap, task, cx)));
+            .children(
+                filtered_tasks.into_iter().map(|task| self.office_task_card(compact, can_manage, snap, task, cx)),
+            );
 
         let live_feed_section = self.office_live_feed_section(snap);
 
@@ -1276,6 +1348,7 @@ impl ChatApp {
     fn office_task_card(
         &self,
         compact: bool,
+        can_manage: bool,
         snap: &AppSnapshot,
         task: &OfficeTaskWire,
         cx: &mut Context<Self>,
@@ -1365,7 +1438,7 @@ impl ChatApp {
                                     .child(room_name.to_string()),
                             ),
                     )
-                    .when(snap.is_owner, |row| {
+                    .when(can_manage, |row| {
                         row.child(div().flex().flex_wrap().items_center().gap_1().children(
                             status_actions.into_iter().map(|st| {
                                 let active = task.status == st;
@@ -1389,7 +1462,38 @@ impl ChatApp {
                     }),
             )
             .when(!task.summary.trim().is_empty(), |col| {
-                col.child(div().text_sm().text_color(t.text_secondary).child(task.summary.clone()))
+                let (summary_preview, summary_truncated) =
+                    crate::preview_two_lines(&task.summary, if compact { 38 } else { 76 });
+                let summary_expanded = self.office_ui.expanded_task_summaries.contains(&task.id);
+                let summary_display = if summary_truncated && !summary_expanded {
+                    summary_preview
+                } else {
+                    task.summary.trim_end().to_string()
+                };
+                let tid_summary = task.id.clone();
+                col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(crate::render_multiline_text(&summary_display, t.text_secondary))
+                        .when(summary_truncated, |d| {
+                            d.child(div().flex().items_center().child(self.expand_collapse_toggle(
+                                compact,
+                                format!("office-task-summary-toggle-{}", task.id),
+                                summary_expanded,
+                                cx,
+                                move |this, _, cx| {
+                                    if !this.office_ui.expanded_task_summaries.remove(&tid_summary) {
+                                        this.office_ui.expanded_task_summaries.insert(tid_summary.clone());
+                                    }
+                                    cx.notify();
+                                },
+                            )))
+                        }),
+                )
             })
             .when(!task.artifact_ids.is_empty(), |col| {
                 col.child(div().flex().flex_wrap().items_center().gap_1p5().children(task.artifact_ids.iter().map(
@@ -1470,7 +1574,7 @@ impl ChatApp {
                             .items_center()
                             .justify_center()
                             .when(compact, |d| d.w(px(32.)).h(px(32.)))
-                            .when(snap.is_owner, |d| {
+                            .when(can_manage, |d| {
                                 d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                                     this.dispatch_office_intent(
                                         AppIntent::ToggleOfficeSubtask {
@@ -1511,7 +1615,7 @@ impl ChatApp {
                         )
                     })
                     .child(div().text_xs().text_color(t.text_muted).child(time_str))
-                    .when(snap.is_owner, |row| {
+                    .when(can_manage, |row| {
                         row.child(self.office_icon_btn(
                             compact,
                             format!("office-subtask-act-{}", sub.id),
@@ -1551,7 +1655,7 @@ impl ChatApp {
                         ))
                     })
             })))
-            .when(snap.is_owner, |col| {
+            .when(can_manage, |col| {
                 if is_adding_subtask {
                     col.child(
                         div()
@@ -1736,7 +1840,13 @@ impl ChatApp {
 
     // ------------------------------------------------------------ Tab 3: 정기 업무
 
-    fn office_schedules_tab(&self, compact: bool, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
+    fn office_schedules_tab(
+        &self,
+        compact: bool,
+        can_manage: bool,
+        snap: &AppSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = self.theme;
 
         let safety_banner = div()
@@ -1772,22 +1882,22 @@ impl ChatApp {
                     .text_color(t.text_primary)
                     .child(format!("정기 업무 ({})", snap.office.schedules.len())),
             )
-            .when(snap.is_owner, |row| {
+            .when(can_manage, |row| {
                 let default_rid =
                     snap.selected_office_room_id.clone().or_else(|| snap.office.rooms.first().map(|r| r.id.clone()));
                 row.child(self.office_icon_btn(
                     compact,
                     "office-add-schedule-btn",
                     LucideIcon::Plus,
-                    "+ 새 정기 업무",
+                    "새 정기 업무",
                     false,
                     cx,
                     move |this, window, cx| this.open_new_schedule_editor(default_rid.clone(), window, cx),
                 ))
             });
 
-        let editor = (snap.is_owner && self.office_ui.show_schedule_editor)
-            .then(|| self.office_schedule_editor(compact, snap, cx));
+        let editor =
+            (can_manage && self.office_ui.show_schedule_editor).then(|| self.office_schedule_editor(compact, snap, cx));
 
         let list = div()
             .w_full()
@@ -1809,7 +1919,12 @@ impl ChatApp {
                         .child("등록된 정기 업무가 없습니다."),
                 )
             })
-            .children(snap.office.schedules.iter().map(|sched| self.office_schedule_card(compact, snap, sched, cx)));
+            .children(
+                snap.office
+                    .schedules
+                    .iter()
+                    .map(|sched| self.office_schedule_card(compact, can_manage, snap, sched, cx)),
+            );
 
         div()
             .w_full()
@@ -1949,6 +2064,7 @@ impl ChatApp {
     fn office_schedule_card(
         &self,
         compact: bool,
+        can_manage: bool,
         snap: &AppSnapshot,
         sched: &OfficeScheduleWire,
         cx: &mut Context<Self>,
@@ -1967,6 +2083,11 @@ impl ChatApp {
         let sched_del_id = sched.id.clone();
         let sched_del_confirm = sched.id.clone();
         let confirming_del = self.pending_confirm == Some(ConfirmAction::DeleteOfficeSchedule(sched.id.clone()));
+        let (prompt_preview, prompt_truncated) = crate::preview_two_lines(&sched.prompt, if compact { 38 } else { 76 });
+        let prompt_expanded = self.office_ui.expanded_schedule_prompts.contains(&sched.id);
+        let prompt_display =
+            if prompt_truncated && !prompt_expanded { prompt_preview } else { sched.prompt.trim_end().to_string() };
+        let sid_prompt = sched.id.clone();
 
         div()
             .id(SharedString::from(format!("office-schedule-card-{}", sched.id)))
@@ -2039,7 +2160,29 @@ impl ChatApp {
                             .child(if sched.enabled { "활성" } else { "일시정지" }),
                     ),
             )
-            .child(div().text_sm().text_color(t.text_secondary).child(sched.prompt.clone()))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(crate::render_multiline_text(&prompt_display, t.text_secondary))
+                    .when(prompt_truncated, |d| {
+                        d.child(div().flex().items_center().child(self.expand_collapse_toggle(
+                            compact,
+                            format!("office-sched-prompt-toggle-{}", sched.id),
+                            prompt_expanded,
+                            cx,
+                            move |this, _, cx| {
+                                if !this.office_ui.expanded_schedule_prompts.remove(&sid_prompt) {
+                                    this.office_ui.expanded_schedule_prompts.insert(sid_prompt.clone());
+                                }
+                                cx.notify();
+                            },
+                        )))
+                    }),
+            )
             .child(
                 div()
                     .flex()
@@ -2060,7 +2203,7 @@ impl ChatApp {
                     .child(format!("최근 실행: {}", format_schedule_time(sched.last_run_at)))
                     .when_some(sched.last_status.clone(), |row, st| row.child(format!("최근 결과: {st}"))),
             )
-            .when(snap.is_owner, |col| {
+            .when(can_manage, |col| {
                 col.child(
                     div()
                         .flex()

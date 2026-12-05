@@ -143,3 +143,24 @@ Build Plane 오케스트레이션에서 순차 TODO를 티켓으로 분해하고
 - 보이는 곳: `apps/host/src/engine.rs`, `apps/host/src/server.rs`, `crates/store/src/lib.rs`, `crates/client/src/facade.rs`, `crates/ui/src/lib.rs`, `docs/POLICY.md`
 - 바뀐 기록:
   - 개정 1 (2026-12-05, D-023): 처음 정한 뜻
+
+### ORCH-15 기기별 AI 사무실 3단계 Opt-in 접근 권한, 채팅 자동 연결 및 즉시 회수
+- 상태: 확정 · 개정 2
+- 무엇: 모바일 등 페어링된 원격 기기의 `AI 사무실` 접근 권한은 기본값 차단(Fail-Closed)으로 두고, Mac 소유자가 `AI 관리`의 기기 화면에서 기기별로 `차단`, `읽기 전용`, `관리 허용` 3단계 중 하나를 선택해 열거나 즉시 회수할 수 있게 한다. `읽기 전용` 기기는 `AI 사무실` 조회와 실시간 상태 수신만 가능하며 방·업무·체크리스트·정기 업무 변경·실행 요청은 호스트에서 거부한다. `관리 허용`을 켠 기기는 소유자 신뢰 기기로 간주해 방·업무·체크리스트 관리와 정기 업무 추가·수정·삭제·실행(원격 동시 1건 제한)을 모두 허용하며, 채팅에서 `AI 사무실`·방·블로그 봇 실행을 요청하면 해당 방의 단계별 Runtime 워크플로로 자동 연결한다. 다만 호스트 데이터 디렉터리(`~/.pao`) 차단, 외부 공개 발행·저장된 비밀번호 자동 입력 확인, `AgentPlane::Runtime` 역할 상한, 예산 상한 등 하드 보안 경계는 유지하며, 차단된 기기에는 `AI 사무실` 실시간 상태 이벤트를 전달하지 않는다.
+- 왜: 소유자가 Mac에서 설정한 모바일에서 `AI 사무실` 열기, 정기 업무 수정·실행, 채팅에서의 `AI 사무실` 자동 실행을 요청하고 (가) 본인 폰 관리 허용안을 승인했다.
+- 예시: Mac 소유자가 `AI 관리`의 기기 화면에서 본인 iPhone에 `관리 허용`을 설정하면 그 iPhone에서 방·업무·체크리스트·정기 업무 수정·실행과 채팅의 `블로그실` 자동 워크플로가 바로 동작하고, 미허용 지인 기기는 기본값 `차단`으로 조회와 실시간 이벤트가 모두 막힌다. 반대로 `관리 허용` 없이 정기 업무를 수정하거나 `차단`으로 되돌린 뒤에도 변경·실행 요청이 통과되면 규칙 위반이다.
+- 근거: D-028
+- 보이는 곳: `crates/protocol/src/lib.rs`, `apps/host/src/devices.rs`, `apps/host/src/server.rs`, `apps/host/src/engine.rs`, `apps/host/src/engine/office.rs`, `crates/client/src/facade.rs`, `crates/ui/src/lib.rs`, `crates/ui/src/office.rs`, `docs/POLICY.md`
+- 바뀐 기록:
+  - 개정 1 (2026-12-05, D-024): 기기별 3단계(`차단`/`읽기 전용`/`관리 허용`) opt-in 접근 권한 및 즉시 회수 도입
+  - 개정 2 (2026-12-05, D-028): `관리 허용` 신뢰 기기의 정기 업무 추가·수정·삭제·실행(동시 1건 제한) 및 채팅→`AI 사무실` 자동 워크플로 연결 포함
+
+### ORCH-16 `main` 머지 후 전용 워크트리 및 기능 브랜치 정리 플로우
+- 상태: 확정 · 개정 1
+- 무엇: PR이 `main` 브랜치에 머지된 뒤에는 `main`을 동기화하고 해당 작업에 사용한 전용 `git worktree`와 원격·로컬 기능 브랜치를 정리·삭제하는 후처리 단계를 기본 기능 개발 오케스트레이션 흐름에 포함한다. 다만 메인 워킹트리에 머지되지 않은 다른 WIP 변경이 있으면 임의로 덮어쓰지 않는다.
+- 왜: 소유자가 `main`에 머지되고 나서 워크트리와 브랜치를 삭제하는 플로우를 추가하도록 정했다.
+- 예시: Track 2 기능 PR이 `main`에 머지되면 PM이 `origin/main`을 fast-forward 동기화한 뒤 `.pao-worktrees/dev/<slug>` 워크트리를 제거하고 원격·로컬 `feat/<slug>` 브랜치를 삭제한다. 반대로 PR 머지가 완료되었는데도 정리 단계 없이 워크트리와 기능 브랜치를 계속 방치하면 규칙 위반이다.
+- 근거: D-027
+- 보이는 곳: `.agents/orchestration/registry.json`, `.agents/rules/orchestration-core.md`, `.agents/skills/pao-pm/SKILL.md`, `docs/policy/orch.md`
+- 바뀐 기록:
+  - 개정 1 (2026-12-05, D-027): 처음 정한 뜻

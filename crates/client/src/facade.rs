@@ -304,6 +304,86 @@ pub fn auto_assign_session_mode(input: &str) -> SessionMode {
     }
 }
 
+/// Derives a concise sidebar session title from the user's first prompt (`UX-08`).
+///
+/// Streams characters in O(1) memory, skipping control characters, collapsing whitespace to single
+/// spaces, stripping repeated leading markdown prefix tokens (`#`, `-`, `*`, `>`), stopping after 33
+/// Unicode scalar characters, returning `None` when nothing meaningful remains, and truncating >32
+/// characters cleanly to 31 chars + `'…'`.
+pub fn auto_session_title_from_prompt(prompt: &str) -> Option<String> {
+    const MAX_CHARS: usize = 32;
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    let mut started = false;
+    let mut pending_space = false;
+    let mut overflow = false;
+
+    for c in prompt.chars() {
+        if c.is_whitespace() {
+            if started {
+                pending_space = true;
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        if !started {
+            if matches!(c, '#' | '-' | '*' | '>') {
+                continue;
+            }
+            started = true;
+        }
+        if pending_space {
+            pending_space = false;
+            if char_count == MAX_CHARS {
+                overflow = true;
+                break;
+            }
+            out.push(' ');
+            char_count += 1;
+        }
+        if char_count == MAX_CHARS {
+            overflow = true;
+            break;
+        }
+        out.push(c);
+        char_count += 1;
+    }
+
+    if out.is_empty() {
+        return None;
+    }
+    if overflow {
+        let mut prefix: String = out.chars().take(MAX_CHARS - 1).collect();
+        let trimmed_len = prefix.trim_end().len();
+        prefix.truncate(trimmed_len);
+        prefix.push('…');
+        Some(prefix)
+    } else {
+        Some(out)
+    }
+}
+
+fn first_user_prompt_title(s: &Session) -> Option<String> {
+    s.items.iter().find_map(|item| match item {
+        Item::User(text) => auto_session_title_from_prompt(text),
+        _ => None,
+    })
+}
+
+/// Returns `true` for internal workflow step sessions that must stay hidden from the
+/// user's chat sidebar (`ORCH-12`), including legacy persisted `[Workflow "..."]` sessions.
+fn is_sidebar_hidden(s: &Session) -> bool {
+    if s.hidden_from_sidebar {
+        return true;
+    }
+    s.items.iter().find_map(|item| match item {
+        Item::User(text) => Some(text.trim_start().starts_with("[Workflow \"")),
+        _ => None,
+    }) == Some(true)
+}
+
 /// Quick-insert prompt or slash-skill favorite (`POL-UI-03`).
 /// Clicking a favorite only inserts `body` into the composer and never auto-sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -508,6 +588,11 @@ pub enum AppIntent {
     },
     CreateInvite,
     RevokeDevice(String),
+    /// Owner only: updates a paired device's AI Office access level (`ORCH-15`).
+    SetDeviceOfficeAccess {
+        id: String,
+        access: OfficeAccessLevel,
+    },
     SaveAccount {
         account: AccountInfo,
         username: String,
@@ -661,6 +746,7 @@ pub enum FacadeError {
     SecretInFavoriteForbidden,
     FavoriteNotFound,
     OwnerOnlyForbidden,
+    InvalidInput(String),
 }
 
 impl fmt::Display for FacadeError {
@@ -675,6 +761,7 @@ impl fmt::Display for FacadeError {
             Self::SecretInFavoriteForbidden => write!(f, "secrets or credentials cannot be saved in prompt favorites"),
             Self::FavoriteNotFound => write!(f, "prompt favorite was not found"),
             Self::OwnerOnlyForbidden => write!(f, "this action requires host owner permission"),
+            Self::InvalidInput(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -860,6 +947,7 @@ pub fn is_always_ask_tool(tool: &str) -> bool {
 pub struct AppOverviewVm {
     pub connected: bool,
     pub is_owner: bool,
+    pub office_access: OfficeAccessLevel,
     pub status: String,
     pub sessions: Vec<SessionSummaryVm>,
     pub pending_approvals: Vec<ApprovalCardVm>,
@@ -871,6 +959,7 @@ pub struct AppOverviewVm {
 pub struct AppSnapshot {
     pub connected: bool,
     pub is_owner: bool,
+    pub office_access: OfficeAccessLevel,
     pub status: String,
     pub last_error: Option<String>,
     pub section: AppSection,
@@ -1091,6 +1180,27 @@ impl<T: CommandTransport> AppFacade<T> {
 
         self.state.apply(event);
 
+        match event {
+            ClientEvent::Host(HostMsg::Welcome { .. }) => {
+                if self.can_read_office() {
+                    let _ = self.dispatch(AppIntent::RefreshOffice);
+                } else {
+                    self.selected_office_room_id = None;
+                }
+            }
+            ClientEvent::Host(HostMsg::Event(Event {
+                body: EventBody::DeviceOfficeAccessChanged { access, .. },
+                ..
+            })) if !self.state.is_owner => {
+                if access.can_read() {
+                    let _ = self.dispatch(AppIntent::RefreshOffice);
+                } else {
+                    self.selected_office_room_id = None;
+                }
+            }
+            _ => {}
+        }
+
         // Clear selected office room if an office state update removed it.
         let office_updated = matches!(
             event,
@@ -1106,12 +1216,12 @@ impl<T: CommandTransport> AppFacade<T> {
 
         // Keep selection valid after replay or CloseSession, excluding hidden child workflow sessions (`ORCH-12`).
         if let Some(sel) = self.selected_session
-            && self.state.session(sel).is_none()
+            && self.state.session(sel).is_none_or(is_sidebar_hidden)
         {
-            self.selected_session = self.state.sessions.iter().rev().find(|s| !s.hidden_from_sidebar).map(|s| s.id);
+            self.selected_session = self.state.sessions.iter().rev().find(|s| !is_sidebar_hidden(s)).map(|s| s.id);
         }
         if self.selected_session.is_none() {
-            self.selected_session = self.state.sessions.iter().rev().find(|s| !s.hidden_from_sidebar).map(|s| s.id);
+            self.selected_session = self.state.sessions.iter().rev().find(|s| !is_sidebar_hidden(s)).map(|s| s.id);
         }
     }
 
@@ -1137,7 +1247,7 @@ impl<T: CommandTransport> AppFacade<T> {
             AppIntent::SelectSection(section) => {
                 self.section = section;
                 if section == AppSection::Office && self.state.connected && self.transport.is_some() {
-                    if !self.state.is_owner {
+                    if !self.can_read_office() {
                         return Ok(DispatchAck::NoOp);
                     }
                     if self.state.admin.skills.is_none() {
@@ -1291,6 +1401,16 @@ impl<T: CommandTransport> AppFacade<T> {
             }
             AppIntent::CreateInvite => Ok(DispatchAck::QuerySent(self.send_query(Query::CreateInvite)?)),
             AppIntent::RevokeDevice(id) => Ok(DispatchAck::QuerySent(self.send_query(Query::RevokeDevice { id })?)),
+            AppIntent::SetDeviceOfficeAccess { id, access } => {
+                self.require_owner()?;
+                let id = id.trim();
+                if id.is_empty() {
+                    return Err(FacadeError::InvalidInput("device id cannot be empty".into()));
+                }
+                Ok(DispatchAck::QuerySent(
+                    self.send_query(Query::SetDeviceOfficeAccess { id: id.to_string(), access })?,
+                ))
+            }
             AppIntent::SaveAccount { account, username, password } => {
                 Ok(DispatchAck::QuerySent(self.send_query(Query::SaveAccount { account, username, password })?))
             }
@@ -1458,7 +1578,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 Ok(DispatchAck::LocalStateChanged)
             }
             AppIntent::RefreshOffice => {
-                if !self.state.is_owner {
+                if !self.can_read_office() {
                     return Ok(DispatchAck::NoOp);
                 }
                 Ok(DispatchAck::QuerySent(self.send_query(Query::OfficeState)?))
@@ -1482,38 +1602,38 @@ impl<T: CommandTransport> AppFacade<T> {
                 Ok(DispatchAck::LocalStateChanged)
             }
             AppIntent::SaveOfficeRoom { room_id, name, description, avatar_key, skill_ids } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id =
                     self.send_cmd(Command::SaveOfficeRoom { room_id, name, description, avatar_key, skill_ids })?;
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::DeleteOfficeRoom { room_id } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id = self.send_cmd(Command::DeleteOfficeRoom { room_id })?;
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::CreateOfficeTask { room_id, title, summary } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id = self.send_cmd(Command::CreateOfficeTask { room_id, title, summary })?;
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::UpdateOfficeTaskStatus { task_id, status } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id = self.send_cmd(Command::UpdateOfficeTaskStatus { task_id, status })?;
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::AddOfficeSubtask { task_id, title, assignee } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id = self.send_cmd(Command::AddOfficeSubtask { task_id, title, assignee })?;
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::ToggleOfficeSubtask { task_id, subtask_id, done } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id = self.send_cmd(Command::ToggleOfficeSubtask { task_id, subtask_id, done })?;
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::DeleteOfficeSubtask { task_id, subtask_id } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id = self.send_cmd(Command::DeleteOfficeSubtask { task_id, subtask_id })?;
                 Ok(DispatchAck::CommandSent(id))
             }
@@ -1526,7 +1646,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 cron_expr,
                 enabled,
             } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id = self.send_cmd(Command::SaveOfficeSchedule {
                     schedule_id,
                     room_id,
@@ -1539,12 +1659,12 @@ impl<T: CommandTransport> AppFacade<T> {
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::DeleteOfficeSchedule { schedule_id } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id = self.send_cmd(Command::DeleteOfficeSchedule { schedule_id })?;
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::RunOfficeScheduleNow { schedule_id } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id })?;
                 Ok(DispatchAck::CommandSent(id))
             }
@@ -1553,7 +1673,7 @@ impl<T: CommandTransport> AppFacade<T> {
 
     fn session_summary(&self, s: &Session) -> SessionSummaryVm {
         let mut summary = SessionSummaryVm::from(s);
-        summary.title = self.session_titles.get(&s.id).cloned();
+        summary.title = self.session_titles.get(&s.id).cloned().or_else(|| first_user_prompt_title(s));
         summary.mode = self.session_modes.get(&s.id).copied().unwrap_or(self.user_preferences.default_session_mode);
         if self.pending_send_sessions.contains_key(&s.id) {
             summary.busy = true;
@@ -1605,7 +1725,7 @@ impl<T: CommandTransport> AppFacade<T> {
         self.state
             .sessions
             .iter()
-            .filter(|s| !s.hidden_from_sidebar)
+            .filter(|s| !is_sidebar_hidden(s))
             .map(|s| self.session_summary(s))
             .filter(|s| {
                 if self.session_busy_only && !s.busy && s.pending_approvals == 0 {
@@ -1636,12 +1756,13 @@ impl<T: CommandTransport> AppFacade<T> {
         AppOverviewVm {
             connected: self.state.connected,
             is_owner: self.state.is_owner,
+            office_access: self.state.office_access,
             status: self.state.status.clone(),
             sessions: self
                 .state
                 .sessions
                 .iter()
-                .filter(|s| !s.hidden_from_sidebar)
+                .filter(|s| !is_sidebar_hidden(s))
                 .map(|s| self.session_summary(s))
                 .collect(),
             pending_approvals: self
@@ -1729,8 +1850,15 @@ impl<T: CommandTransport> AppFacade<T> {
 
     /// Produces an immutable ViewModel snapshot for the presentation layer.
     pub fn snapshot(&self) -> AppSnapshot {
-        let AppOverviewVm { connected, is_owner, status, sessions, pending_approvals, office_pending_review_count } =
-            self.overview();
+        let AppOverviewVm {
+            connected,
+            is_owner,
+            office_access,
+            status,
+            sessions,
+            pending_approvals,
+            office_pending_review_count,
+        } = self.overview();
 
         let active_session = self.selected_session.and_then(|id| self.state.session(id)).map(|s| {
             let total_items = s.items.len();
@@ -1773,6 +1901,7 @@ impl<T: CommandTransport> AppFacade<T> {
         AppSnapshot {
             connected,
             is_owner,
+            office_access,
             status,
             last_error: self.state.last_error.clone(),
             section: self.section,
@@ -1911,6 +2040,21 @@ impl<T: CommandTransport> AppFacade<T> {
         self.state.is_owner
     }
 
+    /// Current per-device AI Office access level (`ORCH-15`).
+    pub fn office_access(&self) -> OfficeAccessLevel {
+        self.state.office_access
+    }
+
+    /// True when this client may view AI Office state (`is_owner || office_access.can_read()`).
+    pub fn can_read_office(&self) -> bool {
+        self.state.is_owner || self.state.office_access.can_read()
+    }
+
+    /// True when this client may mutate AI Office rooms, tasks, or schedules (`is_owner || office_access.can_manage()`).
+    pub fn can_manage_office(&self) -> bool {
+        self.state.is_owner || self.state.office_access.can_manage()
+    }
+
     /// Current live AI Office snapshot (`UX-07`).
     pub fn office(&self) -> &OfficeSnapshotWire {
         &self.state.office
@@ -1945,6 +2089,13 @@ impl<T: CommandTransport> AppFacade<T> {
 
     fn require_owner(&self) -> Result<(), FacadeError> {
         if !self.state.is_owner {
+            return Err(FacadeError::OwnerOnlyForbidden);
+        }
+        Ok(())
+    }
+
+    fn require_office_manage(&self) -> Result<(), FacadeError> {
+        if !self.can_manage_office() {
             return Err(FacadeError::OwnerOnlyForbidden);
         }
         Ok(())
@@ -2306,7 +2457,12 @@ mod tests {
 
         for res in [
             QueryResult::Devices {
-                devices: vec![DeviceInfo { id: "d1".into(), name: "iPhone".into(), paired_at: 100 }],
+                devices: vec![DeviceInfo {
+                    id: "d1".into(),
+                    name: "iPhone".into(),
+                    paired_at: 100,
+                    office_access: OfficeAccessLevel::Off,
+                }],
             },
             QueryResult::Skills {
                 skills: vec![SkillInfo {
@@ -3302,9 +3458,9 @@ mod tests {
             )]
         );
 
-        let sid = Uuid::new_v4();
+        let sid = Uuid::now_v7();
         app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
-            id: Uuid::new_v4(),
+            id: Uuid::now_v7(),
             seq: 1,
             at: 100,
             session_id: sid,
@@ -3350,9 +3506,9 @@ mod tests {
             panic!("expected CommandSent");
         };
 
-        let sid = Uuid::new_v4();
+        let sid = Uuid::now_v7();
         app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
-            id: Uuid::new_v4(),
+            id: Uuid::now_v7(),
             seq: 1,
             at: 100,
             session_id: sid,
@@ -3435,7 +3591,7 @@ mod tests {
         else {
             panic!("expected CommandSent");
         };
-        let sid = Uuid::new_v4();
+        let sid = Uuid::now_v7();
         app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
             cmd_id: second_create,
             outcome: Outcome::Ok { session_id: Some(sid), task_id: None },
@@ -3826,7 +3982,12 @@ mod tests {
     fn owner_can_mutate_office_and_guest_is_blocked_from_office_mutations() {
         let mut app = AppFacade::new(Some(MockTransport::default()));
         app.on_event(&ClientEvent::Connected);
-        app.on_event(&ClientEvent::Host(HostMsg::Welcome { protocol: 1, latest_seq: 0, is_owner: true }));
+        app.on_event(&ClientEvent::Host(HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 0,
+            is_owner: true,
+            office_access: OfficeAccessLevel::Manage,
+        }));
         assert!(app.snapshot().is_owner);
         assert!(app.overview().is_owner);
 
@@ -3874,8 +4035,13 @@ mod tests {
         let owner_cmd_count = app.transport.as_ref().unwrap().commands.borrow().len();
         assert_eq!(owner_cmd_count, owner_intents.len());
 
-        // Guest (`Welcome { is_owner: false }`) is blocked from every Office mutation intent.
-        app.on_event(&ClientEvent::Host(HostMsg::Welcome { protocol: 1, latest_seq: 1, is_owner: false }));
+        // Guest (`Welcome { is_owner: false, office_access: Off }`) is blocked from every Office mutation intent.
+        app.on_event(&ClientEvent::Host(HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 1,
+            is_owner: false,
+            office_access: OfficeAccessLevel::Off,
+        }));
         assert!(!app.snapshot().is_owner);
         assert!(!app.overview().is_owner);
 
@@ -3902,5 +4068,404 @@ mod tests {
             "guest RefreshOffice / SelectSection(Office) must not send Query::OfficeState"
         );
         assert_eq!(app.dispatch(AppIntent::SelectOfficeTab(OfficeTab::Schedules)), Ok(DispatchAck::LocalStateChanged));
+    }
+
+    #[test]
+    fn per_device_office_access_levels_live_events_and_owner_set_device_query() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        // Default office_access before Welcome is Off.
+        assert_eq!(app.office_access(), OfficeAccessLevel::Off);
+        assert_eq!(app.snapshot().office_access, OfficeAccessLevel::Off);
+        assert_eq!(app.overview().office_access, OfficeAccessLevel::Off);
+
+        app.on_event(&ClientEvent::Connected);
+
+        // Paired device with ReadOnly access: Welcome triggers RefreshOffice, reads allowed, mutations forbidden.
+        app.on_event(&ClientEvent::Host(HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 5,
+            is_owner: false,
+            office_access: OfficeAccessLevel::ReadOnly,
+        }));
+        assert!(!app.is_owner());
+        assert_eq!(app.office_access(), OfficeAccessLevel::ReadOnly);
+        assert!(app.can_read_office());
+        assert!(!app.can_manage_office());
+        assert_eq!(app.snapshot().office_access, OfficeAccessLevel::ReadOnly);
+        assert!(
+            app.transport.as_ref().unwrap().queries.borrow().iter().any(|(_, q)| *q == Query::OfficeState),
+            "ReadOnly Welcome should trigger OfficeState refresh"
+        );
+
+        // ReadOnly allows RefreshOffice and SelectSection(Office) but blocks Office mutations.
+        assert!(matches!(app.dispatch(AppIntent::RefreshOffice), Ok(DispatchAck::QuerySent(_))));
+        assert!(matches!(app.dispatch(AppIntent::SelectSection(AppSection::Office)), Ok(DispatchAck::QuerySent(_))));
+        assert_eq!(
+            app.dispatch(AppIntent::SaveOfficeRoom {
+                room_id: None,
+                name: "차단".into(),
+                description: "읽기 전용".into(),
+                avatar_key: "desk".into(),
+                skill_ids: vec![],
+            }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
+        assert_eq!(
+            app.dispatch(AppIntent::SaveOfficeSchedule {
+                schedule_id: None,
+                room_id: "blog-room".into(),
+                name: "읽기 전용 차단".into(),
+                prompt: "read-only".into(),
+                representative_skill: Some("naver-blog".into()),
+                cron_expr: "0 9 * * 1".into(),
+                enabled: true,
+            }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
+        assert_eq!(
+            app.dispatch(AppIntent::DeleteOfficeSchedule { schedule_id: "sched-1".into() }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
+        assert_eq!(
+            app.dispatch(AppIntent::RunOfficeScheduleNow { schedule_id: "sched-1".into() }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
+        // SetDeviceOfficeAccess is strictly Owner-only even if office_access is ReadOnly or Manage.
+        assert_eq!(
+            app.dispatch(AppIntent::SetDeviceOfficeAccess { id: "dev-2".into(), access: OfficeAccessLevel::Manage }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
+
+        // Populate office state and select a room, then revoke access live via seq == 0 event.
+        let office_snap = OfficeSnapshotWire {
+            rooms: vec![OfficeRoomWire {
+                id: "room-blog".into(),
+                name: "블로그 실".into(),
+                description: "초안".into(),
+                avatar_key: "pen".into(),
+                skill_ids: vec![],
+                is_default: true,
+                status: OfficeRoomStatus::Idle,
+                status_bubble: String::new(),
+                pending_review_count: 0,
+                active_task_count: 0,
+            }],
+            tasks: vec![],
+            feed: vec![],
+            schedules: vec![],
+            total_pending_review: 2,
+        };
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::OfficeState { snapshot: office_snap.clone() },
+        }));
+        assert_eq!(
+            app.dispatch(AppIntent::SelectOfficeRoom(Some("room-blog".into()))),
+            Ok(DispatchAck::LocalStateChanged)
+        );
+        assert_eq!(app.selected_office_room_id(), Some("room-blog"));
+        assert_eq!(app.office().rooms.len(), 1);
+
+        // Live revoke -> Off wipes cached office snapshot and clears selected room without sending queries.
+        let queries_before_revoke = app.transport.as_ref().unwrap().queries.borrow().len();
+        app.on_event(&host_ev(
+            0,
+            Uuid::nil(),
+            None,
+            EventBody::DeviceOfficeAccessChanged { device_id: "dev-1".into(), access: OfficeAccessLevel::Off },
+        ));
+        assert_eq!(app.office_access(), OfficeAccessLevel::Off);
+        assert!(!app.can_read_office());
+        assert!(!app.can_manage_office());
+        assert_eq!(app.office(), &OfficeSnapshotWire::default());
+        assert!(app.selected_office_room_id().is_none());
+        assert_eq!(app.transport.as_ref().unwrap().queries.borrow().len(), queries_before_revoke);
+        assert_eq!(app.dispatch(AppIntent::RefreshOffice), Ok(DispatchAck::NoOp));
+
+        // In-flight OfficeState query result & OfficeStateUpdated event arriving AFTER revocation MUST be ignored (F-04).
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::OfficeState { snapshot: office_snap.clone() },
+        }));
+        assert_eq!(
+            app.office(),
+            &OfficeSnapshotWire::default(),
+            "in-flight QueryResult::OfficeState after revocation must not repopulate office"
+        );
+        app.on_event(&host_ev(0, Uuid::nil(), None, EventBody::OfficeStateUpdated { snapshot: office_snap }));
+        assert_eq!(
+            app.office(),
+            &OfficeSnapshotWire::default(),
+            "in-flight EventBody::OfficeStateUpdated after revocation must not repopulate office"
+        );
+        assert!(
+            !app.state.audit.iter().any(|ev| matches!(ev.body, EventBody::OfficeStateUpdated { .. })),
+            "OfficeStateUpdated must never be stored in client audit log"
+        );
+
+        // Live upgrade -> ReadOnly triggers RefreshOffice automatically.
+        app.on_event(&host_ev(
+            0,
+            Uuid::nil(),
+            None,
+            EventBody::DeviceOfficeAccessChanged { device_id: "dev-1".into(), access: OfficeAccessLevel::ReadOnly },
+        ));
+        assert_eq!(app.office_access(), OfficeAccessLevel::ReadOnly);
+        assert_eq!(app.transport.as_ref().unwrap().queries.borrow().len(), queries_before_revoke + 1);
+        assert_eq!(
+            app.transport.as_ref().unwrap().queries.borrow().last().map(|(_, q)| q.clone()),
+            Some(Query::OfficeState)
+        );
+
+        // Live upgrade -> Manage triggers RefreshOffice AND allows Office room/task/subtask/schedule mutations (`ORCH-15@2`),
+        // while keeping SetDeviceOfficeAccess strictly Owner-only.
+        let queries_before_manage = app.transport.as_ref().unwrap().queries.borrow().len();
+        app.on_event(&host_ev(
+            0,
+            Uuid::nil(),
+            None,
+            EventBody::DeviceOfficeAccessChanged { device_id: "dev-1".into(), access: OfficeAccessLevel::Manage },
+        ));
+        assert_eq!(app.office_access(), OfficeAccessLevel::Manage);
+        assert!(app.can_read_office());
+        assert!(app.can_manage_office());
+        assert_eq!(app.transport.as_ref().unwrap().queries.borrow().len(), queries_before_manage + 1);
+        assert!(matches!(
+            app.dispatch(AppIntent::SaveOfficeRoom {
+                room_id: None,
+                name: "모바일 생성 실".into(),
+                description: "관리 권한".into(),
+                avatar_key: "desk".into(),
+                skill_ids: vec![],
+            }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert!(matches!(
+            app.dispatch(AppIntent::CreateOfficeTask {
+                room_id: "blog-room".into(),
+                title: "모바일 태스크".into(),
+                summary: "관리 허용".into(),
+            }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert!(matches!(
+            app.dispatch(AppIntent::AddOfficeSubtask {
+                task_id: "task-1".into(),
+                title: "모바일 체크".into(),
+                assignee: "device".into(),
+            }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert!(matches!(
+            app.dispatch(AppIntent::SaveOfficeSchedule {
+                schedule_id: None,
+                room_id: "blog-room".into(),
+                name: "모바일 정기 업무".into(),
+                prompt: "manage-allowed".into(),
+                representative_skill: Some("naver-blog".into()),
+                cron_expr: "0 9 * * 1".into(),
+                enabled: true,
+            }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert!(matches!(
+            app.dispatch(AppIntent::DeleteOfficeSchedule { schedule_id: "sched-1".into() }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert!(matches!(
+            app.dispatch(AppIntent::RunOfficeScheduleNow { schedule_id: "sched-1".into() }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert_eq!(
+            app.dispatch(AppIntent::SetDeviceOfficeAccess { id: "dev-2".into(), access: OfficeAccessLevel::Off }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
+
+        // Owner Welcome enables SetDeviceOfficeAccess with trimmed non-empty device id validation.
+        app.on_event(&ClientEvent::Host(HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 6,
+            is_owner: true,
+            office_access: OfficeAccessLevel::Off,
+        }));
+        assert!(app.is_owner());
+        assert_eq!(app.office_access(), OfficeAccessLevel::Manage);
+        assert!(matches!(
+            app.dispatch(AppIntent::SetDeviceOfficeAccess { id: "   ".into(), access: OfficeAccessLevel::ReadOnly }),
+            Err(FacadeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            app.dispatch(AppIntent::SetDeviceOfficeAccess {
+                id: "  dev-iphone  ".into(),
+                access: OfficeAccessLevel::ReadOnly,
+            }),
+            Ok(DispatchAck::QuerySent(_))
+        ));
+        assert_eq!(
+            app.transport.as_ref().unwrap().queries.borrow().last().map(|(_, q)| q.clone()),
+            Some(Query::SetDeviceOfficeAccess { id: "dev-iphone".into(), access: OfficeAccessLevel::ReadOnly })
+        );
+    }
+
+    #[test]
+    fn auto_session_title_from_prompt_formats_and_projects_with_manual_override_and_search() {
+        // Empty, whitespace-only, and markdown-only prompts return None.
+        assert_eq!(auto_session_title_from_prompt(""), None);
+        assert_eq!(auto_session_title_from_prompt("   \n\t  "), None);
+        assert_eq!(auto_session_title_from_prompt("### --- >>> ***   "), None);
+
+        // Korean and English prompts with multiline whitespace and repeated markdown prefixes.
+        assert_eq!(
+            auto_session_title_from_prompt("  ##  성수동   카페\n\t후기  작성해줘 "),
+            Some("성수동 카페 후기 작성해줘".into())
+        );
+        assert_eq!(
+            auto_session_title_from_prompt("> - * Refactor client facade\n  for mobile office"),
+            Some("Refactor client facade for mobi…".into())
+        );
+        assert_eq!(auto_session_title_from_prompt("Fix login bug"), Some("Fix login bug".into()));
+
+        // Boundary: 32 chars stays intact; 33+ chars truncates cleanly at 31 chars + trim_end + '…'.
+        let exact_32 = "가".repeat(32);
+        assert_eq!(auto_session_title_from_prompt(&exact_32), Some(exact_32));
+
+        let long_korean = "가".repeat(33);
+        let expected_32 = format!("{}…", "가".repeat(31));
+        assert_eq!(auto_session_title_from_prompt(&long_korean), Some(expected_32));
+
+        // Control characters must be stripped cleanly (`F-06`).
+        assert_eq!(auto_session_title_from_prompt("\0\x1b"), None);
+        assert_eq!(
+            auto_session_title_from_prompt("\0\x1b ## \x07성수동\0 카페\t\n후기\x1b "),
+            Some("성수동 카페 후기".into())
+        );
+
+        // Huge prompt must terminate early in O(1) memory and truncate to 31 chars + '…' (`F-06`).
+        let huge = format!("## {}", "x".repeat(500_000));
+        assert_eq!(auto_session_title_from_prompt(&huge), Some(format!("{}…", "x".repeat(31))));
+
+        // Space at the 31st character must be trimmed before appending '…'.
+        let space_at_31 = format!("{} extra", "a".repeat(30));
+        assert_eq!(auto_session_title_from_prompt(&space_at_31), Some(format!("{}…", "a".repeat(30))));
+
+        // Integration with AppFacade: auto-title from first user prompt, manual override, clear fallback, and search.
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+        let (s1, s2, t1, t2) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+
+        app.on_event(&host_ev(
+            1,
+            s1,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: "/w1".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
+        ));
+        app.on_event(&host_ev(
+            2,
+            s2,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: "/w2".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
+        ));
+
+        // Before any user prompt, title is None.
+        assert_eq!(app.snapshot().sessions.iter().find(|s| s.id == s1).unwrap().title, None);
+
+        // First prompt sets auto-title; second prompt does not overwrite it.
+        app.on_event(&host_ev(3, s1, Some(t1), EventBody::TaskCreated { text: "### 제주도 여행\n일정 정리".into() }));
+        app.on_event(&host_ev(4, s1, Some(t2), EventBody::TaskCreated { text: "두 번째 질문".into() }));
+        assert_eq!(app.session_title(s1), None, "explicit manual alias remains None");
+        assert_eq!(
+            app.snapshot().sessions.iter().find(|s| s.id == s1).unwrap().title.as_deref(),
+            Some("제주도 여행 일정 정리")
+        );
+
+        // Search filter matches auto-generated title.
+        app.dispatch(AppIntent::SetSessionFilter { query: "제주도".into(), mode_filter: None, busy_only: false })
+            .unwrap();
+        assert_eq!(app.filtered_sessions().iter().map(|s| s.id).collect::<Vec<_>>(), vec![s1]);
+
+        // Manual RenameSession takes priority over auto-title.
+        app.dispatch(AppIntent::RenameSession { session_id: s1, title: Some("여름 휴가 플랜".into()) }).unwrap();
+        assert_eq!(app.session_title(s1), Some("여름 휴가 플랜"));
+        assert_eq!(
+            app.snapshot().sessions.iter().find(|s| s.id == s1).unwrap().title.as_deref(),
+            Some("여름 휴가 플랜")
+        );
+        app.dispatch(AppIntent::SetSessionFilter { query: "휴가".into(), mode_filter: None, busy_only: false })
+            .unwrap();
+        assert_eq!(app.filtered_sessions().iter().map(|s| s.id).collect::<Vec<_>>(), vec![s1]);
+
+        // Clearing manual RenameSession restores session_title() to None and falls back to auto-title in summary.
+        app.dispatch(AppIntent::RenameSession { session_id: s1, title: None }).unwrap();
+        assert_eq!(app.session_title(s1), None);
+        assert_eq!(
+            app.snapshot().sessions.iter().find(|s| s.id == s1).unwrap().title.as_deref(),
+            Some("제주도 여행 일정 정리")
+        );
+    }
+
+    #[test]
+    fn legacy_workflow_step_sessions_are_hidden_from_sidebar() {
+        let mut app: AppFacade<MockTransport> = AppFacade::new(None);
+        let parent = Uuid::now_v7();
+        let legacy_step = Uuid::now_v7();
+
+        app.on_event(&host_ev(
+            1,
+            parent,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: PathBuf::from("/work"),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
+        ));
+        app.on_event(&host_ev(
+            2,
+            parent,
+            Some(Uuid::now_v7()),
+            EventBody::TaskCreated { text: "블로그 글 쓰고싶어".into() },
+        ));
+        // Simulate a legacy persisted workflow child session whose hidden_from_sidebar was false.
+        app.on_event(&host_ev(
+            3,
+            legacy_step,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: PathBuf::from("/work"),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
+        ));
+        app.on_event(&host_ev(
+            4,
+            legacy_step,
+            Some(Uuid::now_v7()),
+            EventBody::TaskCreated { text: "[Workflow \"naver-blog-rewrite\", step \"s1\"]\n자료 수집".into() },
+        ));
+
+        let visible_ids: Vec<SessionId> = app.filtered_sessions().iter().map(|s| s.id).collect();
+        assert_eq!(visible_ids, vec![parent], "legacy [Workflow \"...\"] step sessions must be hidden from sidebar");
+        let overview_ids: Vec<SessionId> = app.overview().sessions.iter().map(|s| s.id).collect();
+        assert_eq!(overview_ids, vec![parent]);
     }
 }
