@@ -97,6 +97,11 @@ pub enum Query {
     UncertainPublishes,
     /// Reads the current AI Office snapshot (rooms, tasks, activity feed, schedules).
     OfficeState,
+    /// Owner only. Updates a paired device's AI Office access level (`ORCH-15`).
+    SetDeviceOfficeAccess {
+        id: String,
+        access: OfficeAccessLevel,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -382,11 +387,37 @@ pub struct ArtifactContent {
     pub truncated: bool,
 }
 
+/// Per-device AI Office access scope granted by the Owner (`ORCH-15`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OfficeAccessLevel {
+    #[default]
+    Off,
+    ReadOnly,
+    Manage,
+}
+
+impl OfficeAccessLevel {
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    pub fn can_read(&self) -> bool {
+        matches!(self, Self::ReadOnly | Self::Manage)
+    }
+
+    pub fn can_manage(&self) -> bool {
+        matches!(self, Self::Manage)
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct DeviceInfo {
     pub id: String,
     pub name: String,
     pub paired_at: i64,
+    #[serde(default, skip_serializing_if = "OfficeAccessLevel::is_off")]
+    pub office_access: OfficeAccessLevel,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -437,6 +468,8 @@ pub enum HostMsg {
         latest_seq: u64,
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
         is_owner: bool,
+        #[serde(default, skip_serializing_if = "OfficeAccessLevel::is_off")]
+        office_access: OfficeAccessLevel,
     },
     Event(Event),
     /// Live text stream. Not persisted, no seq; the finished text arrives as `AgentMessage`.
@@ -842,6 +875,11 @@ pub enum EventBody {
     /// Broadcasts an updated AI Office snapshot (`UX-07`).
     OfficeStateUpdated {
         snapshot: OfficeSnapshotWire,
+    },
+    /// Records an Owner change to a paired device's AI Office access level (`ORCH-15`).
+    DeviceOfficeAccessChanged {
+        device_id: String,
+        access: OfficeAccessLevel,
     },
 }
 

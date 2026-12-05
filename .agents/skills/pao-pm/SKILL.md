@@ -55,6 +55,8 @@ Track 2 기능 개발 요청을 받으면 아래 8단계 기본 흐름을 따른
      - **스크린샷 (`ego-browser` — AS-IS → TO-BE / TODO)**: 변경 전후 비교 이미지 및 확인 포인트 (비UI 작업은 사유와 함께 해당 없음 표기)
      - **이슈**: 구현·검수 중 발견/해결한 이슈, DecisionGate 해결 내역, 미검증 사항
      - **고민한 점**: 설계 트레이드오프, 대안 비교(Fan-Out 근거 포함), ADR/성찰 후보
+5. **Phase 9 — `main` 머지 후 워크트리·브랜치 정리 (`ORCH-16@1`):**
+   - PR이 `main`에 머지되면 미병합 WIP를 보존하면서 `origin/main`을 fast-forward 동기화하고, 전용 `git worktree` 제거(`git worktree remove`) 및 원격·로컬 기능 브랜치 삭제(`--delete-branch` / `git branch -d feat/<slug>`)까지 완료한다.
 
 ## 5. 표준 워크플로 실행 진입점
 - **3종 핵심 문서 병렬 제작 + 적대적 교차 검수:** `.agents/workflows/pao_docs.py`

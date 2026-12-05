@@ -153,3 +153,13 @@ Build Plane 오케스트레이션에서 순차 TODO를 티켓으로 분해하고
 - 보이는 곳: `crates/protocol/src/lib.rs`, `apps/host/src/devices.rs`, `apps/host/src/server.rs`, `crates/client/src/facade.rs`, `crates/ui/src/lib.rs`, `crates/ui/src/office.rs`, `docs/POLICY.md`
 - 바뀐 기록:
   - 개정 1 (2026-12-05, D-024): 처음 정한 뜻
+
+### ORCH-16 `main` 머지 후 전용 워크트리 및 기능 브랜치 정리 플로우
+- 상태: 확정 · 개정 1
+- 무엇: PR이 `main` 브랜치에 머지된 뒤에는 `main`을 동기화하고 해당 작업에 사용한 전용 `git worktree`와 원격·로컬 기능 브랜치를 정리·삭제하는 후처리 단계를 기본 기능 개발 오케스트레이션 흐름에 포함한다. 다만 메인 워킹트리에 머지되지 않은 다른 WIP 변경이 있으면 임의로 덮어쓰지 않는다.
+- 왜: 소유자가 `main`에 머지되고 나서 워크트리와 브랜치를 삭제하는 플로우를 추가하도록 정했다.
+- 예시: Track 2 기능 PR이 `main`에 머지되면 PM이 `origin/main`을 fast-forward 동기화한 뒤 `.pao-worktrees/dev/<slug>` 워크트리를 제거하고 원격·로컬 `feat/<slug>` 브랜치를 삭제한다. 반대로 PR 머지가 완료되었는데도 정리 단계 없이 워크트리와 기능 브랜치를 계속 방치하면 규칙 위반이다.
+- 근거: D-027
+- 보이는 곳: `.agents/orchestration/registry.json`, `.agents/rules/orchestration-core.md`, `.agents/skills/pao-pm/SKILL.md`, `docs/policy/orch.md`
+- 바뀐 기록:
+  - 개정 1 (2026-12-05, D-027): 처음 정한 뜻

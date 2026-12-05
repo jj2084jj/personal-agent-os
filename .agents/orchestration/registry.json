@@ -47,6 +47,16 @@
           "고민한 점"
         ],
         "require_passing_gates": ["qa", "verifier", "security"]
+      },
+      "post_merge_cleanup": {
+        "enabled": true,
+        "trigger": "PR이 main에 머지된 직후 (ORCH-16@1)",
+        "steps": [
+          "main 브랜치 fast-forward 동기화 (git fetch origin main && git merge --ff-only origin/main)",
+          "전용 git worktree 제거 (git worktree remove <path>)",
+          "원격 및 로컬 기능 브랜치 삭제 (--delete-branch / git branch -d feat/<slug>)"
+        ],
+        "preserve_uncommitted_wip": true
       }
     }
   },

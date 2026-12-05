@@ -294,21 +294,25 @@ fn runtime_auto_routing_and_quota_wire_backward_compat_and_round_trip() {
 #[test]
 fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
     use pao_protocol::{
-        AgentKind, Command, DateTime, EventBody, HostMsg, OfficeFeedItemWire, OfficeRoomStatus, OfficeRoomWire,
-        OfficeScheduleWire, OfficeSnapshotWire, OfficeSubtaskWire, OfficeTaskStatus, OfficeTaskWire, Query,
-        QueryResult, SkillInfo, StepSpec, StepState, Utc, Uuid, WorkflowSpec,
+        AgentKind, Command, DateTime, EventBody, HostMsg, OfficeAccessLevel, OfficeFeedItemWire, OfficeRoomStatus,
+        OfficeRoomWire, OfficeScheduleWire, OfficeSnapshotWire, OfficeSubtaskWire, OfficeTaskStatus, OfficeTaskWire,
+        Query, QueryResult, SkillInfo, StepSpec, StepState, Utc, Uuid, WorkflowSpec,
     };
 
     // 1. Legacy v1 payloads without any newly added fields deserialize with safe defaults
     //    and round-trip identically without breaking v1 fixtures.
     let legacy_welcome: HostMsg = serde_json::from_str(r#"{"type":"welcome","protocol":1,"latest_seq":7}"#).unwrap();
-    assert_eq!(legacy_welcome, HostMsg::Welcome { protocol: 1, latest_seq: 7, is_owner: true });
+    assert_eq!(
+        legacy_welcome,
+        HostMsg::Welcome { protocol: 1, latest_seq: 7, is_owner: true, office_access: OfficeAccessLevel::Off }
+    );
     assert_eq!(
         serde_json::to_value(&legacy_welcome).unwrap(),
         serde_json::json!({"type":"welcome","protocol":1,"latest_seq":7})
     );
 
-    let guest_welcome = HostMsg::Welcome { protocol: 1, latest_seq: 9, is_owner: false };
+    let guest_welcome =
+        HostMsg::Welcome { protocol: 1, latest_seq: 9, is_owner: false, office_access: OfficeAccessLevel::Off };
     let guest_json = serde_json::to_value(&guest_welcome).unwrap();
     assert_eq!(guest_json["is_owner"], false);
     assert_eq!(serde_json::from_value::<HostMsg>(guest_json).unwrap(), guest_welcome);
@@ -582,4 +586,78 @@ fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
     };
     let sk_json = serde_json::to_value(&rich_skill).unwrap();
     assert_eq!(serde_json::from_value::<SkillInfo>(sk_json).unwrap(), rich_skill);
+}
+
+#[test]
+fn office_access_level_v1_backward_compat_and_round_trip() {
+    use pao_protocol::{DeviceInfo, EventBody, HostMsg, OfficeAccessLevel, Query};
+
+    // Helper predicates and Default
+    assert_eq!(OfficeAccessLevel::default(), OfficeAccessLevel::Off);
+    assert!(OfficeAccessLevel::Off.is_off());
+    assert!(!OfficeAccessLevel::Off.can_read());
+    assert!(!OfficeAccessLevel::Off.can_manage());
+
+    assert!(!OfficeAccessLevel::ReadOnly.is_off());
+    assert!(OfficeAccessLevel::ReadOnly.can_read());
+    assert!(!OfficeAccessLevel::ReadOnly.can_manage());
+
+    assert!(!OfficeAccessLevel::Manage.is_off());
+    assert!(OfficeAccessLevel::Manage.can_read());
+    assert!(OfficeAccessLevel::Manage.can_manage());
+
+    // a) DeviceInfo: missing office_access defaults to Off and omits field when Off
+    let legacy_device_json = serde_json::json!({"id": "dev-1", "name": "iPhone", "paired_at": 1700000000});
+    let legacy_device: DeviceInfo = serde_json::from_value(legacy_device_json.clone()).unwrap();
+    assert_eq!(legacy_device.office_access, OfficeAccessLevel::Off);
+    let legacy_device_out = serde_json::to_value(&legacy_device).unwrap();
+    assert_eq!(legacy_device_out, legacy_device_json);
+    assert!(legacy_device_out.get("office_access").is_none());
+
+    for (level, wire_str) in [(OfficeAccessLevel::ReadOnly, "read_only"), (OfficeAccessLevel::Manage, "manage")] {
+        let device =
+            DeviceInfo { id: "dev-2".into(), name: "iPad".into(), paired_at: 1700000001, office_access: level };
+        let v = serde_json::to_value(&device).unwrap();
+        assert_eq!(v["office_access"], wire_str);
+        assert_eq!(serde_json::from_value::<DeviceInfo>(v).unwrap(), device);
+    }
+
+    // b) HostMsg::Welcome: missing office_access defaults to Off and omits field when Off
+    let legacy_welcome_json = serde_json::json!({"type": "welcome", "protocol": 1, "latest_seq": 42});
+    let legacy_welcome: HostMsg = serde_json::from_value(legacy_welcome_json.clone()).unwrap();
+    assert_eq!(
+        legacy_welcome,
+        HostMsg::Welcome { protocol: 1, latest_seq: 42, is_owner: true, office_access: OfficeAccessLevel::Off }
+    );
+    let legacy_welcome_out = serde_json::to_value(&legacy_welcome).unwrap();
+    assert_eq!(legacy_welcome_out, legacy_welcome_json);
+    assert!(legacy_welcome_out.get("office_access").is_none());
+
+    for (level, wire_str) in [(OfficeAccessLevel::ReadOnly, "read_only"), (OfficeAccessLevel::Manage, "manage")] {
+        let welcome = HostMsg::Welcome { protocol: 1, latest_seq: 43, is_owner: false, office_access: level };
+        let v = serde_json::to_value(&welcome).unwrap();
+        assert_eq!(v["is_owner"], false);
+        assert_eq!(v["office_access"], wire_str);
+        assert_eq!(serde_json::from_value::<HostMsg>(v).unwrap(), welcome);
+    }
+
+    // c) Query::SetDeviceOfficeAccess & EventBody::DeviceOfficeAccessChanged round-trip
+    for (level, wire_str) in [
+        (OfficeAccessLevel::Off, "off"),
+        (OfficeAccessLevel::ReadOnly, "read_only"),
+        (OfficeAccessLevel::Manage, "manage"),
+    ] {
+        let query = Query::SetDeviceOfficeAccess { id: "dev-1".into(), access: level };
+        let qv = serde_json::to_value(&query).unwrap();
+        assert_eq!(qv, serde_json::json!({"type": "set_device_office_access", "id": "dev-1", "access": wire_str}));
+        assert_eq!(serde_json::from_value::<Query>(qv).unwrap(), query);
+
+        let ev = EventBody::DeviceOfficeAccessChanged { device_id: "dev-1".into(), access: level };
+        let ev_v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(
+            ev_v,
+            serde_json::json!({"type": "device_office_access_changed", "device_id": "dev-1", "access": wire_str})
+        );
+        assert_eq!(serde_json::from_value::<EventBody>(ev_v).unwrap(), ev);
+    }
 }
