@@ -1,0 +1,1740 @@
+//! SQLite persistence for AI Office rooms, tasks, checklists, activity feed,
+//! recurring schedules (`ORCH-14`), and author-isolated blog drafts.
+
+use crate::{Error, Result, Store, parse_uuid};
+use chrono::{DateTime, SecondsFormat, Utc};
+use pao_protocol::{
+    OfficeFeedItemWire, OfficeRoomStatus, OfficeRoomWire, OfficeScheduleWire, OfficeSnapshotWire, OfficeSubtaskWire,
+    OfficeTaskStatus, OfficeTaskWire, SessionId, SkillInfo, Uuid, WorkflowId,
+};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::time::SystemTime;
+
+/// Maximum number of recent AI Office activity feed entries retained in SQLite and snapshots.
+pub const OFFICE_FEED_MAX_ITEMS: usize = 200;
+
+const DEFAULT_ROOMS: &[(&str, &str, &str, &str)] = &[
+    ("blog-room", "블로그실", "블로그 기획·초안 작성·채널 편집을 담당하는 공간", "blog"),
+    ("browser-room", "브라우저실", "웹 탐색·자료 수집·브라우저 자동화를 담당하는 공간", "browser"),
+    ("review-room", "검수실", "결과물 품질 검수·이미지 확인·최종 승인을 담당하는 공간", "review"),
+];
+
+/// Input payload for creating or synchronizing a workflow-backed AI Office task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowTaskUpsert {
+    pub workflow_id: WorkflowId,
+    pub room_id: String,
+    pub title: String,
+    pub status: OfficeTaskStatus,
+    pub session_id: Option<SessionId>,
+    pub summary: String,
+    pub artifact_ids: Vec<String>,
+}
+
+/// Input payload for creating or updating a recurring AI Office schedule (`ORCH-14`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfficeScheduleInput {
+    pub schedule_id: Option<String>,
+    pub room_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub representative_skill: Option<String>,
+    pub cron_expr: String,
+    pub enabled: bool,
+}
+
+/// Input payload for saving a blog draft strictly scoped to `author_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlogDraftInput {
+    pub id: Option<String>,
+    pub author_id: String,
+    pub channel: String,
+    pub title: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub status: String,
+}
+
+/// Persisted personal blog draft record scoped by `author_id` for Owner/Guest isolation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlogDraftRecord {
+    pub id: String,
+    pub author_id: String,
+    pub channel: String,
+    pub title: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn now_utc() -> DateTime<Utc> {
+    DateTime::<Utc>::from(SystemTime::now())
+}
+
+fn format_utc(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+fn parse_utc(raw: String, col: usize) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(&raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| Error::FromSqlConversionFailure(col, Type::Text, Box::new(e)))
+}
+
+fn parse_json_vec(raw: String, col: usize) -> Result<Vec<String>> {
+    serde_json::from_str(&raw).map_err(|e| Error::FromSqlConversionFailure(col, Type::Text, Box::new(e)))
+}
+
+fn invalid_input(msg: impl Into<String>) -> Error {
+    Error::ToSqlConversionFailure(Box::new(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg.into())))
+}
+
+fn task_status_as_str(status: OfficeTaskStatus) -> &'static str {
+    match status {
+        OfficeTaskStatus::InProgress => "in_progress",
+        OfficeTaskStatus::AwaitingReview => "awaiting_review",
+        OfficeTaskStatus::OnHold => "on_hold",
+        OfficeTaskStatus::Done => "done",
+    }
+}
+
+fn parse_task_status(raw: &str, col: usize) -> Result<OfficeTaskStatus> {
+    match raw {
+        "in_progress" => Ok(OfficeTaskStatus::InProgress),
+        "awaiting_review" => Ok(OfficeTaskStatus::AwaitingReview),
+        "on_hold" => Ok(OfficeTaskStatus::OnHold),
+        "done" => Ok(OfficeTaskStatus::Done),
+        _ => Err(Error::FromSqlConversionFailure(
+            col,
+            Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("unknown OfficeTaskStatus `{raw}`"))),
+        )),
+    }
+}
+
+fn dedup_trimmed(items: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for raw in items {
+        let item = raw.trim();
+        if !item.is_empty() && seen.insert(item.to_string()) {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
+fn merge_unique_strings(existing: Vec<String>, incoming: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = existing.iter().cloned().collect();
+    let mut out = existing;
+    for raw in incoming {
+        let item = raw.trim();
+        if !item.is_empty() && seen.insert(item.to_string()) {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
+fn validate_entity_id(id: &str, label: &str) -> Result<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+        return Err(invalid_input(format!("invalid {label} `{id}`")));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn room_exists(conn: &Connection, room_id: &str) -> Result<bool> {
+    let found: Option<i64> =
+        conn.query_row("SELECT 1 FROM office_rooms WHERE id = ?1", [room_id], |r| r.get(0)).optional()?;
+    Ok(found.is_some())
+}
+
+fn derive_room_status(pending_review_count: u32, active_task_count: u32) -> OfficeRoomStatus {
+    if pending_review_count > 0 {
+        OfficeRoomStatus::AwaitingReview
+    } else if active_task_count > 0 {
+        OfficeRoomStatus::Working
+    } else {
+        OfficeRoomStatus::Idle
+    }
+}
+
+fn row_to_subtask(r: &Row<'_>) -> Result<OfficeSubtaskWire> {
+    Ok(OfficeSubtaskWire {
+        id: r.get(0)?,
+        task_id: r.get(1)?,
+        title: r.get(2)?,
+        assignee: r.get(3)?,
+        done: r.get::<_, i64>(4)? != 0,
+        created_at: parse_utc(r.get(5)?, 5)?,
+        updated_at: parse_utc(r.get(6)?, 6)?,
+    })
+}
+
+fn row_to_task_without_subtasks(r: &Row<'_>) -> Result<OfficeTaskWire> {
+    let workflow_id = r.get::<_, Option<String>>(4)?.map(|s| parse_uuid(s, 4)).transpose()?;
+    let session_id = r.get::<_, Option<String>>(5)?.map(|s| parse_uuid(s, 5)).transpose()?;
+    Ok(OfficeTaskWire {
+        id: r.get(0)?,
+        room_id: r.get(1)?,
+        title: r.get(2)?,
+        status: parse_task_status(&r.get::<_, String>(3)?, 3)?,
+        workflow_id,
+        session_id,
+        artifact_ids: parse_json_vec(r.get(6)?, 6)?,
+        summary: r.get(7)?,
+        subtasks: Vec::new(),
+        created_at: parse_utc(r.get(8)?, 8)?,
+        updated_at: parse_utc(r.get(9)?, 9)?,
+    })
+}
+
+fn row_to_feed_item(r: &Row<'_>) -> Result<OfficeFeedItemWire> {
+    Ok(OfficeFeedItemWire {
+        id: r.get(0)?,
+        room_id: r.get(1)?,
+        room_name: r.get(2)?,
+        actor: r.get(3)?,
+        message: r.get(4)?,
+        level: r.get(5)?,
+        at: parse_utc(r.get(6)?, 6)?,
+    })
+}
+
+fn row_to_schedule(r: &Row<'_>) -> Result<OfficeScheduleWire> {
+    let last_run_at = r.get::<_, Option<String>>(7)?.map(|s| parse_utc(s, 7)).transpose()?;
+    let next_run_at = r.get::<_, Option<String>>(8)?.map(|s| parse_utc(s, 8)).transpose()?;
+    Ok(OfficeScheduleWire {
+        id: r.get(0)?,
+        room_id: r.get(1)?,
+        name: r.get(2)?,
+        prompt: r.get(3)?,
+        representative_skill: r.get(4)?,
+        cron_expr: r.get(5)?,
+        enabled: r.get::<_, i64>(6)? != 0,
+        last_run_at,
+        next_run_at,
+        last_status: r.get(9)?,
+        last_task_id: r.get(10)?,
+    })
+}
+
+fn row_to_blog_draft(r: &Row<'_>) -> Result<BlogDraftRecord> {
+    Ok(BlogDraftRecord {
+        id: r.get(0)?,
+        author_id: r.get(1)?,
+        channel: r.get(2)?,
+        title: r.get(3)?,
+        body: r.get(4)?,
+        tags: parse_json_vec(r.get(5)?, 5)?,
+        status: r.get(6)?,
+        created_at: parse_utc(r.get(7)?, 7)?,
+        updated_at: parse_utc(r.get(8)?, 8)?,
+    })
+}
+
+fn load_subtasks_for_task(conn: &Connection, task_id: &str) -> Result<Vec<OfficeSubtaskWire>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, task_id, title, assignee, done, created_at, updated_at
+         FROM office_subtasks
+         WHERE task_id = ?1
+         ORDER BY sort_order ASC, created_at ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([task_id], row_to_subtask)?.collect::<Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_task_with_subtasks(conn: &Connection, task_id: &str) -> Result<Option<OfficeTaskWire>> {
+    let mut task = match conn
+        .query_row(
+            "SELECT id, room_id, title, status, workflow_id, session_id, artifact_ids_json, summary, created_at, updated_at
+             FROM office_tasks
+             WHERE id = ?1",
+            [task_id],
+            row_to_task_without_subtasks,
+        )
+        .optional()?
+    {
+        Some(t) => t,
+        None => return Ok(None),
+    };
+    task.subtasks = load_subtasks_for_task(conn, &task.id)?;
+    Ok(Some(task))
+}
+
+fn load_room_counts(conn: &Connection, room_id: &str) -> Result<(u32, u32)> {
+    conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN status = 'awaiting_review' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END), 0)
+         FROM office_tasks
+         WHERE room_id = ?1",
+        [room_id],
+        |r| Ok((r.get::<_, i64>(0)? as u32, r.get::<_, i64>(1)? as u32)),
+    )
+}
+
+fn load_room_wire(conn: &Connection, room_id: &str) -> Result<Option<OfficeRoomWire>> {
+    let base: Option<(String, String, String, String, Vec<String>, bool)> = conn
+        .query_row(
+            "SELECT id, name, description, avatar_key, skill_ids_json, is_default
+             FROM office_rooms
+             WHERE id = ?1",
+            [room_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    parse_json_vec(r.get(4)?, 4)?,
+                    r.get::<_, i64>(5)? != 0,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, name, description, avatar_key, skill_ids, is_default)) = base else {
+        return Ok(None);
+    };
+    let (pending_review_count, active_task_count) = load_room_counts(conn, &id)?;
+    Ok(Some(OfficeRoomWire {
+        id,
+        name,
+        description,
+        avatar_key,
+        skill_ids,
+        is_default,
+        status: derive_room_status(pending_review_count, active_task_count),
+        status_bubble: String::new(),
+        pending_review_count,
+        active_task_count,
+    }))
+}
+
+impl Store {
+    // ========================================================================
+    // AI Office Rooms
+    // ========================================================================
+
+    /// Idempotently seeds default role-based rooms (`blog-room`, `browser-room`, `review-room`)
+    /// grouped by `skill.default_room` when `office_rooms` is empty.
+    /// Never overwrites existing rooms or owner customizations on subsequent startups.
+    pub fn ensure_default_office_rooms(&self, installed_skills: &[SkillInfo]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let existing_count: i64 = tx.query_row("SELECT COUNT(*) FROM office_rooms", [], |r| r.get(0))?;
+        if existing_count > 0 {
+            tx.commit()?;
+            return Ok(());
+        }
+
+        let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+        let mut extra_rooms: Vec<String> = Vec::new();
+        let builtin_ids: HashSet<&str> = DEFAULT_ROOMS.iter().map(|(id, _, _, _)| *id).collect();
+
+        for skill in installed_skills {
+            let Some(raw_room) = skill.default_room.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !builtin_ids.contains(raw_room) && !grouped.contains_key(raw_room) {
+                extra_rooms.push(raw_room.to_string());
+            }
+            let entry = grouped.entry(raw_room.to_string()).or_default();
+            let skill_id = skill.id.trim();
+            if !skill_id.is_empty() && !entry.iter().any(|existing| existing == skill_id) {
+                entry.push(skill_id.to_string());
+            }
+        }
+
+        let now = format_utc(now_utc());
+        let mut sort_order: i64 = 0;
+
+        for &(id, name, description, avatar_key) in DEFAULT_ROOMS {
+            let skill_ids = grouped.remove(id).unwrap_or_default();
+            let skill_ids_json = serde_json::to_string(&skill_ids).expect("Vec<String> always serializes");
+            tx.execute(
+                "INSERT INTO office_rooms (
+                    id, name, description, avatar_key, skill_ids_json, is_default, sort_order, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)",
+                params![id, name, description, avatar_key, skill_ids_json, sort_order, &now, &now],
+            )?;
+            sort_order += 1;
+        }
+
+        for room_id in extra_rooms {
+            let skill_ids = grouped.remove(&room_id).unwrap_or_default();
+            let skill_ids_json = serde_json::to_string(&skill_ids).expect("Vec<String> always serializes");
+            tx.execute(
+                "INSERT INTO office_rooms (
+                    id, name, description, avatar_key, skill_ids_json, is_default, sort_order, created_at, updated_at
+                 ) VALUES (?1, ?2, '', 'office', ?3, 1, ?4, ?5, ?6)",
+                params![&room_id, &room_id, skill_ids_json, sort_order, &now, &now],
+            )?;
+            sort_order += 1;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Creates a new custom AI Office room or updates an existing room (preserving `is_default`,
+    /// `sort_order`, and `created_at` when updating).
+    pub fn save_office_room(
+        &self,
+        room_id: Option<&str>,
+        name: &str,
+        description: &str,
+        avatar_key: &str,
+        skill_ids: &[String],
+    ) -> Result<OfficeRoomWire> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(invalid_input("office room name must not be empty"));
+        }
+        let description = description.trim();
+        let avatar_key = {
+            let trimmed = avatar_key.trim();
+            if trimmed.is_empty() { "office" } else { trimmed }
+        };
+        let normalized_skills = dedup_trimmed(skill_ids);
+        let skill_ids_json = serde_json::to_string(&normalized_skills).expect("Vec<String> always serializes");
+
+        let id = match room_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => validate_entity_id(explicit, "room_id")?,
+            None => format!("room-{}", Uuid::now_v7()),
+        };
+
+        let tx = self.conn.unchecked_transaction()?;
+        let now = format_utc(now_utc());
+        let exists: Option<i64> =
+            tx.query_row("SELECT 1 FROM office_rooms WHERE id = ?1", [&id], |r| r.get(0)).optional()?;
+
+        if exists.is_some() {
+            tx.execute(
+                "UPDATE office_rooms
+                 SET name = ?1, description = ?2, avatar_key = ?3, skill_ids_json = ?4, updated_at = ?5
+                 WHERE id = ?6",
+                params![name, description, avatar_key, skill_ids_json, &now, &id],
+            )?;
+        } else {
+            let next_sort: i64 =
+                tx.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM office_rooms", [], |r| r.get(0))?;
+            tx.execute(
+                "INSERT INTO office_rooms (
+                    id, name, description, avatar_key, skill_ids_json, is_default, sort_order, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
+                params![&id, name, description, avatar_key, skill_ids_json, next_sort, &now, &now],
+            )?;
+        }
+
+        let room = load_room_wire(&tx, &id)?.expect("just upserted office room must exist");
+        tx.commit()?;
+        Ok(room)
+    }
+
+    pub fn get_office_room(&self, room_id: &str) -> Result<Option<OfficeRoomWire>> {
+        load_room_wire(&self.conn, room_id)
+    }
+
+    /// Deletes a custom AI Office room.
+    /// - Returns `Ok(false)` when `room_id` does not exist.
+    /// - Returns `Err` when attempting to delete a built-in default room.
+    /// - Gracefully re-homes existing tasks to a fallback room and disables/re-homes schedules
+    ///   (fail-closed so orphaned schedules never run silently in a different room).
+    pub fn delete_office_room(&self, room_id: &str) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let existing: Option<i64> =
+            tx.query_row("SELECT is_default FROM office_rooms WHERE id = ?1", [room_id], |r| r.get(0)).optional()?;
+        let Some(is_default) = existing else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if is_default != 0 {
+            return Err(invalid_input(format!("cannot delete default office room `{room_id}`")));
+        }
+
+        let fallback_room: Option<String> = tx
+            .query_row(
+                "SELECT id FROM office_rooms
+                 WHERE id != ?1
+                 ORDER BY is_default DESC, sort_order ASC, created_at ASC
+                 LIMIT 1",
+                [room_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let now = format_utc(now_utc());
+        if let Some(fallback_id) = fallback_room.as_deref() {
+            tx.execute(
+                "UPDATE office_tasks SET room_id = ?1, updated_at = ?2 WHERE room_id = ?3",
+                params![fallback_id, &now, room_id],
+            )?;
+            tx.execute(
+                "UPDATE office_schedules
+                 SET room_id = ?1, enabled = 0, next_run_at = NULL, updated_at = ?2
+                 WHERE room_id = ?3",
+                params![fallback_id, &now, room_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE office_schedules SET enabled = 0, next_run_at = NULL, updated_at = ?1 WHERE room_id = ?2",
+                params![&now, room_id],
+            )?;
+        }
+
+        let deleted = tx.execute("DELETE FROM office_rooms WHERE id = ?1", [room_id])?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    // ========================================================================
+    // AI Office Tasks & Subtasks (Checklists)
+    // ========================================================================
+
+    pub fn create_office_task(
+        &self,
+        room_id: &str,
+        title: &str,
+        summary: &str,
+        workflow_id: Option<WorkflowId>,
+        session_id: Option<SessionId>,
+    ) -> Result<OfficeTaskWire> {
+        let room_id = room_id.trim();
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(invalid_input("office task title must not be empty"));
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        if !room_exists(&tx, room_id)? {
+            return Err(invalid_input(format!("office room not found: `{room_id}`")));
+        }
+
+        let id = format!("task-{}", Uuid::now_v7());
+        let now_dt = now_utc();
+        let now = format_utc(now_dt);
+        tx.execute(
+            "INSERT INTO office_tasks (
+                id, room_id, title, status, workflow_id, session_id, artifact_ids_json, summary, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', ?7, ?8, ?9)",
+            params![
+                &id,
+                room_id,
+                title,
+                task_status_as_str(OfficeTaskStatus::InProgress),
+                workflow_id.map(|w| w.to_string()),
+                session_id.map(|s| s.to_string()),
+                summary.trim(),
+                &now,
+                &now,
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(OfficeTaskWire {
+            id,
+            room_id: room_id.to_string(),
+            title: title.to_string(),
+            status: OfficeTaskStatus::InProgress,
+            workflow_id,
+            session_id,
+            artifact_ids: Vec::new(),
+            summary: summary.trim().to_string(),
+            subtasks: Vec::new(),
+            created_at: now_dt,
+            updated_at: now_dt,
+        })
+    }
+
+    /// Creates or updates the AI Office task linked to `input.workflow_id`, merging artifact IDs
+    /// and preserving existing checklist subtasks.
+    pub fn upsert_workflow_office_task(&self, input: &WorkflowTaskUpsert) -> Result<OfficeTaskWire> {
+        let tx = self.conn.unchecked_transaction()?;
+        let wf_key = input.workflow_id.to_string();
+        let now = format_utc(now_utc());
+
+        let existing = tx
+            .query_row(
+                "SELECT id, room_id, title, status, workflow_id, session_id, artifact_ids_json, summary, created_at, updated_at
+                 FROM office_tasks
+                 WHERE workflow_id = ?1",
+                [&wf_key],
+                row_to_task_without_subtasks,
+            )
+            .optional()?;
+
+        let task_id = if let Some(prev) = existing {
+            let next_room = if !input.room_id.trim().is_empty() && room_exists(&tx, input.room_id.trim())? {
+                input.room_id.trim().to_string()
+            } else {
+                prev.room_id
+            };
+            let next_title = if input.title.trim().is_empty() { prev.title } else { input.title.trim().to_string() };
+            let next_session = input.session_id.or(prev.session_id);
+            let next_summary =
+                if input.summary.trim().is_empty() { prev.summary } else { input.summary.trim().to_string() };
+            let merged_artifacts = merge_unique_strings(prev.artifact_ids, &input.artifact_ids);
+            let artifacts_json = serde_json::to_string(&merged_artifacts).expect("Vec<String> always serializes");
+
+            tx.execute(
+                "UPDATE office_tasks
+                 SET room_id = ?1, title = ?2, status = ?3, session_id = ?4, artifact_ids_json = ?5, summary = ?6, updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    next_room,
+                    next_title,
+                    task_status_as_str(input.status),
+                    next_session.map(|s| s.to_string()),
+                    artifacts_json,
+                    next_summary,
+                    &now,
+                    &prev.id,
+                ],
+            )?;
+            prev.id
+        } else {
+            let room_id = input.room_id.trim();
+            if !room_exists(&tx, room_id)? {
+                return Err(invalid_input(format!("office room not found: `{room_id}`")));
+            }
+            let title = input.title.trim();
+            if title.is_empty() {
+                return Err(invalid_input("workflow office task title must not be empty"));
+            }
+            let id = format!("task-{}", Uuid::now_v7());
+            let artifacts = dedup_trimmed(&input.artifact_ids);
+            let artifacts_json = serde_json::to_string(&artifacts).expect("Vec<String> always serializes");
+            tx.execute(
+                "INSERT INTO office_tasks (
+                    id, room_id, title, status, workflow_id, session_id, artifact_ids_json, summary, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    &id,
+                    room_id,
+                    title,
+                    task_status_as_str(input.status),
+                    &wf_key,
+                    input.session_id.map(|s| s.to_string()),
+                    artifacts_json,
+                    input.summary.trim(),
+                    &now,
+                    &now,
+                ],
+            )?;
+            id
+        };
+
+        let task = load_task_with_subtasks(&tx, &task_id)?.expect("just upserted office task must exist");
+        tx.commit()?;
+        Ok(task)
+    }
+
+    pub fn get_office_task(&self, task_id: &str) -> Result<Option<OfficeTaskWire>> {
+        load_task_with_subtasks(&self.conn, task_id)
+    }
+
+    pub fn update_office_task_status(
+        &self,
+        task_id: &str,
+        status: OfficeTaskStatus,
+        summary: Option<&str>,
+    ) -> Result<Option<OfficeTaskWire>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let now = format_utc(now_utc());
+        let updated = match summary {
+            Some(text) => tx.execute(
+                "UPDATE office_tasks SET status = ?1, summary = ?2, updated_at = ?3 WHERE id = ?4",
+                params![task_status_as_str(status), text.trim(), &now, task_id],
+            )?,
+            None => tx.execute(
+                "UPDATE office_tasks SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![task_status_as_str(status), &now, task_id],
+            )?,
+        };
+        if updated == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let task = load_task_with_subtasks(&tx, task_id)?;
+        tx.commit()?;
+        Ok(task)
+    }
+
+    pub fn attach_office_task_artifacts(
+        &self,
+        task_id: &str,
+        artifact_ids: &[String],
+    ) -> Result<Option<OfficeTaskWire>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let existing_json: Option<String> = tx
+            .query_row("SELECT artifact_ids_json FROM office_tasks WHERE id = ?1", [task_id], |r| r.get(0))
+            .optional()?;
+        let Some(raw_json) = existing_json else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let existing = parse_json_vec(raw_json, 0)?;
+        let merged = merge_unique_strings(existing, artifact_ids);
+        let merged_json = serde_json::to_string(&merged).expect("Vec<String> always serializes");
+        let now = format_utc(now_utc());
+        tx.execute(
+            "UPDATE office_tasks SET artifact_ids_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![merged_json, &now, task_id],
+        )?;
+        let task = load_task_with_subtasks(&tx, task_id)?;
+        tx.commit()?;
+        Ok(task)
+    }
+
+    pub fn add_office_subtask(&self, task_id: &str, title: &str, assignee: &str) -> Result<OfficeSubtaskWire> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(invalid_input("office subtask title must not be empty"));
+        }
+        let assignee = assignee.trim();
+
+        let tx = self.conn.unchecked_transaction()?;
+        let task_exists: Option<i64> =
+            tx.query_row("SELECT 1 FROM office_tasks WHERE id = ?1", [task_id], |r| r.get(0)).optional()?;
+        if task_exists.is_none() {
+            return Err(invalid_input(format!("office task not found: `{task_id}`")));
+        }
+
+        let next_sort: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM office_subtasks WHERE task_id = ?1",
+            [task_id],
+            |r| r.get(0),
+        )?;
+        let id = format!("subtask-{}", Uuid::now_v7());
+        let now_dt = now_utc();
+        let now = format_utc(now_dt);
+
+        tx.execute(
+            "INSERT INTO office_subtasks (
+                id, task_id, title, assignee, done, sort_order, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)",
+            params![&id, task_id, title, assignee, next_sort, &now, &now],
+        )?;
+        tx.execute("UPDATE office_tasks SET updated_at = ?1 WHERE id = ?2", params![&now, task_id])?;
+        tx.commit()?;
+
+        Ok(OfficeSubtaskWire {
+            id,
+            task_id: task_id.to_string(),
+            title: title.to_string(),
+            assignee: assignee.to_string(),
+            done: false,
+            created_at: now_dt,
+            updated_at: now_dt,
+        })
+    }
+
+    pub fn toggle_office_subtask(
+        &self,
+        task_id: &str,
+        subtask_id: &str,
+        done: bool,
+    ) -> Result<Option<OfficeSubtaskWire>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let now = format_utc(now_utc());
+        let updated = tx.execute(
+            "UPDATE office_subtasks SET done = ?1, updated_at = ?2 WHERE id = ?3 AND task_id = ?4",
+            params![i64::from(done), &now, subtask_id, task_id],
+        )?;
+        if updated == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        tx.execute("UPDATE office_tasks SET updated_at = ?1 WHERE id = ?2", params![&now, task_id])?;
+        let subtask = tx
+            .query_row(
+                "SELECT id, task_id, title, assignee, done, created_at, updated_at
+                 FROM office_subtasks
+                 WHERE id = ?1 AND task_id = ?2",
+                params![subtask_id, task_id],
+                row_to_subtask,
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(subtask)
+    }
+
+    pub fn delete_office_subtask(&self, task_id: &str, subtask_id: &str) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let deleted =
+            tx.execute("DELETE FROM office_subtasks WHERE id = ?1 AND task_id = ?2", params![subtask_id, task_id])?;
+        if deleted > 0 {
+            let now = format_utc(now_utc());
+            tx.execute("UPDATE office_tasks SET updated_at = ?1 WHERE id = ?2", params![&now, task_id])?;
+        }
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    // ========================================================================
+    // AI Office Live Feed
+    // ========================================================================
+
+    pub fn append_office_feed(
+        &self,
+        room_id: &str,
+        room_name: &str,
+        actor: &str,
+        message: &str,
+        level: &str,
+    ) -> Result<OfficeFeedItemWire> {
+        self.append_office_feed_at(room_id, room_name, actor, message, level, now_utc())
+    }
+
+    pub fn append_office_feed_at(
+        &self,
+        room_id: &str,
+        room_name: &str,
+        actor: &str,
+        message: &str,
+        level: &str,
+        at: DateTime<Utc>,
+    ) -> Result<OfficeFeedItemWire> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(invalid_input("office feed message must not be empty"));
+        }
+        let room_id = room_id.trim();
+        let actor = actor.trim();
+        let level = {
+            let trimmed = level.trim().to_ascii_lowercase();
+            if trimmed.is_empty() { "info".to_string() } else { trimmed }
+        };
+
+        let tx = self.conn.unchecked_transaction()?;
+        let resolved_room_name = if !room_name.trim().is_empty() {
+            room_name.trim().to_string()
+        } else {
+            tx.query_row("SELECT name FROM office_rooms WHERE id = ?1", [room_id], |r| r.get::<_, String>(0))
+                .optional()?
+                .unwrap_or_else(|| room_id.to_string())
+        };
+
+        let id = format!("feed-{}", Uuid::now_v7());
+        let at_str = format_utc(at);
+        tx.execute(
+            "INSERT INTO office_feed (id, room_id, room_name, actor, message, level, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![&id, room_id, &resolved_room_name, actor, message, &level, &at_str],
+        )?;
+        tx.execute(
+            "DELETE FROM office_feed
+             WHERE id NOT IN (
+                 SELECT id FROM office_feed
+                 ORDER BY at DESC, id DESC
+                 LIMIT ?1
+             )",
+            [OFFICE_FEED_MAX_ITEMS as i64],
+        )?;
+        tx.commit()?;
+
+        Ok(OfficeFeedItemWire {
+            id,
+            room_id: room_id.to_string(),
+            room_name: resolved_room_name,
+            actor: actor.to_string(),
+            message: message.to_string(),
+            level,
+            at,
+        })
+    }
+
+    // ========================================================================
+    // AI Office Schedules (`ORCH-14`)
+    // ========================================================================
+
+    /// Validates `input.cron_expr` via `pao_core::validate_cron_expr`, computes `next_run_at`
+    /// via `pao_core::next_scheduled_run` (when `enabled == true`), and upserts the schedule.
+    pub fn save_office_schedule(&self, input: &OfficeScheduleInput, now: DateTime<Utc>) -> Result<OfficeScheduleWire> {
+        let room_id = input.room_id.trim();
+        let name = input.name.trim();
+        let prompt = input.prompt.trim();
+        let cron_expr = input.cron_expr.trim();
+        if name.is_empty() {
+            return Err(invalid_input("office schedule name must not be empty"));
+        }
+        if prompt.is_empty() {
+            return Err(invalid_input("office schedule prompt must not be empty"));
+        }
+        pao_core::validate_cron_expr(cron_expr)
+            .map_err(|err| invalid_input(format!("invalid cron expression `{cron_expr}`: {err}")))?;
+
+        let next_run_at = if input.enabled {
+            Some(pao_core::next_scheduled_run(cron_expr, now).map_err(invalid_input)?)
+        } else {
+            None
+        };
+        let representative_skill =
+            input.representative_skill.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+        let id = match input.schedule_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => validate_entity_id(explicit, "schedule_id")?,
+            None => format!("sched-{}", Uuid::now_v7()),
+        };
+
+        let tx = self.conn.unchecked_transaction()?;
+        if !room_exists(&tx, room_id)? {
+            return Err(invalid_input(format!("office room not found: `{room_id}`")));
+        }
+
+        let now_str = format_utc(now);
+        let next_str = next_run_at.map(format_utc);
+        let exists: Option<i64> =
+            tx.query_row("SELECT 1 FROM office_schedules WHERE id = ?1", [&id], |r| r.get(0)).optional()?;
+
+        if exists.is_some() {
+            tx.execute(
+                "UPDATE office_schedules
+                 SET room_id = ?1, name = ?2, prompt = ?3, representative_skill = ?4,
+                     cron_expr = ?5, enabled = ?6, next_run_at = ?7, updated_at = ?8
+                 WHERE id = ?9",
+                params![
+                    room_id,
+                    name,
+                    prompt,
+                    &representative_skill,
+                    cron_expr,
+                    i64::from(input.enabled),
+                    &next_str,
+                    &now_str,
+                    &id,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO office_schedules (
+                    id, room_id, name, prompt, representative_skill, cron_expr, enabled,
+                    last_run_at, next_run_at, last_status, last_task_id, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, NULL, NULL, ?9, ?10)",
+                params![
+                    &id,
+                    room_id,
+                    name,
+                    prompt,
+                    &representative_skill,
+                    cron_expr,
+                    i64::from(input.enabled),
+                    &next_str,
+                    &now_str,
+                    &now_str,
+                ],
+            )?;
+        }
+
+        let schedule = tx.query_row(
+            "SELECT id, room_id, name, prompt, representative_skill, cron_expr, enabled,
+                    last_run_at, next_run_at, last_status, last_task_id
+             FROM office_schedules
+             WHERE id = ?1",
+            [&id],
+            row_to_schedule,
+        )?;
+        tx.commit()?;
+        Ok(schedule)
+    }
+
+    pub fn get_office_schedule(&self, schedule_id: &str) -> Result<Option<OfficeScheduleWire>> {
+        self.conn
+            .query_row(
+                "SELECT id, room_id, name, prompt, representative_skill, cron_expr, enabled,
+                        last_run_at, next_run_at, last_status, last_task_id
+                 FROM office_schedules
+                 WHERE id = ?1",
+                [schedule_id],
+                row_to_schedule,
+            )
+            .optional()
+    }
+
+    pub fn delete_office_schedule(&self, schedule_id: &str) -> Result<bool> {
+        let deleted = self.conn.execute("DELETE FROM office_schedules WHERE id = ?1", [schedule_id])?;
+        Ok(deleted > 0)
+    }
+
+    /// Returns enabled schedules whose `next_run_at <= now`, ordered earliest-due first.
+    /// Returns an empty vector when no enabled schedules are due (`idle_llm_calls = 0`).
+    pub fn due_office_schedules(&self, now: DateTime<Utc>) -> Result<Vec<OfficeScheduleWire>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, room_id, name, prompt, representative_skill, cron_expr, enabled,
+                    last_run_at, next_run_at, last_status, last_task_id
+             FROM office_schedules
+             WHERE enabled = 1 AND next_run_at IS NOT NULL
+             ORDER BY next_run_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_schedule)?.collect::<Result<Vec<_>>>()?;
+        Ok(rows.into_iter().filter(|sched| sched.next_run_at.is_some_and(|next| next <= now)).collect())
+    }
+
+    /// Records a schedule run and advances `next_run_at` via `pao_core::next_scheduled_run`
+    /// (keeping `next_run_at = None` if the schedule is currently disabled).
+    pub fn mark_office_schedule_ran(
+        &self,
+        schedule_id: &str,
+        now: DateTime<Utc>,
+        status: &str,
+        task_id: Option<&str>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let row: Option<(String, i64)> = tx
+            .query_row("SELECT cron_expr, enabled FROM office_schedules WHERE id = ?1", [schedule_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((cron_expr, enabled)) = row else {
+            return Err(invalid_input(format!("office schedule not found: `{schedule_id}`")));
+        };
+
+        let next_run_at = if enabled != 0 {
+            Some(pao_core::next_scheduled_run(&cron_expr, now).map_err(invalid_input)?)
+        } else {
+            None
+        };
+        let now_str = format_utc(now);
+        let next_str = next_run_at.map(format_utc);
+        let status = status.trim();
+        let task_id = task_id.map(str::trim).filter(|s| !s.is_empty());
+
+        tx.execute(
+            "UPDATE office_schedules
+             SET last_run_at = ?1, next_run_at = ?2, last_status = ?3, last_task_id = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![&now_str, &next_str, status, task_id, &now_str, schedule_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ========================================================================
+    // AI Office Snapshot Projection
+    // ========================================================================
+
+    /// Projects the complete `OfficeSnapshotWire` with per-room pending review / active task counts,
+    /// live status & bubble overlays, nested checklist subtasks, recent feed (newest-first), and schedules.
+    pub fn office_snapshot(
+        &self,
+        active_room_bubbles: &HashMap<String, (OfficeRoomStatus, String)>,
+    ) -> Result<OfficeSnapshotWire> {
+        let mut subtasks_by_task: HashMap<String, Vec<OfficeSubtaskWire>> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, task_id, title, assignee, done, created_at, updated_at
+                 FROM office_subtasks
+                 ORDER BY sort_order ASC, created_at ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_subtask)?;
+            for item in rows {
+                let sub = item?;
+                subtasks_by_task.entry(sub.task_id.clone()).or_default().push(sub);
+            }
+        }
+
+        let mut tasks = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, room_id, title, status, workflow_id, session_id, artifact_ids_json, summary, created_at, updated_at
+                 FROM office_tasks
+                 ORDER BY updated_at DESC, created_at DESC, id DESC",
+            )?;
+            stmt.query_map([], row_to_task_without_subtasks)?.collect::<Result<Vec<_>>>()?
+        };
+
+        let mut pending_by_room: HashMap<String, u32> = HashMap::new();
+        let mut active_by_room: HashMap<String, u32> = HashMap::new();
+        let mut total_pending_review: u32 = 0;
+
+        for task in &mut tasks {
+            if let Some(subs) = subtasks_by_task.remove(&task.id) {
+                task.subtasks = subs;
+            }
+            match task.status {
+                OfficeTaskStatus::AwaitingReview => {
+                    *pending_by_room.entry(task.room_id.clone()).or_insert(0) += 1;
+                    total_pending_review += 1;
+                }
+                OfficeTaskStatus::InProgress => {
+                    *active_by_room.entry(task.room_id.clone()).or_insert(0) += 1;
+                }
+                OfficeTaskStatus::OnHold | OfficeTaskStatus::Done => {}
+            }
+        }
+
+        let rooms = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, name, description, avatar_key, skill_ids_json, is_default
+                 FROM office_rooms
+                 ORDER BY sort_order ASC, created_at ASC, id ASC",
+            )?;
+            stmt.query_map([], |r| {
+                let id: String = r.get(0)?;
+                let pending_review_count = pending_by_room.get(&id).copied().unwrap_or(0);
+                let active_task_count = active_by_room.get(&id).copied().unwrap_or(0);
+                let (status, status_bubble) = match active_room_bubbles.get(&id) {
+                    Some((live_status, live_bubble)) => (*live_status, live_bubble.clone()),
+                    None => (derive_room_status(pending_review_count, active_task_count), String::new()),
+                };
+                Ok(OfficeRoomWire {
+                    id,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    avatar_key: r.get(3)?,
+                    skill_ids: parse_json_vec(r.get(4)?, 4)?,
+                    is_default: r.get::<_, i64>(5)? != 0,
+                    status,
+                    status_bubble,
+                    pending_review_count,
+                    active_task_count,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?
+        };
+
+        let feed = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, room_id, room_name, actor, message, level, at
+                 FROM office_feed
+                 ORDER BY at DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            stmt.query_map([OFFICE_FEED_MAX_ITEMS as i64], row_to_feed_item)?.collect::<Result<Vec<_>>>()?
+        };
+
+        let schedules = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, room_id, name, prompt, representative_skill, cron_expr, enabled,
+                        last_run_at, next_run_at, last_status, last_task_id
+                 FROM office_schedules
+                 ORDER BY created_at ASC, id ASC",
+            )?;
+            stmt.query_map([], row_to_schedule)?.collect::<Result<Vec<_>>>()?
+        };
+
+        Ok(OfficeSnapshotWire { rooms, tasks, feed, schedules, total_pending_review })
+    }
+
+    // ========================================================================
+    // Author-Isolated Blog Drafts (`blog_drafts`)
+    // ========================================================================
+
+    /// Creates or updates a blog draft strictly scoped to `input.author_id`.
+    /// Rejects cross-author overwrites when an existing draft ID belongs to another author.
+    pub fn save_blog_draft(&self, input: &BlogDraftInput) -> Result<BlogDraftRecord> {
+        let author_id = input.author_id.trim();
+        let channel = input.channel.trim();
+        let title = input.title.trim();
+        if author_id.is_empty() {
+            return Err(invalid_input("blog draft author_id must not be empty"));
+        }
+        if channel.is_empty() {
+            return Err(invalid_input("blog draft channel must not be empty"));
+        }
+        if title.is_empty() {
+            return Err(invalid_input("blog draft title must not be empty"));
+        }
+        let status = {
+            let trimmed = input.status.trim();
+            if trimmed.is_empty() { "draft" } else { trimmed }
+        };
+        let tags = dedup_trimmed(&input.tags);
+        let tags_json = serde_json::to_string(&tags).expect("Vec<String> always serializes");
+
+        let id = match input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => validate_entity_id(explicit, "blog_draft_id")?,
+            None => format!("draft-{}", Uuid::now_v7()),
+        };
+
+        let tx = self.conn.unchecked_transaction()?;
+        let now = format_utc(now_utc());
+        let existing_owner: Option<String> =
+            tx.query_row("SELECT author_id FROM blog_drafts WHERE id = ?1", [&id], |r| r.get(0)).optional()?;
+
+        match existing_owner {
+            Some(owner) if owner != author_id => {
+                return Err(invalid_input(format!("blog draft `{id}` belongs to a different author")));
+            }
+            Some(_) => {
+                tx.execute(
+                    "UPDATE blog_drafts
+                     SET channel = ?1, title = ?2, body = ?3, tags_json = ?4, status = ?5, updated_at = ?6
+                     WHERE id = ?7 AND author_id = ?8",
+                    params![channel, title, &input.body, tags_json, status, &now, &id, author_id],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO blog_drafts (
+                        id, author_id, channel, title, body, tags_json, status, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![&id, author_id, channel, title, &input.body, tags_json, status, &now, &now],
+                )?;
+            }
+        }
+
+        let record = tx.query_row(
+            "SELECT id, author_id, channel, title, body, tags_json, status, created_at, updated_at
+             FROM blog_drafts
+             WHERE id = ?1 AND author_id = ?2",
+            params![&id, author_id],
+            row_to_blog_draft,
+        )?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    /// Reads a blog draft only if it belongs to `author_id`.
+    pub fn read_blog_draft(&self, id: &str, author_id: &str) -> Result<Option<BlogDraftRecord>> {
+        let id = id.trim();
+        let author_id = author_id.trim();
+        if id.is_empty() || author_id.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT id, author_id, channel, title, body, tags_json, status, created_at, updated_at
+                 FROM blog_drafts
+                 WHERE id = ?1 AND author_id = ?2",
+                params![id, author_id],
+                row_to_blog_draft,
+            )
+            .optional()
+    }
+
+    /// Lists all blog drafts belonging exclusively to `author_id`, newest-updated first.
+    pub fn list_blog_drafts(&self, author_id: &str) -> Result<Vec<BlogDraftRecord>> {
+        let author_id = author_id.trim();
+        if author_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, author_id, channel, title, body, tags_json, status, created_at, updated_at
+             FROM blog_drafts
+             WHERE author_id = ?1
+             ORDER BY updated_at DESC, id DESC",
+        )?;
+        stmt.query_map([author_id], row_to_blog_draft)?.collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use pao_protocol::{AgentKind, EventBody};
+
+    fn sample_skill(id: &str, default_room: Option<&str>) -> SkillInfo {
+        SkillInfo {
+            id: id.into(),
+            version: "1.0.0".into(),
+            builtin: true,
+            description: format!("{id} skill"),
+            allowed_tools: vec!["Read".into()],
+            representative: true,
+            companion_skills: Vec::new(),
+            default_room: default_room.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn schema_v2_migrates_cleanly_to_v3_and_preserves_existing_data() {
+        let dir = std::env::temp_dir().join(format!("pao-store-v2-to-v3-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.db");
+        let session_id = Uuid::now_v7();
+
+        // Build a genuine v2 schema database before opening via v3 Store.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT NOT NULL UNIQUE,
+                    at INTEGER NOT NULL,
+                    session_id TEXT NOT NULL,
+                    task_id TEXT,
+                    body TEXT NOT NULL
+                 );
+                 CREATE TABLE commands (
+                    cmd_id TEXT PRIMARY KEY,
+                    outcome TEXT NOT NULL
+                 );
+                 CREATE TABLE publish_intents (
+                    publish_intent_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    author_id TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    account_alias TEXT NOT NULL,
+                    revision_id TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    visibility TEXT NOT NULL,
+                    category TEXT,
+                    recipe_version TEXT NOT NULL,
+                    action_hash TEXT,
+                    expires_at_ms INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    remote_post_id TEXT,
+                    updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE budget_ledger (
+                    entry_id TEXT PRIMARY KEY,
+                    root_task_id TEXT NOT NULL,
+                    request_id TEXT NOT NULL UNIQUE,
+                    author_id TEXT,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    reserved_usd REAL NOT NULL,
+                    actual_usd REAL,
+                    is_unknown_cli INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            let body = serde_json::to_string(&EventBody::SessionCreated {
+                agent: AgentKind::Mock,
+                model: None,
+                workspace: "/tmp".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            })
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (id, at, session_id, task_id, body) VALUES (?1, 1000, ?2, NULL, ?3)",
+                params![Uuid::now_v7().to_string(), session_id.to_string(), body],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+        }
+
+        // Reopen with v3 Store: existing v2 data must survive and v3 tables must work.
+        {
+            let store = Store::open(&path).unwrap();
+            let version: i64 = store.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            assert_eq!(version, 3);
+            assert_eq!(store.events_after(0).unwrap().len(), 1);
+
+            store.ensure_default_office_rooms(&[]).unwrap();
+            let snap = store.office_snapshot(&HashMap::new()).unwrap();
+            assert_eq!(snap.rooms.len(), 3);
+
+            let draft = store
+                .save_blog_draft(&BlogDraftInput {
+                    id: None,
+                    author_id: "owner".into(),
+                    channel: "naver-blog".into(),
+                    title: "Migrated DB Draft".into(),
+                    body: "hello".into(),
+                    tags: vec!["pao".into()],
+                    status: "draft".into(),
+                })
+                .unwrap();
+            assert!(store.read_blog_draft(&draft.id, "owner").unwrap().is_some());
+        }
+
+        // Opening a database with newer schema version (v4) must fail closed.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", 4).unwrap();
+        }
+        assert!(Store::open(&path).is_err());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_room_seeding_groups_skills_and_preserves_owner_customizations() {
+        let store = Store::open_in_memory().unwrap();
+        let skills = vec![
+            sample_skill("blog-pm", Some("blog-room")),
+            sample_skill("naver-blog", Some("blog-room")),
+            sample_skill("blog-pm", Some("blog-room")), // duplicate ignored
+            sample_skill("browser-operator", Some("browser-room")),
+            sample_skill("image-inspector", Some("review-room")),
+            sample_skill("unassigned-helper", None),
+        ];
+
+        store.ensure_default_office_rooms(&skills).unwrap();
+        let snap = store.office_snapshot(&HashMap::new()).unwrap();
+        assert_eq!(snap.rooms.len(), 3);
+        assert_eq!(snap.rooms[0].id, "blog-room");
+        assert_eq!(snap.rooms[0].name, "블로그실");
+        assert_eq!(snap.rooms[0].skill_ids, vec!["blog-pm", "naver-blog"]);
+        assert!(snap.rooms[0].is_default);
+
+        assert_eq!(snap.rooms[1].id, "browser-room");
+        assert_eq!(snap.rooms[1].name, "브라우저실");
+        assert_eq!(snap.rooms[1].skill_ids, vec!["browser-operator"]);
+
+        assert_eq!(snap.rooms[2].id, "review-room");
+        assert_eq!(snap.rooms[2].name, "검수실");
+        assert_eq!(snap.rooms[2].skill_ids, vec!["image-inspector"]);
+
+        // Owner customizes blog-room name & skills.
+        let edited = store
+            .save_office_room(
+                Some("blog-room"),
+                "나의 블로그 스튜디오",
+                "커스텀 설명",
+                "quill",
+                &["blog-pm".into(), "tistory-blog".into()],
+            )
+            .unwrap();
+        assert_eq!(edited.name, "나의 블로그 스튜디오");
+        assert!(edited.is_default);
+
+        // Subsequent startup seeding must NOT overwrite owner customizations.
+        store.ensure_default_office_rooms(&[sample_skill("naver-blog", Some("blog-room"))]).unwrap();
+        let after = store.get_office_room("blog-room").unwrap().unwrap();
+        assert_eq!(after.name, "나의 블로그 스튜디오");
+        assert_eq!(after.description, "커스텀 설명");
+        assert_eq!(after.avatar_key, "quill");
+        assert_eq!(after.skill_ids, vec!["blog-pm", "tistory-blog"]);
+    }
+
+    #[test]
+    fn custom_room_crud_rehomes_tasks_and_disables_schedules_on_delete() {
+        let store = Store::open_in_memory().unwrap();
+        store.ensure_default_office_rooms(&[]).unwrap();
+
+        // Create custom room.
+        let custom =
+            store.save_office_room(None, "리서치실", "트렌드 분석 전용", "search", &["web-research".into()]).unwrap();
+        assert!(!custom.is_default);
+        assert_eq!(custom.name, "리서치실");
+
+        // Update custom room.
+        let updated = store
+            .save_office_room(
+                Some(&custom.id),
+                "마켓 리서치실",
+                "주간 리서치",
+                "chart",
+                &["web-research".into(), "summarizer".into()],
+            )
+            .unwrap();
+        assert_eq!(updated.id, custom.id);
+        assert_eq!(updated.name, "마켓 리서치실");
+        assert_eq!(updated.skill_ids.len(), 2);
+
+        // Attach a task and an enabled schedule to the custom room.
+        let task = store.create_office_task(&custom.id, "시장 조사", "요약", None, None).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 5, 9, 0, 0).unwrap();
+        let sched = store
+            .save_office_schedule(
+                &OfficeScheduleInput {
+                    schedule_id: None,
+                    room_id: custom.id.clone(),
+                    name: "주간 리서치".into(),
+                    prompt: "트렌드 정리".into(),
+                    representative_skill: None,
+                    cron_expr: "0 9 * * 1".into(),
+                    enabled: true,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(sched.enabled);
+
+        // Deleting nonexistent room returns Ok(false).
+        assert!(!store.delete_office_room("nonexistent-room").unwrap());
+
+        // Deleting default room is rejected with clear error.
+        assert!(store.delete_office_room("blog-room").is_err());
+
+        // Deleting custom room succeeds, re-homes its task to default fallback room, and disables its schedule.
+        assert!(store.delete_office_room(&custom.id).unwrap());
+        assert!(store.get_office_room(&custom.id).unwrap().is_none());
+
+        let rehomed_task = store.get_office_task(&task.id).unwrap().unwrap();
+        assert_eq!(rehomed_task.room_id, "blog-room");
+
+        let rehomed_sched = store.get_office_schedule(&sched.id).unwrap().unwrap();
+        assert_eq!(rehomed_sched.room_id, "blog-room");
+        assert!(!rehomed_sched.enabled);
+        assert!(rehomed_sched.next_run_at.is_none());
+    }
+
+    #[test]
+    fn manual_subtasks_add_toggle_undo_delete_and_workflow_upsert_sync() {
+        let store = Store::open_in_memory().unwrap();
+        store.ensure_default_office_rooms(&[]).unwrap();
+
+        let wf_id = Uuid::now_v7();
+        let sess_id = Uuid::now_v7();
+        let created = store
+            .upsert_workflow_office_task(&WorkflowTaskUpsert {
+                workflow_id: wf_id,
+                room_id: "blog-room".into(),
+                title: "성수동 카페 포스팅".into(),
+                status: OfficeTaskStatus::InProgress,
+                session_id: Some(sess_id),
+                summary: "초안 작성 중".into(),
+                artifact_ids: vec!["draft-1.md".into()],
+            })
+            .unwrap();
+        assert_eq!(created.status, OfficeTaskStatus::InProgress);
+        assert_eq!(created.artifact_ids, vec!["draft-1.md"]);
+
+        // Add manual checklist subtasks.
+        let s1 = store.add_office_subtask(&created.id, "사진 보정 확인", "owner").unwrap();
+        let s2 = store.add_office_subtask(&created.id, "네이버 태그 검수", "blog-evaluator").unwrap();
+        assert!(!s1.done);
+        assert!(!s2.done);
+
+        // Toggle done -> true, then undo -> false.
+        let checked = store.toggle_office_subtask(&created.id, &s1.id, true).unwrap().unwrap();
+        assert!(checked.done);
+        let undone = store.toggle_office_subtask(&created.id, &s1.id, false).unwrap().unwrap();
+        assert!(!undone.done);
+
+        // Mismatched task_id returns None / false (isolation).
+        assert!(store.toggle_office_subtask("wrong-task", &s1.id, true).unwrap().is_none());
+        assert!(!store.delete_office_subtask("wrong-task", &s2.id).unwrap());
+
+        // Delete s2.
+        assert!(store.delete_office_subtask(&created.id, &s2.id).unwrap());
+
+        // Upserting the same workflow_id updates status/summary, merges artifacts, and preserves remaining subtasks!
+        let synced = store
+            .upsert_workflow_office_task(&WorkflowTaskUpsert {
+                workflow_id: wf_id,
+                room_id: "blog-room".into(),
+                title: "성수동 카페 포스팅".into(),
+                status: OfficeTaskStatus::AwaitingReview,
+                session_id: None,
+                summary: "검수 대기".into(),
+                artifact_ids: vec!["draft-1.md".into(), "preview.png".into()],
+            })
+            .unwrap();
+        assert_eq!(synced.id, created.id);
+        assert_eq!(synced.session_id, Some(sess_id));
+        assert_eq!(synced.status, OfficeTaskStatus::AwaitingReview);
+        assert_eq!(synced.artifact_ids, vec!["draft-1.md", "preview.png"]);
+        assert_eq!(synced.subtasks.len(), 1);
+        assert_eq!(synced.subtasks[0].id, s1.id);
+
+        // Attach extra artifact + update status directly.
+        let attached = store
+            .attach_office_task_artifacts(&created.id, &["preview.png".into(), "meta.json".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(attached.artifact_ids, vec!["draft-1.md", "preview.png", "meta.json"]);
+
+        let done_task = store.update_office_task_status(&created.id, OfficeTaskStatus::Done, None).unwrap().unwrap();
+        assert_eq!(done_task.status, OfficeTaskStatus::Done);
+        assert_eq!(done_task.summary, "검수 대기");
+    }
+
+    #[test]
+    fn feed_orders_newest_first_and_caps_at_max_items() {
+        let store = Store::open_in_memory().unwrap();
+        store.ensure_default_office_rooms(&[]).unwrap();
+
+        let base = Utc.with_ymd_and_hms(2026, 12, 5, 10, 0, 0).unwrap();
+        for i in 0..(OFFICE_FEED_MAX_ITEMS + 15) {
+            let at = base + chrono::Duration::seconds(i as i64);
+            // Passing empty room_name verifies automatic resolution from office_rooms.
+            store.append_office_feed_at("blog-room", "", "blog-writer", &format!("event #{i}"), "INFO", at).unwrap();
+        }
+
+        let snap = store.office_snapshot(&HashMap::new()).unwrap();
+        assert_eq!(snap.feed.len(), OFFICE_FEED_MAX_ITEMS);
+        assert_eq!(snap.feed[0].message, format!("event #{}", OFFICE_FEED_MAX_ITEMS + 14));
+        assert_eq!(snap.feed[0].room_name, "블로그실");
+        assert_eq!(snap.feed[0].level, "info");
+        assert_eq!(snap.feed[OFFICE_FEED_MAX_ITEMS - 1].message, "event #15");
+    }
+
+    #[test]
+    fn schedules_validate_cron_filter_due_jobs_and_advance_after_run() {
+        let store = Store::open_in_memory().unwrap();
+        store.ensure_default_office_rooms(&[]).unwrap();
+
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 5, 8, 30, 0).unwrap();
+
+        // Invalid cron expressions must be rejected via pao_core::validate_cron_expr.
+        for bad_cron in ["not a cron", "* * *", "60 9 * * *", "0 9 31 2 *"] {
+            let err = store.save_office_schedule(
+                &OfficeScheduleInput {
+                    schedule_id: None,
+                    room_id: "blog-room".into(),
+                    name: "잘못된 스케줄".into(),
+                    prompt: "글 작성".into(),
+                    representative_skill: Some("blog-pm".into()),
+                    cron_expr: bad_cron.into(),
+                    enabled: true,
+                },
+                t0,
+            );
+            assert!(err.is_err(), "expected invalid cron `{bad_cron}` to fail");
+        }
+
+        // Enabled schedule: daily at 09:00 UTC -> next run is 2026-12-05T09:00:00Z.
+        let enabled = store
+            .save_office_schedule(
+                &OfficeScheduleInput {
+                    schedule_id: None,
+                    room_id: "blog-room".into(),
+                    name: "아침 블로그 초안".into(),
+                    prompt: "오늘의 AI 뉴스 정리".into(),
+                    representative_skill: Some("blog-pm".into()),
+                    cron_expr: "0 9 * * *".into(),
+                    enabled: true,
+                },
+                t0,
+            )
+            .unwrap();
+        let expected_first = Utc.with_ymd_and_hms(2026, 12, 5, 9, 0, 0).unwrap();
+        assert_eq!(enabled.next_run_at, Some(expected_first));
+
+        // Disabled schedule: never due (`idle_llm_calls = 0`).
+        let disabled = store
+            .save_office_schedule(
+                &OfficeScheduleInput {
+                    schedule_id: None,
+                    room_id: "browser-room".into(),
+                    name: "비활성 작업".into(),
+                    prompt: "체크".into(),
+                    representative_skill: None,
+                    cron_expr: "* * * * *".into(),
+                    enabled: false,
+                },
+                t0,
+            )
+            .unwrap();
+        assert!(disabled.next_run_at.is_none());
+
+        // Before 09:00 -> no due schedules.
+        let before = Utc.with_ymd_and_hms(2026, 12, 5, 8, 59, 59).unwrap();
+        assert!(store.due_office_schedules(before).unwrap().is_empty());
+
+        // At 09:00 -> exactly the enabled schedule is due.
+        let due = store.due_office_schedules(expected_first).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, enabled.id);
+
+        // Mark ran at 09:00 -> advances next_run_at to next day 09:00.
+        store.mark_office_schedule_ran(&enabled.id, expected_first, "ok", Some("task-123")).unwrap();
+        assert!(store.due_office_schedules(expected_first).unwrap().is_empty());
+
+        let reloaded = store.get_office_schedule(&enabled.id).unwrap().unwrap();
+        assert_eq!(reloaded.last_run_at, Some(expected_first));
+        assert_eq!(reloaded.last_status.as_deref(), Some("ok"));
+        assert_eq!(reloaded.last_task_id.as_deref(), Some("task-123"));
+        assert_eq!(reloaded.next_run_at, Some(Utc.with_ymd_and_hms(2026, 12, 6, 9, 0, 0).unwrap()));
+
+        // Delete schedule.
+        assert!(store.delete_office_schedule(&enabled.id).unwrap());
+        assert!(!store.delete_office_schedule(&enabled.id).unwrap());
+    }
+
+    #[test]
+    fn snapshot_projects_counts_and_live_room_overlays() {
+        let store = Store::open_in_memory().unwrap();
+        store.ensure_default_office_rooms(&[]).unwrap();
+
+        let t1 = store.create_office_task("blog-room", "포스팅 1", "초안 완료", None, None).unwrap();
+        let _t2 = store.create_office_task("blog-room", "포스팅 2", "작성 중", None, None).unwrap();
+        let t3 = store.create_office_task("review-room", "이미지 검수", "확인 필요", None, None).unwrap();
+        store.update_office_task_status(&t1.id, OfficeTaskStatus::AwaitingReview, None).unwrap();
+        store.update_office_task_status(&t3.id, OfficeTaskStatus::AwaitingReview, None).unwrap();
+
+        let mut overlays = HashMap::new();
+        overlays.insert("blog-room".to_string(), (OfficeRoomStatus::Working, "블로그 초안 다듬는 중".to_string()));
+
+        let snap = store.office_snapshot(&overlays).unwrap();
+        assert_eq!(snap.total_pending_review, 2);
+
+        let blog = snap.rooms.iter().find(|r| r.id == "blog-room").unwrap();
+        assert_eq!(blog.pending_review_count, 1);
+        assert_eq!(blog.active_task_count, 1);
+        assert_eq!(blog.status, OfficeRoomStatus::Working);
+        assert_eq!(blog.status_bubble, "블로그 초안 다듬는 중");
+
+        let browser = snap.rooms.iter().find(|r| r.id == "browser-room").unwrap();
+        assert_eq!(browser.pending_review_count, 0);
+        assert_eq!(browser.active_task_count, 0);
+        assert_eq!(browser.status, OfficeRoomStatus::Idle);
+        assert!(browser.status_bubble.is_empty());
+
+        let review = snap.rooms.iter().find(|r| r.id == "review-room").unwrap();
+        assert_eq!(review.pending_review_count, 1);
+        assert_eq!(review.status, OfficeRoomStatus::AwaitingReview);
+    }
+
+    #[test]
+    fn blog_drafts_enforce_strict_author_isolation() {
+        let store = Store::open_in_memory().unwrap();
+
+        let owner_draft = store
+            .save_blog_draft(&BlogDraftInput {
+                id: Some("draft-shared-id".into()),
+                author_id: "owner".into(),
+                channel: "naver-blog".into(),
+                title: "오너 초안".into(),
+                body: "오너 비밀 메모".into(),
+                tags: vec!["일상".into(), "카페".into(), "일상".into()],
+                status: "draft".into(),
+            })
+            .unwrap();
+        assert_eq!(owner_draft.tags, vec!["일상", "카페"]);
+
+        let guest_draft = store
+            .save_blog_draft(&BlogDraftInput {
+                id: None,
+                author_id: "friend-a".into(),
+                channel: "tistory-blog".into(),
+                title: "지인 초안".into(),
+                body: "지인 글".into(),
+                tags: vec!["여행".into()],
+                status: "ready".into(),
+            })
+            .unwrap();
+
+        // Owner sees only owner's draft; Guest sees only guest's draft.
+        assert_eq!(store.list_blog_drafts("owner").unwrap().len(), 1);
+        assert_eq!(store.list_blog_drafts("owner").unwrap()[0].id, owner_draft.id);
+        assert_eq!(store.list_blog_drafts("friend-a").unwrap().len(), 1);
+        assert_eq!(store.list_blog_drafts("friend-a").unwrap()[0].id, guest_draft.id);
+
+        // Cross-author read MUST return None.
+        assert!(store.read_blog_draft(&owner_draft.id, "friend-a").unwrap().is_none());
+        assert!(store.read_blog_draft(&guest_draft.id, "owner").unwrap().is_none());
+
+        // Cross-author overwrite by guessing draft ID MUST fail closed.
+        let hijack = store.save_blog_draft(&BlogDraftInput {
+            id: Some(owner_draft.id.clone()),
+            author_id: "friend-a".into(),
+            channel: "naver-blog".into(),
+            title: "덮어쓰기 시도".into(),
+            body: "pwned".into(),
+            tags: vec![],
+            status: "draft".into(),
+        });
+        assert!(hijack.is_err());
+
+        // Owner's own update succeeds and preserves created_at.
+        let updated = store
+            .save_blog_draft(&BlogDraftInput {
+                id: Some(owner_draft.id.clone()),
+                author_id: "owner".into(),
+                channel: "naver-blog".into(),
+                title: "오너 초안 v2".into(),
+                body: "수정 완료".into(),
+                tags: vec!["카페".into()],
+                status: "ready".into(),
+            })
+            .unwrap();
+        assert_eq!(updated.created_at, owner_draft.created_at);
+        assert_eq!(updated.title, "오너 초안 v2");
+        assert_eq!(updated.status, "ready");
+    }
+}
