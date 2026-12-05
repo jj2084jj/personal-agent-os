@@ -306,30 +306,62 @@ pub fn auto_assign_session_mode(input: &str) -> SessionMode {
 
 /// Derives a concise sidebar session title from the user's first prompt (`UX-08`).
 ///
-/// Collapses whitespace, strips repeated leading markdown prefix tokens (`#`, `-`, `*`, `>`),
-/// returns `None` when nothing meaningful remains, and truncates cleanly at 32 Unicode scalar
-/// characters with `'…'`.
+/// Streams characters in O(1) memory, skipping control characters, collapsing whitespace to single
+/// spaces, stripping repeated leading markdown prefix tokens (`#`, `-`, `*`, `>`), stopping after 33
+/// Unicode scalar characters, returning `None` when nothing meaningful remains, and truncating >32
+/// characters cleanly to 31 chars + `'…'`.
 pub fn auto_session_title_from_prompt(prompt: &str) -> Option<String> {
-    let collapsed = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut cleaned = collapsed.as_str();
-    loop {
-        let next = cleaned.trim_start_matches(['#', '-', '*', '>']).trim_start();
-        if next.len() == cleaned.len() {
+    const MAX_CHARS: usize = 32;
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    let mut started = false;
+    let mut pending_space = false;
+    let mut overflow = false;
+
+    for c in prompt.chars() {
+        if c.is_whitespace() {
+            if started {
+                pending_space = true;
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        if !started {
+            if matches!(c, '#' | '-' | '*' | '>') {
+                continue;
+            }
+            started = true;
+        }
+        if pending_space {
+            pending_space = false;
+            if char_count == MAX_CHARS {
+                overflow = true;
+                break;
+            }
+            out.push(' ');
+            char_count += 1;
+        }
+        if char_count == MAX_CHARS {
+            overflow = true;
             break;
         }
-        cleaned = next;
+        out.push(c);
+        char_count += 1;
     }
-    let cleaned = cleaned.trim();
-    if cleaned.is_empty() {
+
+    if out.is_empty() {
         return None;
     }
-    if cleaned.chars().count() > 32 {
-        let prefix: String = cleaned.chars().take(31).collect();
-        let mut out = prefix.trim_end().to_string();
-        out.push('…');
-        Some(out)
+    if overflow {
+        let mut prefix: String = out.chars().take(MAX_CHARS - 1).collect();
+        let trimmed_len = prefix.trim_end().len();
+        prefix.truncate(trimmed_len);
+        prefix.push('…');
+        Some(prefix)
     } else {
-        Some(cleaned.to_string())
+        Some(out)
     }
 }
 
@@ -1602,7 +1634,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 cron_expr,
                 enabled,
             } => {
-                self.require_office_manage()?;
+                self.require_owner()?;
                 let id = self.send_cmd(Command::SaveOfficeSchedule {
                     schedule_id,
                     room_id,
@@ -1615,12 +1647,12 @@ impl<T: CommandTransport> AppFacade<T> {
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::DeleteOfficeSchedule { schedule_id } => {
-                self.require_office_manage()?;
+                self.require_owner()?;
                 let id = self.send_cmd(Command::DeleteOfficeSchedule { schedule_id })?;
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::RunOfficeScheduleNow { schedule_id } => {
-                self.require_office_manage()?;
+                self.require_owner()?;
                 let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id })?;
                 Ok(DispatchAck::CommandSent(id))
             }
@@ -4093,7 +4125,7 @@ mod tests {
         };
         app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
             query_id: Uuid::nil(),
-            result: QueryResult::OfficeState { snapshot: office_snap },
+            result: QueryResult::OfficeState { snapshot: office_snap.clone() },
         }));
         assert_eq!(
             app.dispatch(AppIntent::SelectOfficeRoom(Some("room-blog".into()))),
@@ -4118,6 +4150,27 @@ mod tests {
         assert_eq!(app.transport.as_ref().unwrap().queries.borrow().len(), queries_before_revoke);
         assert_eq!(app.dispatch(AppIntent::RefreshOffice), Ok(DispatchAck::NoOp));
 
+        // In-flight OfficeState query result & OfficeStateUpdated event arriving AFTER revocation MUST be ignored (F-04).
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::OfficeState { snapshot: office_snap.clone() },
+        }));
+        assert_eq!(
+            app.office(),
+            &OfficeSnapshotWire::default(),
+            "in-flight QueryResult::OfficeState after revocation must not repopulate office"
+        );
+        app.on_event(&host_ev(0, Uuid::nil(), None, EventBody::OfficeStateUpdated { snapshot: office_snap }));
+        assert_eq!(
+            app.office(),
+            &OfficeSnapshotWire::default(),
+            "in-flight EventBody::OfficeStateUpdated after revocation must not repopulate office"
+        );
+        assert!(
+            !app.state.audit.iter().any(|ev| matches!(ev.body, EventBody::OfficeStateUpdated { .. })),
+            "OfficeStateUpdated must never be stored in client audit log"
+        );
+
         // Live upgrade -> ReadOnly triggers RefreshOffice automatically.
         app.on_event(&host_ev(
             0,
@@ -4132,7 +4185,8 @@ mod tests {
             Some(Query::OfficeState)
         );
 
-        // Live upgrade -> Manage triggers RefreshOffice AND allows Office mutations while still blocking SetDeviceOfficeAccess.
+        // Live upgrade -> Manage triggers RefreshOffice AND allows Office room/task/subtask mutations,
+        // while keeping Office Schedules & SetDeviceOfficeAccess strictly Owner-only (F-01).
         let queries_before_manage = app.transport.as_ref().unwrap().queries.borrow().len();
         app.on_event(&host_ev(
             0,
@@ -4154,6 +4208,42 @@ mod tests {
             }),
             Ok(DispatchAck::CommandSent(_))
         ));
+        assert!(matches!(
+            app.dispatch(AppIntent::CreateOfficeTask {
+                room_id: "blog-room".into(),
+                title: "모바일 태스크".into(),
+                summary: "관리 허용".into(),
+            }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert!(matches!(
+            app.dispatch(AppIntent::AddOfficeSubtask {
+                task_id: "task-1".into(),
+                title: "모바일 체크".into(),
+                assignee: "device".into(),
+            }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert_eq!(
+            app.dispatch(AppIntent::SaveOfficeSchedule {
+                schedule_id: None,
+                room_id: "blog-room".into(),
+                name: "권한 상승 시도".into(),
+                prompt: "owner-only".into(),
+                representative_skill: Some("naver-blog".into()),
+                cron_expr: "0 9 * * 1".into(),
+                enabled: true,
+            }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
+        assert_eq!(
+            app.dispatch(AppIntent::DeleteOfficeSchedule { schedule_id: "sched-1".into() }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
+        assert_eq!(
+            app.dispatch(AppIntent::RunOfficeScheduleNow { schedule_id: "sched-1".into() }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
         assert_eq!(
             app.dispatch(AppIntent::SetDeviceOfficeAccess { id: "dev-2".into(), access: OfficeAccessLevel::Off }),
             Err(FacadeError::OwnerOnlyForbidden)
@@ -4210,6 +4300,17 @@ mod tests {
         let long_korean = "가".repeat(33);
         let expected_32 = format!("{}…", "가".repeat(31));
         assert_eq!(auto_session_title_from_prompt(&long_korean), Some(expected_32));
+
+        // Control characters must be stripped cleanly (`F-06`).
+        assert_eq!(auto_session_title_from_prompt("\0\x1b"), None);
+        assert_eq!(
+            auto_session_title_from_prompt("\0\x1b ## \x07성수동\0 카페\t\n후기\x1b "),
+            Some("성수동 카페 후기".into())
+        );
+
+        // Huge prompt must terminate early in O(1) memory and truncate to 31 chars + '…' (`F-06`).
+        let huge = format!("## {}", "x".repeat(500_000));
+        assert_eq!(auto_session_title_from_prompt(&huge), Some(format!("{}…", "x".repeat(31))));
 
         // Space at the 31st character must be trimmed before appending '…'.
         let space_at_31 = format!("{} extra", "a".repeat(30));

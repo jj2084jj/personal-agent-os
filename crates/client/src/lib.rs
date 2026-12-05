@@ -505,15 +505,18 @@ impl State {
             ClientEvent::Host(HostMsg::Welcome { is_owner, office_access, .. }) => {
                 self.is_owner = *is_owner;
                 self.office_access = if *is_owner { OfficeAccessLevel::Manage } else { *office_access };
-                if !self.office_access.can_read() {
+                if !self.is_owner && !self.office_access.can_read() {
                     self.office = OfficeSnapshotWire::default();
+                    self.audit.retain(|ev| !matches!(ev.body, EventBody::OfficeStateUpdated { .. }));
                 }
             }
             ClientEvent::Host(HostMsg::Event(e)) => {
-                if self.audit.len() == AUDIT_KEEP {
-                    self.audit.pop_front();
+                if !matches!(e.body, EventBody::OfficeStateUpdated { .. }) {
+                    if self.audit.len() == AUDIT_KEEP {
+                        self.audit.pop_front();
+                    }
+                    self.audit.push_back(e.clone());
                 }
-                self.audit.push_back(e.clone());
                 self.apply_event(e)
             }
             ClientEvent::Host(HostMsg::QueryResult { result, .. }) => {
@@ -537,7 +540,9 @@ impl State {
                         self.admin.uncertain_publishes = Some(publishes.clone());
                     }
                     QueryResult::OfficeState { snapshot } => {
-                        self.office = snapshot.clone();
+                        if self.is_owner || self.office_access.can_read() {
+                            self.office = snapshot.clone();
+                        }
                     }
                     QueryResult::Done => {}
                     QueryResult::Error { message } => {
@@ -560,13 +565,16 @@ impl State {
     fn apply_event(&mut self, e: &Event) {
         match &e.body {
             EventBody::OfficeStateUpdated { snapshot } => {
-                self.office = snapshot.clone();
+                if self.is_owner || self.office_access.can_read() {
+                    self.office = snapshot.clone();
+                }
                 return;
             }
             EventBody::DeviceOfficeAccessChanged { access, .. } => {
                 self.office_access = if self.is_owner { OfficeAccessLevel::Manage } else { *access };
-                if !self.office_access.can_read() {
+                if !self.is_owner && !self.office_access.can_read() {
                     self.office = OfficeSnapshotWire::default();
+                    self.audit.retain(|ev| !matches!(ev.body, EventBody::OfficeStateUpdated { .. }));
                 }
                 return;
             }
@@ -1474,26 +1482,37 @@ mod artifact_tests {
         assert_eq!(meta.summary.as_deref(), Some("본문 1,200자 작성 완료"));
         assert_eq!(meta.artifact_ids, vec!["draft.md".to_string()]);
 
+        // While office_access == Off (non-owner), OfficeState query/events MUST be ignored (F-04).
         let snap = OfficeSnapshotWire { total_pending_review: 2, ..Default::default() };
         st.apply(&ClientEvent::Host(HostMsg::QueryResult {
             query_id: Uuid::nil(),
             result: QueryResult::OfficeState { snapshot: snap.clone() },
         }));
-        assert_eq!(st.office.total_pending_review, 2);
+        assert_eq!(st.office.total_pending_review, 0);
 
         let updated = OfficeSnapshotWire { total_pending_review: 4, ..Default::default() };
-        st.apply(&ev(6, Uuid::nil(), EventBody::OfficeStateUpdated { snapshot: updated }));
-        assert_eq!(st.office.total_pending_review, 4);
+        st.apply(&ev(6, Uuid::nil(), EventBody::OfficeStateUpdated { snapshot: updated.clone() }));
+        assert_eq!(st.office.total_pending_review, 0);
 
-        // Live seq == 0 DeviceOfficeAccessChanged updates access and wipes cached office state when revoked to Off.
+        // Live seq == 0 DeviceOfficeAccessChanged grants ReadOnly, enabling OfficeState projection without audit bloat.
         st.apply(&ev(
             0,
             Uuid::nil(),
             EventBody::DeviceOfficeAccessChanged { device_id: "dev-1".into(), access: OfficeAccessLevel::ReadOnly },
         ));
         assert_eq!(st.office_access, OfficeAccessLevel::ReadOnly);
-        assert_eq!(st.office.total_pending_review, 4);
 
+        st.apply(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::OfficeState { snapshot: snap },
+        }));
+        assert_eq!(st.office.total_pending_review, 2);
+
+        st.apply(&ev(0, Uuid::nil(), EventBody::OfficeStateUpdated { snapshot: updated }));
+        assert_eq!(st.office.total_pending_review, 4);
+        assert!(!st.audit.iter().any(|e| matches!(e.body, EventBody::OfficeStateUpdated { .. })));
+
+        // Revoking to Off wipes cached office state immediately.
         st.apply(&ev(
             0,
             Uuid::nil(),

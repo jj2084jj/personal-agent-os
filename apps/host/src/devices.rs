@@ -6,6 +6,12 @@ use pao_protocol::OfficeAccessLevel;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+
+fn devices_lock() -> &'static Mutex<()> {
+    static DEVICES_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    DEVICES_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Device {
@@ -34,6 +40,7 @@ pub fn list(dir: &Path) -> Result<Vec<Device>, String> {
 }
 
 pub fn revoke(dir: &Path, id: &str) -> Result<bool, String> {
+    let _guard = devices_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut all = list(dir)?;
     let before = all.len();
     all.retain(|d| d.id != id);
@@ -61,6 +68,7 @@ pub fn set_office_access(dir: &Path, device_id: &str, access: OfficeAccessLevel)
     if id.is_empty() {
         return Err("no such device".into());
     }
+    let _guard = devices_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut all = list(dir)?;
     let Some(device) = all.iter_mut().find(|d| d.id == id) else {
         return Err("no such device".into());
@@ -97,6 +105,7 @@ fn consume_code(dir: &Path, code: &str) -> Result<bool, String> {
 
 /// Known device → ok. Unknown device with a valid one-time code → paired now.
 pub fn authorize(dir: &Path, public: &[u8], hello: &DeviceHello) -> Result<Device, String> {
+    let _guard = devices_lock().lock().unwrap_or_else(|e| e.into_inner());
     let hex_pub = hex::encode(public);
     let mut all = list(dir)?;
     if let Some(d) = all.iter().find(|d| d.public == hex_pub) {

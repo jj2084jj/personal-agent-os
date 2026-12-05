@@ -15,6 +15,11 @@ use std::time::SystemTime;
 /// Maximum number of recent AI Office activity feed entries retained in SQLite and snapshots.
 pub const OFFICE_FEED_MAX_ITEMS: usize = 200;
 
+const MAX_OFFICE_TITLE_CHARS: usize = 160;
+const MAX_OFFICE_DESC_CHARS: usize = 2000;
+const MAX_OFFICE_PROMPT_CHARS: usize = 8000;
+const MAX_OFFICE_ROOM_SKILLS: usize = 32;
+
 const DEFAULT_ROOMS: &[(&str, &str, &str, &str)] = &[
     ("blog-room", "블로그실", "블로그 기획·초안 작성·채널 편집을 담당하는 공간", "blog"),
     ("browser-room", "브라우저실", "웹 탐색·자료 수집·브라우저 자동화를 담당하는 공간", "browser"),
@@ -142,10 +147,20 @@ fn merge_unique_strings(existing: Vec<String>, incoming: &[String]) -> Vec<Strin
 
 fn validate_entity_id(id: &str, label: &str) -> Result<String> {
     let trimmed = id.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
         return Err(invalid_input(format!("invalid {label} `{id}`")));
     }
     Ok(trimmed.to_string())
+}
+
+fn validate_max_chars(value: &str, max: usize, label: &str) -> Result<()> {
+    if value.chars().count() > max {
+        return Err(invalid_input(format!("{label} exceeds maximum length of {max} characters")));
+    }
+    Ok(())
 }
 
 fn room_exists(conn: &Connection, room_id: &str) -> Result<bool> {
@@ -395,12 +410,22 @@ impl Store {
         if name.is_empty() {
             return Err(invalid_input("office room name must not be empty"));
         }
+        validate_max_chars(name, MAX_OFFICE_TITLE_CHARS, "office room name")?;
         let description = description.trim();
+        validate_max_chars(description, MAX_OFFICE_DESC_CHARS, "office room description")?;
         let avatar_key = {
             let trimmed = avatar_key.trim();
-            if trimmed.is_empty() { "office" } else { trimmed }
+            if trimmed.is_empty() { "office".to_string() } else { validate_entity_id(trimmed, "avatar_key")? }
         };
         let normalized_skills = dedup_trimmed(skill_ids);
+        if normalized_skills.len() > MAX_OFFICE_ROOM_SKILLS {
+            return Err(invalid_input(format!("office room skill_ids exceeds maximum of {MAX_OFFICE_ROOM_SKILLS}")));
+        }
+        for skill in &normalized_skills {
+            if !pao_core::is_valid_slug(skill, 64) {
+                return Err(invalid_input(format!("invalid office room skill_id `{skill}`")));
+            }
+        }
         let skill_ids_json = serde_json::to_string(&normalized_skills).expect("Vec<String> always serializes");
 
         let id = match room_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -509,6 +534,9 @@ impl Store {
         if title.is_empty() {
             return Err(invalid_input("office task title must not be empty"));
         }
+        validate_max_chars(title, MAX_OFFICE_TITLE_CHARS, "office task title")?;
+        let summary = summary.trim();
+        validate_max_chars(summary, MAX_OFFICE_DESC_CHARS, "office task summary")?;
 
         let tx = self.conn.unchecked_transaction()?;
         if !room_exists(&tx, room_id)? {
@@ -647,10 +675,14 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         let now = format_utc(now_utc());
         let updated = match summary {
-            Some(text) => tx.execute(
-                "UPDATE office_tasks SET status = ?1, summary = ?2, updated_at = ?3 WHERE id = ?4",
-                params![task_status_as_str(status), text.trim(), &now, task_id],
-            )?,
+            Some(text) => {
+                let text = text.trim();
+                validate_max_chars(text, MAX_OFFICE_DESC_CHARS, "office task summary")?;
+                tx.execute(
+                    "UPDATE office_tasks SET status = ?1, summary = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![task_status_as_str(status), text, &now, task_id],
+                )?
+            }
             None => tx.execute(
                 "UPDATE office_tasks SET status = ?1, updated_at = ?2 WHERE id = ?3",
                 params![task_status_as_str(status), &now, task_id],
@@ -696,7 +728,9 @@ impl Store {
         if title.is_empty() {
             return Err(invalid_input("office subtask title must not be empty"));
         }
+        validate_max_chars(title, MAX_OFFICE_TITLE_CHARS, "office subtask title")?;
         let assignee = assignee.trim();
+        validate_max_chars(assignee, MAX_OFFICE_TITLE_CHARS, "office subtask assignee")?;
 
         let tx = self.conn.unchecked_transaction()?;
         let task_exists: Option<i64> =
@@ -863,9 +897,11 @@ impl Store {
         if name.is_empty() {
             return Err(invalid_input("office schedule name must not be empty"));
         }
+        validate_max_chars(name, MAX_OFFICE_TITLE_CHARS, "office schedule name")?;
         if prompt.is_empty() {
             return Err(invalid_input("office schedule prompt must not be empty"));
         }
+        validate_max_chars(prompt, MAX_OFFICE_PROMPT_CHARS, "office schedule prompt")?;
         pao_core::validate_cron_expr(cron_expr)
             .map_err(|err| invalid_input(format!("invalid cron expression `{cron_expr}`: {err}")))?;
 
@@ -876,6 +912,11 @@ impl Store {
         };
         let representative_skill =
             input.representative_skill.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(ref skill) = representative_skill
+            && !pao_core::is_valid_slug(skill, 64)
+        {
+            return Err(invalid_input(format!("invalid representative_skill `{skill}`")));
+        }
 
         let id = match input.schedule_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(explicit) => validate_entity_id(explicit, "schedule_id")?,
@@ -1736,5 +1777,102 @@ mod tests {
         assert_eq!(updated.created_at, owner_draft.created_at);
         assert_eq!(updated.title, "오너 초안 v2");
         assert_eq!(updated.status, "ready");
+    }
+
+    #[test]
+    fn entity_id_validation_and_office_text_bounds_fail_closed() {
+        let store = Store::open_in_memory().unwrap();
+        store.ensure_default_office_rooms(&[]).unwrap();
+
+        // Strict validate_entity_id: reject '/', ':', spaces, control chars, >64 chars.
+        for bad_id in ["../escape", "room/a", "room:a", "room a", "room\x07", &"a".repeat(65)] {
+            assert!(
+                store.save_office_room(Some(bad_id), "방", "설명", "office", &[]).is_err(),
+                "bad room_id `{bad_id}` must be rejected"
+            );
+        }
+
+        // Room text & skill bounds.
+        assert!(store.save_office_room(None, &"가".repeat(161), "ok", "office", &[]).is_err());
+        assert!(store.save_office_room(None, "ok", &"가".repeat(2001), "office", &[]).is_err());
+        assert!(store.save_office_room(None, "ok", "ok", "bad/avatar", &[]).is_err());
+        let too_many_skills: Vec<String> = (0..33).map(|i| format!("skill-{i}")).collect();
+        assert!(store.save_office_room(None, "ok", "ok", "office", &too_many_skills).is_err());
+        assert!(store.save_office_room(None, "ok", "ok", "office", &["Bad/Skill".into()]).is_err());
+
+        // Task & subtask bounds.
+        assert!(store.create_office_task("blog-room", &"가".repeat(161), "ok", None, None).is_err());
+        assert!(store.create_office_task("blog-room", "ok", &"가".repeat(2001), None, None).is_err());
+        let task = store.create_office_task("blog-room", "정상 태스크", "요약", None, None).unwrap();
+        assert!(store.update_office_task_status(&task.id, OfficeTaskStatus::Done, Some(&"가".repeat(2001))).is_err());
+        assert!(store.add_office_subtask(&task.id, &"가".repeat(161), "owner").is_err());
+        assert!(store.add_office_subtask(&task.id, "ok", &"가".repeat(161)).is_err());
+
+        // Schedule bounds.
+        let now = Utc.with_ymd_and_hms(2026, 12, 5, 9, 0, 0).unwrap();
+        assert!(
+            store
+                .save_office_schedule(
+                    &OfficeScheduleInput {
+                        schedule_id: Some("bad:id".into()),
+                        room_id: "blog-room".into(),
+                        name: "ok".into(),
+                        prompt: "ok".into(),
+                        representative_skill: None,
+                        cron_expr: "0 9 * * *".into(),
+                        enabled: true,
+                    },
+                    now,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .save_office_schedule(
+                    &OfficeScheduleInput {
+                        schedule_id: None,
+                        room_id: "blog-room".into(),
+                        name: "가".repeat(161),
+                        prompt: "ok".into(),
+                        representative_skill: None,
+                        cron_expr: "0 9 * * *".into(),
+                        enabled: true,
+                    },
+                    now,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .save_office_schedule(
+                    &OfficeScheduleInput {
+                        schedule_id: None,
+                        room_id: "blog-room".into(),
+                        name: "ok".into(),
+                        prompt: "가".repeat(8001),
+                        representative_skill: None,
+                        cron_expr: "0 9 * * *".into(),
+                        enabled: true,
+                    },
+                    now,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .save_office_schedule(
+                    &OfficeScheduleInput {
+                        schedule_id: None,
+                        room_id: "blog-room".into(),
+                        name: "ok".into(),
+                        prompt: "ok".into(),
+                        representative_skill: Some("Invalid Skill!".into()),
+                        cron_expr: "0 9 * * *".into(),
+                        enabled: true,
+                    },
+                    now,
+                )
+                .is_err()
+        );
     }
 }

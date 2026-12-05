@@ -915,11 +915,6 @@ impl ChatApp {
             }
         }
         self.facade.on_event(&ev);
-        if let ClientEvent::Host(HostMsg::Welcome { is_owner, office_access, .. }) = &ev
-            && (*is_owner || office_access.can_read())
-        {
-            let _ = self.facade.dispatch(AppIntent::RefreshOffice);
-        }
         let offset = self.scroll.offset();
         let max_offset = self.scroll.max_offset();
         if max_offset.y > px(0.) && (max_offset.y + offset.y) > px(24.) {
@@ -8415,7 +8410,7 @@ mod tests {
         let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
         let office_src = include_str!("office.rs");
 
-        // 1. Aside navigation exposes AI Office with LucideIcon::Building2 and all 7 primary menus (`UX-03@2`).
+        // 1. Aside navigation exposes AI Office with LucideIcon::Building2 and all 7 primary menus (`UX-03@3`).
         let aside_idx = lib_src.find("fn aside_nav(").expect("missing aside_nav");
         let render_idx = lib_src[aside_idx..].find("impl Render for ChatApp").expect("missing Render impl");
         let aside_src = &lib_src[aside_idx..aside_idx + render_idx];
@@ -8529,7 +8524,6 @@ mod tests {
             "OfficeAccessLevel::Off",
             "OfficeAccessLevel::ReadOnly",
             "OfficeAccessLevel::Manage",
-            "office_access.can_read()",
             "\"AI 사무실 권한\"",
         ] {
             assert!(lib_src.contains(token), "lib.rs missing ORCH-15 device office access token `{token}`");
@@ -8539,13 +8533,15 @@ mod tests {
             "snap.office_access.can_read()",
             "snap.office_access.can_manage()",
             "이 기기에는 AI 사무실 접근 권한이 차단되어 있습니다. Mac의 AI 관리 → 기기에서 이 기기의 권한(읽기 전용 또는 관리 허용)을 켜면 바로 열립니다.",
-            "읽기 전용 권한으로 AI 사무실을 보고 있습니다. 방·업무·정기 업무 편집은 Mac의 AI 관리 → 기기에서 '관리 허용'으로 바꾸면 사용할 수 있습니다.",
+            "읽기 전용 권한으로 AI 사무실을 보고 있습니다. 방·업무 편집은 Mac의 AI 관리 → 기기에서 '관리 허용'으로 바꾸면 사용할 수 있습니다. (정기 업무 생성·실행은 보안상 Mac 소유자 전용)",
+            "office-schedule-owner-only-notice",
+            "let can_edit_schedules = snap.is_owner;",
         ] {
-            assert!(office_src.contains(token), "office.rs missing ORCH-15 3-state token `{token}`");
+            assert!(office_src.contains(token), "office.rs missing ORCH-15 / F-01 token `{token}`");
         }
         assert!(
             !office_src.contains(".when(snap.is_owner,"),
-            "office.rs mutation controls must gate on can_manage rather than raw snap.is_owner"
+            "office.rs room/task mutation controls must gate on can_manage and schedules on can_edit_schedules"
         );
     }
 }

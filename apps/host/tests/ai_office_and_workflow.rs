@@ -107,7 +107,10 @@ impl WsClient {
     }
 
     async fn cmd(&mut self, cmd: Command) -> Outcome {
-        let cmd_id = Uuid::now_v7();
+        self.cmd_with_id(Uuid::now_v7(), cmd).await
+    }
+
+    async fn cmd_with_id(&mut self, cmd_id: CommandId, cmd: Command) -> Outcome {
         send_msg(&mut self.ws, &ClientMsg::Command { cmd_id, cmd }).await;
         loop {
             match recv_msg(&mut self.ws).await {
@@ -1476,17 +1479,30 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
         })
         .await;
 
-    // 2. Manage device can create rooms, tasks, subtasks, toggle subtasks, and save schedules.
-    let save_room = dev_a
-        .cmd(Command::SaveOfficeRoom {
-            room_id: None,
-            name: "모바일 관리실".into(),
-            description: "created by Manage device".into(),
-            avatar_key: "research".into(),
-            skill_ids: vec!["browser-operator".into()],
-        })
-        .await;
+    // 2. Manage device can create rooms, tasks, subtasks, and toggle subtasks (non-autonomous organization),
+    //    and idempotently retry its own CommandId (`F-07`), while cross-device replay is rejected.
+    let retryable_cmd_id = Uuid::now_v7();
+    let save_room_cmd = Command::SaveOfficeRoom {
+        room_id: None,
+        name: "모바일 관리실".into(),
+        description: "created by Manage device".into(),
+        avatar_key: "research".into(),
+        skill_ids: vec!["browser-operator".into()],
+    };
+    let save_room = dev_a.cmd_with_id(retryable_cmd_id, save_room_cmd.clone()).await;
     assert!(matches!(save_room, Outcome::Ok { .. }), "Manage SaveOfficeRoom failed: {save_room:?}");
+
+    let retry_save_room = dev_a.cmd_with_id(retryable_cmd_id, save_room_cmd.clone()).await;
+    assert!(
+        matches!(retry_save_room, Outcome::Ok { .. }),
+        "Manage device idempotent retry with same CommandId must return cached Ok (F-07): {retry_save_room:?}"
+    );
+    let mut dev_b = srv.connect_dev_b().await;
+    let cross_scope_replay = dev_b.cmd_with_id(retryable_cmd_id, save_room_cmd).await;
+    assert!(
+        matches!(cross_scope_replay, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
+        "cross-device replay of another device's CommandId must be rejected (F-07): {cross_scope_replay:?}"
+    );
 
     let custom_room_id = match dev_a.query(Query::OfficeState).await {
         QueryResult::OfficeState { snapshot } => snapshot
@@ -1558,6 +1574,8 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
         other => panic!("expected OfficeState after ToggleOfficeSubtask, got {other:?}"),
     }
 
+    // 3. Manage device MUST STILL be rejected on all Owner-only security boundaries,
+    //    including Office Schedules (`SaveOfficeSchedule`, `DeleteOfficeSchedule`, `RunOfficeScheduleNow`) (`F-01`).
     let save_sched = dev_a
         .cmd(Command::SaveOfficeSchedule {
             schedule_id: None,
@@ -1569,9 +1587,21 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
             enabled: true,
         })
         .await;
-    assert!(matches!(save_sched, Outcome::Ok { .. }), "Manage SaveOfficeSchedule failed: {save_sched:?}");
+    assert!(
+        matches!(save_sched, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
+        "Manage device must be denied SaveOfficeSchedule (Owner-only, F-01): {save_sched:?}"
+    );
+    let del_sched = dev_a.cmd(Command::DeleteOfficeSchedule { schedule_id: "sched-any".into() }).await;
+    assert!(
+        matches!(del_sched, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
+        "Manage device must be denied DeleteOfficeSchedule (Owner-only, F-01): {del_sched:?}"
+    );
+    let run_sched = dev_a.cmd(Command::RunOfficeScheduleNow { schedule_id: "sched-any".into() }).await;
+    assert!(
+        matches!(run_sched, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
+        "Manage device must be denied RunOfficeScheduleNow (Owner-only, F-01): {run_sched:?}"
+    );
 
-    // 3. Manage device MUST STILL be rejected on all Owner-only security boundaries.
     let estop = dev_a.cmd(Command::EmergencyStop).await;
     assert!(
         matches!(estop, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
@@ -1666,4 +1696,141 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
             "OfficeStateUpdated after live revocation to Off",
         )
         .await;
+}
+
+#[tokio::test]
+async fn f02_schedule_validates_runtime_skill_resolves_channel_editor_and_guards_concurrency() {
+    let slow_fake_claude = r##"#!/bin/sh
+printf '{"type":"system","subtype":"init","session_id":"fake-claude-f02"}\n'
+while IFS= read -r _line; do
+  sleep 1
+  printf '{"type":"assistant","message":{"content":[{"type":"text","text":"f02 ok"}]}}\n'
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.001,"usage":{"input_tokens":5,"output_tokens":5}}\n'
+done
+"##;
+    let srv = TestServer::start("pao-f02-sched", Some(slow_fake_claude)).await;
+    let mut owner = srv.connect_owner().await;
+
+    // 1. Build-plane role ("developer") and unknown skill MUST be rejected by SaveOfficeSchedule (`F-02`).
+    for bad_skill in ["developer", "nonexistent-skill", "pm"] {
+        let out = owner
+            .cmd(Command::SaveOfficeSchedule {
+                schedule_id: None,
+                room_id: "blog-room".into(),
+                name: format!("잘못된 스킬 {bad_skill}"),
+                prompt: "테스트".into(),
+                representative_skill: Some(bad_skill.into()),
+                cron_expr: "0 9 * * 1".into(),
+                enabled: true,
+            })
+            .await;
+        assert!(
+            matches!(out, Outcome::Err { code: ErrorCode::BadRequest, .. }),
+            "SaveOfficeSchedule must reject non-runtime/unknown skill `{bad_skill}`, got {out:?}"
+        );
+    }
+
+    // 2. Valid Runtime skill ("naver-blog") is accepted and resolves to Runtime role "channel-editor".
+    let save_ok = owner
+        .cmd(Command::SaveOfficeSchedule {
+            schedule_id: None,
+            room_id: "blog-room".into(),
+            name: "네이버 주간 초안".into(),
+            prompt: "네이버 블로그 초안 작성".into(),
+            representative_skill: Some("naver-blog".into()),
+            cron_expr: "0 9 * * 1".into(),
+            enabled: true,
+        })
+        .await;
+    assert!(matches!(save_ok, Outcome::Ok { .. }), "valid Runtime skill must be accepted: {save_ok:?}");
+
+    let schedule_id = match owner.query(Query::OfficeState).await {
+        QueryResult::OfficeState { snapshot } => snapshot
+            .schedules
+            .iter()
+            .find(|s| s.name == "네이버 주간 초안")
+            .expect("saved schedule must exist")
+            .id
+            .clone(),
+        other => panic!("expected OfficeState, got {other:?}"),
+    };
+
+    // 3. Running the schedule starts a workflow with StepSpec.role_id == Some("channel-editor"),
+    //    and a concurrent RunOfficeScheduleNow while still running is rejected (`F-01`).
+    let run1 = owner.cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone() }).await;
+    let Outcome::Ok { session_id: Some(wf_id), .. } = run1 else {
+        panic!("first RunOfficeScheduleNow must succeed, got {run1:?}");
+    };
+
+    let run2 = owner.cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone() }).await;
+    assert!(
+        matches!(run2, Outcome::Err { code: ErrorCode::InvalidState, .. }),
+        "concurrent RunOfficeScheduleNow while already running must be rejected (F-01): {run2:?}"
+    );
+
+    owner.flush().await;
+    let started = owner
+        .events()
+        .into_iter()
+        .find(|ev| ev.session_id == wf_id && matches!(ev.body, EventBody::WorkflowStarted { .. }))
+        .expect("WorkflowStarted event must be emitted for triggered schedule");
+    match started.body {
+        EventBody::WorkflowStarted { spec, .. } => {
+            assert_eq!(
+                spec.steps[0].role_id.as_deref(),
+                Some("channel-editor"),
+                "naver-blog representative_skill must resolve to Runtime profile `channel-editor` (F-02)"
+            );
+        }
+        other => panic!("expected WorkflowStarted, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn f02_runtime_session_with_build_plane_role_fails_closed_on_tool_approval() {
+    let fake_script = r##"#!/bin/sh
+printf '{"type":"system","subtype":"init","session_id":"fake-claude-f02-deny"}\n'
+while IFS= read -r _line; do
+  printf '{"type":"control_request","request_id":"req-bash","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"README.md"}}}\n'
+  IFS= read -r _resp || exit 0
+  printf '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}\n'
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.001,"usage":{"input_tokens":5,"output_tokens":5}}\n'
+done
+"##;
+    let srv = TestServer::start("pao-f02-build-deny", Some(fake_script)).await;
+    let mut owner = srv.connect_owner().await;
+
+    let spec = WorkflowSpec {
+        name: "f02-build-role-fail-closed".into(),
+        workspace: srv.ws_dir.clone(),
+        steps: vec![make_step("build-role-step", "try reading file", &[], Some("developer"))],
+        max_parallel: 1,
+        budget_usd: None,
+        model: None,
+        agent: AgentKind::Claude,
+        parent_session_id: None,
+        batch_approved: false,
+        office_room_id: None,
+        office_task_id: None,
+    };
+    let Outcome::Ok { session_id: Some(wf_id), .. } = owner.cmd(Command::RunWorkflow { workflow: spec }).await else {
+        panic!("workflow must start");
+    };
+
+    let mut denied_read = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "f02 fail-closed workflow timed out");
+        let ev = owner.next_event(remaining).await;
+        match ev.body {
+            EventBody::PolicyDecision { tool, allowed: false, reason } if tool == "Read" => {
+                assert!(reason.contains("Runtime"), "expected Runtime profile fail-closed reason, got: {reason}");
+                denied_read = true;
+            }
+            EventBody::WorkflowFinished { .. } if ev.session_id == wf_id => break,
+            _ => {}
+        }
+    }
+    assert!(denied_read, "Build-plane role `developer` on a Runtime session must fail closed to Deny");
 }

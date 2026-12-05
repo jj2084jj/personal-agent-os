@@ -37,7 +37,33 @@ fn task_status_label(status: OfficeTaskStatus) -> &'static str {
     }
 }
 
+fn verify_real_dir(path: &Path) -> Result<(), Outcome> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| err(ErrorCode::Internal, format!("schedule workspace metadata: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(err(
+            ErrorCode::BadRequest,
+            format!("schedule workspace `{}` must be a real directory, not a symlink", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 impl Engine {
+    fn resolve_runtime_role_id(&self, skill_or_role: Option<&str>, room_id: &str) -> String {
+        if let Some(id) = skill_or_role.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(profile) = self.resolve_runtime_profile(id) {
+                return profile.id.clone();
+            }
+            return "blog-pm".to_string();
+        }
+        match room_id.trim() {
+            "blog" | "blog-room" => "blog-pm".to_string(),
+            "browser" | "browser-room" => "browser-operator".to_string(),
+            "review" | "review-room" => "blog-evaluator".to_string(),
+            _ => "blog-pm".to_string(),
+        }
+    }
     pub(super) fn ensure_office_rooms_seeded(&mut self) -> pao_store::Result<()> {
         let infos = skill_infos_from_registry(&self.skills);
         self.store.ensure_default_office_rooms(&infos)
@@ -100,14 +126,29 @@ impl Engine {
     }
 
     pub(super) fn handle_office_command(&mut self, cmd: Command, scope: &OwnershipScope) -> Res {
-        let can_manage = match scope {
-            OwnershipScope::Owner => true,
-            OwnershipScope::Device { device_id, .. } => {
-                crate::devices::office_access(&self.cfg.data_dir, device_id).can_manage()
+        let is_schedule_cmd = matches!(
+            cmd,
+            Command::SaveOfficeSchedule { .. }
+                | Command::DeleteOfficeSchedule { .. }
+                | Command::RunOfficeScheduleNow { .. }
+        );
+        if is_schedule_cmd {
+            if !matches!(scope, OwnershipScope::Owner) {
+                return Err(err(
+                    ErrorCode::Unauthorized,
+                    "only the Mac owner can manage or run scheduled AI Office workflows",
+                ));
             }
-        };
-        if !can_manage {
-            return Err(err(ErrorCode::Unauthorized, "AI Office manage permission required"));
+        } else {
+            let can_manage = match scope {
+                OwnershipScope::Owner => true,
+                OwnershipScope::Device { device_id, .. } => {
+                    crate::devices::office_access(&self.cfg.data_dir, device_id).can_manage()
+                }
+            };
+            if !can_manage {
+                return Err(err(ErrorCode::Unauthorized, "AI Office manage permission required"));
+            }
         }
         let actor = match scope {
             OwnershipScope::Owner => "owner",
@@ -241,6 +282,20 @@ impl Engine {
                 cron_expr,
                 enabled,
             } => {
+                if let Some(skill_id) = representative_skill.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let is_installed = self.skills.skills.contains_key(skill_id);
+                    let is_runtime_skill = self
+                        .agent_registry
+                        .find_by_skill(skill_id)
+                        .into_iter()
+                        .any(|p| p.plane == pao_core::orchestration::AgentPlane::Runtime);
+                    if !is_installed || !is_runtime_skill {
+                        return Err(err(
+                            ErrorCode::BadRequest,
+                            format!("invalid or unauthorized representative_skill `{skill_id}`"),
+                        ));
+                    }
+                }
                 let sched = self
                     .store
                     .save_office_schedule(
@@ -285,6 +340,16 @@ impl Engine {
                 let Some(sched) = self.store.get_office_schedule(&schedule_id).map_err(office_store_err)? else {
                     return Err(err(ErrorCode::NotFound, format!("office schedule not found: {schedule_id}")));
                 };
+                let already_running = self
+                    .workflows
+                    .values()
+                    .any(|run| !run.finished && run.scheduled_by.as_deref() == Some(sched.id.as_str()));
+                if already_running {
+                    return Err(err(
+                        ErrorCode::InvalidState,
+                        format!("office schedule `{}` is already running", sched.id),
+                    ));
+                }
                 self.trigger_office_schedule(sched)
             }
             _ => unreachable!("non-office command routed to handle_office_command"),
@@ -331,12 +396,7 @@ impl Engine {
                 return Err(outcome);
             }
         };
-        let role_id = schedule.representative_skill.clone().or_else(|| match schedule.room_id.as_str() {
-            "blog-room" => Some("blog-writer".to_string()),
-            "browser-room" => Some("browser-operator".to_string()),
-            "review-room" => Some("blog-evaluator".to_string()),
-            _ => None,
-        });
+        let role_id = Some(self.resolve_runtime_role_id(schedule.representative_skill.as_deref(), &schedule.room_id));
         let step_prompt = format!(
             "[정기 작업: {}]\n{}\n\n\
              [안전 규칙] 초안 작성 및 임시저장까지만 준비하세요. \
@@ -408,12 +468,21 @@ impl Engine {
             .take(64)
             .collect();
         let root = std::env::temp_dir().join("pao-office-schedules");
+        if std::fs::symlink_metadata(&root).is_ok() {
+            verify_real_dir(&root)?;
+        }
         let dir = root.join(if safe_id.is_empty() { "default".to_string() } else { safe_id });
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            verify_real_dir(&dir)?;
+        }
         std::fs::create_dir_all(&dir).map_err(|e| err(ErrorCode::Internal, format!("schedule workspace: {e}")))?;
+        verify_real_dir(&root)?;
+        verify_real_dir(&dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| err(ErrorCode::Internal, format!("schedule workspace root permissions: {e}")))?;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| err(ErrorCode::Internal, format!("schedule workspace permissions: {e}")))?;
         }

@@ -379,6 +379,8 @@ pub struct Engine {
     workflows: HashMap<WorkflowId, workflow::Run>,
     /// Last agent message per task (context handed to dependent workflow steps).
     last_message: HashMap<TaskId, String>,
+    /// Per-command idempotency cache binding each `CommandId` to its issuing `OwnershipScope` (`F-07`).
+    commands: HashMap<CommandId, (OwnershipScope, Outcome)>,
     /// Live AI Office room status + speech bubble overlays (`UX-07`).
     office_bubbles: HashMap<String, (OfficeRoomStatus, String)>,
     /// In-flight tool calls that may produce artifacts once `ToolFinished { ok: true }` arrives.
@@ -429,6 +431,7 @@ impl Engine {
             pending_workflow_plans: HashMap::new(),
             workflows: HashMap::new(),
             last_message: HashMap::new(),
+            commands: HashMap::new(),
             office_bubbles: HashMap::new(),
             pending_tool_artifacts: HashMap::new(),
             task_artifacts: HashMap::new(),
@@ -689,11 +692,16 @@ impl Engine {
     async fn handle(&mut self, msg: Msg) -> pao_store::Result<()> {
         match msg {
             Msg::Command { cmd_id, cmd, scope, reply } => {
-                let outcome = match self.store.command_outcome(cmd_id)? {
-                    Some(prev) => self.authorize_cached_outcome(&scope, prev),
+                let cached = match self.commands.get(&cmd_id) {
+                    Some((_, o)) => Some(o.clone()),
+                    None => self.store.command_outcome(cmd_id)?,
+                };
+                let outcome = match cached {
+                    Some(prev) => self.authorize_cached_outcome(cmd_id, &scope, prev),
                     None => {
                         let o = self.command_scoped(cmd, &scope).await.unwrap_or_else(|e| e);
                         self.store.save_command(cmd_id, &o)?;
+                        self.commands.insert(cmd_id, (scope, o.clone()));
                         o
                     }
                 };
@@ -729,9 +737,16 @@ impl Engine {
         Ok(())
     }
 
-    fn authorize_cached_outcome(&self, scope: &OwnershipScope, prev: Outcome) -> Outcome {
+    fn authorize_cached_outcome(&self, cmd_id: CommandId, scope: &OwnershipScope, prev: Outcome) -> Outcome {
         if matches!(scope, OwnershipScope::Owner) {
             return prev;
+        }
+        if let Some((cached_scope, cached_outcome)) = self.commands.get(&cmd_id) {
+            return if cached_scope == scope {
+                cached_outcome.clone()
+            } else {
+                err(ErrorCode::Unauthorized, "command belongs to another principal")
+            };
         }
         match &prev {
             Outcome::Ok { session_id: Some(sid), .. } if !self.has_access(scope, *sid) => {
@@ -747,6 +762,14 @@ impl Engine {
             }
             _ => prev,
         }
+    }
+
+    pub(super) fn resolve_runtime_profile(&self, role_id: &str) -> Option<&pao_core::orchestration::AgentProfile> {
+        use pao_core::orchestration::AgentPlane;
+        self.agent_registry
+            .get(role_id)
+            .filter(|p| p.plane == AgentPlane::Runtime)
+            .or_else(|| self.agent_registry.find_by_skill(role_id).into_iter().find(|p| p.plane == AgentPlane::Runtime))
     }
 
     async fn command_scoped(&mut self, cmd: Command, scope: &OwnershipScope) -> Res {
@@ -2383,10 +2406,12 @@ impl Engine {
                 skill_tools: s.skill_tools.as_deref(),
                 batch_approved_workflow: s.batch_approved_workflow,
             };
-            if let Some(profile) = s.role_id.as_deref().and_then(|id| self.agent_registry.get(id)) {
-                pao_core::orchestration::evaluate_agent_action(profile, &tool, &input, &ctx)
-            } else {
-                pao_core::evaluate(&tool, &input, &ctx)
+            match s.role_id.as_deref() {
+                Some(id) => match self.resolve_runtime_profile(id) {
+                    Some(profile) => pao_core::orchestration::evaluate_agent_action(profile, &tool, &input, &ctx),
+                    None => Decision::Deny(format!("role `{id}` is not an allowed Runtime agent profile")),
+                },
+                None => pao_core::evaluate(&tool, &input, &ctx),
             }
         };
         if !matches!(decision, Decision::Deny(_)) {
@@ -2472,13 +2497,22 @@ impl Engine {
                     Some(existing) => pao_core::intersect_tool_patterns(existing, &allowed_tools),
                     None => allowed_tools,
                 };
-                if let Some(profile) = s
-                    .role_id
-                    .as_deref()
-                    .and_then(|id| self.agent_registry.get(id))
-                    .filter(|p| p.plane == pao_core::orchestration::AgentPlane::Runtime)
-                {
-                    narrowed = filter_tools_against_profile(&narrowed, profile);
+                if let Some(role_id) = s.role_id.as_deref() {
+                    let profile = self
+                        .agent_registry
+                        .get(role_id)
+                        .filter(|p| p.plane == pao_core::orchestration::AgentPlane::Runtime)
+                        .or_else(|| {
+                            self.agent_registry
+                                .find_by_skill(role_id)
+                                .into_iter()
+                                .find(|p| p.plane == pao_core::orchestration::AgentPlane::Runtime)
+                        });
+                    if let Some(profile) = profile {
+                        narrowed = filter_tools_against_profile(&narrowed, profile);
+                    } else {
+                        narrowed.clear();
+                    }
                 }
                 s.skill_tools = Some(narrowed.clone());
                 s.active_skill_id = Some(skill_id.clone());

@@ -574,7 +574,7 @@ impl ChatApp {
                     .text_color(t.text_secondary)
                     .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
                     .child(div().flex_1().min_w_0().child(
-                        "읽기 전용 권한으로 AI 사무실을 보고 있습니다. 방·업무·정기 업무 편집은 Mac의 AI 관리 → 기기에서 '관리 허용'으로 바꾸면 사용할 수 있습니다.",
+                        "읽기 전용 권한으로 AI 사무실을 보고 있습니다. 방·업무 편집은 Mac의 AI 관리 → 기기에서 '관리 허용'으로 바꾸면 사용할 수 있습니다. (정기 업무 생성·실행은 보안상 Mac 소유자 전용)",
                     )),
             )
         } else {
@@ -1809,6 +1809,7 @@ impl ChatApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let can_edit_schedules = snap.is_owner;
 
         let safety_banner = div()
             .id("office-schedule-safety-banner")
@@ -1829,6 +1830,28 @@ impl ChatApp {
                 ),
             );
 
+        let owner_only_notice = (can_manage && !snap.is_owner).then(|| {
+            div()
+                .id("office-schedule-owner-only-notice")
+                .w_full()
+                .min_w_0()
+                .px_4()
+                .py_3()
+                .rounded(px(RADIUS_CARD_LG))
+                .border_1()
+                .border_color(t.border_strong)
+                .bg(t.surface_panel)
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .text_color(t.text_secondary)
+                .child(div().size_2().flex_none().rounded_full().bg(t.status_warn))
+                .child(div().flex_1().min_w_0().child(
+                    "정기 업무 생성·편집·즉시 실행은 보안을 위해 Mac 소유자 기기에서만 사용할 수 있습니다. 이 기기에서는 목록과 실행 이력을 읽기 전용으로 확인할 수 있습니다.",
+                ))
+        });
+
         let toolbar = div()
             .w_full()
             .min_w_0()
@@ -1843,7 +1866,7 @@ impl ChatApp {
                     .text_color(t.text_primary)
                     .child(format!("정기 업무 ({})", snap.office.schedules.len())),
             )
-            .when(can_manage, |row| {
+            .when(can_edit_schedules, |row| {
                 let default_rid =
                     snap.selected_office_room_id.clone().or_else(|| snap.office.rooms.first().map(|r| r.id.clone()));
                 row.child(self.office_icon_btn(
@@ -1857,8 +1880,8 @@ impl ChatApp {
                 ))
             });
 
-        let editor =
-            (can_manage && self.office_ui.show_schedule_editor).then(|| self.office_schedule_editor(compact, snap, cx));
+        let editor = (can_edit_schedules && self.office_ui.show_schedule_editor)
+            .then(|| self.office_schedule_editor(compact, snap, cx));
 
         let list = div()
             .w_full()
@@ -1884,7 +1907,7 @@ impl ChatApp {
                 snap.office
                     .schedules
                     .iter()
-                    .map(|sched| self.office_schedule_card(compact, can_manage, snap, sched, cx)),
+                    .map(|sched| self.office_schedule_card(compact, can_edit_schedules, snap, sched, cx)),
             );
 
         div()
@@ -1894,6 +1917,7 @@ impl ChatApp {
             .flex_col()
             .gap_3()
             .child(safety_banner)
+            .when_some(owner_only_notice, |d, notice| d.child(notice))
             .child(toolbar)
             .when_some(editor, |d, form| d.child(form))
             .child(list)

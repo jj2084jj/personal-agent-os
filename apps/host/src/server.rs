@@ -249,16 +249,24 @@ async fn dispatch_command(
         }
         (
             OwnershipScope::Device { .. },
+            Command::SaveOfficeSchedule { .. }
+            | Command::DeleteOfficeSchedule { .. }
+            | Command::RunOfficeScheduleNow { .. },
+        ) => {
+            return Outcome::Err {
+                code: ErrorCode::Unauthorized,
+                message: "only the Mac owner can manage or run scheduled AI Office workflows".into(),
+            };
+        }
+        (
+            OwnershipScope::Device { .. },
             cmd @ (Command::SaveOfficeRoom { .. }
             | Command::DeleteOfficeRoom { .. }
             | Command::CreateOfficeTask { .. }
             | Command::UpdateOfficeTaskStatus { .. }
             | Command::AddOfficeSubtask { .. }
             | Command::ToggleOfficeSubtask { .. }
-            | Command::DeleteOfficeSubtask { .. }
-            | Command::SaveOfficeSchedule { .. }
-            | Command::DeleteOfficeSchedule { .. }
-            | Command::RunOfficeScheduleNow { .. }),
+            | Command::DeleteOfficeSubtask { .. }),
         ) => {
             if !device_office_access(&gateway.data_dir, role).can_manage() {
                 return Outcome::Err {
