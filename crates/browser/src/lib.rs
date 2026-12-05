@@ -40,6 +40,13 @@ pub enum Action {
         origins: Vec<String>,
         secret: String,
     },
+    /// Text of the page's open JavaScript dialog (`alert`/`confirm`/`prompt`), or `null`.
+    DialogMessage,
+    /// Accepts or dismisses the page's open JavaScript dialog. A dialog blocks every
+    /// other page action until it is handled.
+    Dialog {
+        accept: bool,
+    },
     /// Gives the browser to the user (login, CAPTCHA, 2FA).
     HandOff,
     /// Takes the browser back after the user is done.
@@ -52,6 +59,9 @@ pub struct Browser {
     name: String,
     space: Option<u64>,
     handed_off: bool,
+    /// Text of the last dialog ego reported. ego loses an open dialog's state once the
+    /// round that saw it ends (`page.info()` then hangs), so the text is kept here.
+    last_dialog: Option<String>,
 }
 
 const TIMEOUT: Duration = Duration::from_secs(90);
@@ -257,7 +267,7 @@ pub fn check_url_with_policy(url: &str, allow_loopback: bool) -> Result<(), Stri
 
 impl Browser {
     pub fn new(bin: PathBuf, name: String) -> Self {
-        Self { bin, name, space: None, handed_off: false }
+        Self { bin, name, space: None, handed_off: false, last_dialog: None }
     }
 
     pub async fn run(&mut self, action: Action) -> Result<String, String> {
@@ -282,6 +292,9 @@ impl Browser {
             _ => s,
         };
         let (stdout, ok, stderr) = out.map_err(scrub)?;
+        if let Some(text) = dialog_text(&stderr).or_else(|| dialog_text(&stdout)) {
+            self.last_dialog = Some(text);
+        }
         // ego prints the script's console output on stderr; accept markers from both.
         let mut result = None;
         for line in stdout.lines().chain(stderr.lines()) {
@@ -300,6 +313,12 @@ impl Browser {
             (Action::Resume, Some(_)) => {
                 self.handed_off = false;
                 Ok("Browser control is back.".into())
+            }
+            (Action::DialogMessage, Some(Value::String(m))) => Ok(m),
+            (Action::DialogMessage, _) => Ok(self.last_dialog.clone().unwrap_or_default()),
+            (Action::Dialog { .. }, Some(v)) => {
+                self.last_dialog = None;
+                Ok(v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
             }
             (Action::Finish, Some(_)) => {
                 self.space = None;
@@ -390,6 +409,11 @@ else {{ await page.fill({target}, {secret}); out("filled"); }}"#,
                 target = j(json!(target)),
                 secret = j(json!(secret)),
             ),
+            Action::DialogMessage => "const info = await Promise.race([page.info(), new Promise((r) => setTimeout(() => r(null), 3000))]);\nout(info?.dialog ? String(info.dialog.message ?? \"\") : null);".into(),
+            Action::Dialog { accept } => format!(
+                "const ok = {accept} ? await page.acceptDialog() : await page.dismissDialog();\nout(ok ? {done} : \"no dialog is open\");",
+                done = j(json!(if *accept { "dialog accepted" } else { "dialog dismissed" })),
+            ),
             Action::HandOff => "await task.handOff();\nout(\"handed off\");".into(),
             Action::Resume => "out({ url: await page.url(), title: await page.title() });".into(),
             Action::Finish => "await task.finish({ keep: [] });\nout(\"finished\");".into(),
@@ -398,9 +422,32 @@ else {{ await page.fill({target}, {secret}); out("filled"); }}"#,
     }
 }
 
+/// Last lines of ego's output, plus the error line itself: ego prints the cause above
+/// its stack, so the last lines alone are only stack frames.
 fn tail(s: &str) -> String {
     let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty() && !l.contains("[ego-browser:notice]")).collect();
-    lines[lines.len().saturating_sub(6)..].join("\n")
+    let mut out = lines[lines.len().saturating_sub(6)..].to_vec();
+    if let Some(cause) = lines.iter().find(|l| l.contains("Error:"))
+        && !out.contains(cause)
+    {
+        out.insert(0, cause);
+    }
+    let mut text = out.join("\n");
+    if s.contains("PageDialogOpenedError") {
+        text.push_str("\nA JavaScript dialog is open on the page; call browser_dialog to accept or dismiss it first.");
+    } else if s.contains("PageUnresponsiveError") {
+        text.push_str("\nIf a JavaScript dialog was reported on this page earlier, call browser_dialog first.");
+    }
+    text
+}
+
+/// The message of a dialog in ego's `PageDialogOpenedError` text, e.g.
+/// `... a JavaScript confirm dialog ("저장된 글이 있습니다") is open ...`.
+fn dialog_text(out: &str) -> Option<String> {
+    let line = out.lines().find(|l| l.contains("PageDialogOpenedError"))?;
+    let start = line.find("dialog (\"")? + "dialog (\"".len();
+    let len = line[start..].find("\") is open")?;
+    Some(line[start..start + len].replace("\\n", "\n"))
 }
 
 #[cfg(test)]
@@ -434,6 +481,31 @@ mod tests {
                 && s.contains("taskSpace(entry.id)"),
             "script must resume/claim via entry.id rather than potentially-null SPACE"
         );
+    }
+
+    #[test]
+    fn failure_text_keeps_the_cause_above_the_stack() {
+        let out = "PageDialogOpenedError: Runtime.evaluate cannot run while a JavaScript confirm dialog (\"저장된 글이 있습니다\") is open
+    at browserCdp (file:////[eval1]:8306:15)
+    at Object.cdp (file:////[eval1]:19101:32)
+    at evaluateInSession (file:////[eval1]:21097:39)
+    at file:////[eval1]:20442:30
+    at file:////[eval1]:17828:20
+    at async file:////[eval1]:17798:28
+@@SPACE 5
+ego's nodejs process exited with code 1.";
+        let t = tail(out);
+        assert!(t.starts_with("PageDialogOpenedError:"), "{t}");
+        assert!(t.contains("call browser_dialog"), "{t}");
+        assert!(t.contains("exited with code 1"));
+        assert_eq!(dialog_text(out).as_deref(), Some("저장된 글이 있습니다"));
+        assert_eq!(dialog_text("TypeError: x"), None);
+    }
+
+    #[test]
+    fn dialog_script_only_takes_a_boolean() {
+        let s = b().script(&Action::Dialog { accept: false });
+        assert!(s.contains("false ? await page.acceptDialog() : await page.dismissDialog()"));
     }
 
     #[test]
