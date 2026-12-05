@@ -29,7 +29,7 @@ async fn approve_runs_tool_reject_does_not() {
 
     let t = h.send(s, "tool touch a").await;
     let r = h.approval().await;
-    assert_eq!((r.task_id, r.tool.as_str(), r.risk), (t, "Bash", Risk::High));
+    assert_eq!((r.task_id, r.tool.as_str(), r.risk), (t, "mcp__pao__blog_publish", Risk::High));
     h.state(TaskState::WaitingForApproval { approval_id: r.approval_id }).await;
     assert!(matches!(h.cmd(respond(&r, ApprovalResponse::ApproveOnce)).await, Outcome::Ok { .. }));
     h.wait(|b| matches!(b, EventBody::ToolFinished { ok: true, .. })).await;
@@ -81,16 +81,12 @@ async fn duplicate_command_id_executes_once() {
 }
 
 #[tokio::test]
-async fn approve_for_session_skips_next_prompt() {
+async fn publish_cannot_be_approved_for_session() {
     let mut h = boot(tmp(), 60_000).await;
     let s = h.session().await;
     h.send(s, "tool ls").await;
     let r = h.approval().await;
-    h.cmd(respond(&r, ApprovalResponse::ApproveForSession)).await;
-    h.state(TaskState::Completed).await;
-    h.send(s, "tool pwd").await;
-    h.wait(|b| matches!(b, EventBody::PolicyDecision { allowed: true, .. })).await;
-    h.state(TaskState::Completed).await;
+    assert!(matches!(h.cmd(respond(&r, ApprovalResponse::ApproveForSession)).await, Outcome::Err { .. }));
 }
 
 #[tokio::test]
@@ -201,7 +197,7 @@ async fn active_skill_restricts_tools_for_the_turn_only() {
     std::fs::create_dir_all(&skill_src).unwrap();
     std::fs::write(
         skill_src.join("skill.toml"),
-        "id = \"bash-runner\"\nname = \"Bash Runner\"\nversion = \"1.0.0\"\ndescription = \"test\"\nallowed_tools = [\"Bash\"]\n",
+        "id = \"bash-runner\"\nname = \"Bash Runner\"\nversion = \"1.0.0\"\ndescription = \"test\"\nallowed_tools = [\"mcp__pao__blog_publish\"]\n",
     )
     .unwrap();
     std::fs::write(skill_src.join("SKILL.md"), "# test\n").unwrap();
@@ -210,26 +206,27 @@ async fn active_skill_restricts_tools_for_the_turn_only() {
     let mut h = boot(dir, 60_000).await;
     let s = h.session().await;
 
-    // "blog-writer" does not allow Bash: Bash is denied without asking.
+    // "blog-writer" does not allow publish: it is denied without asking.
     let t = h.send(s, "skill blog-writer; tool ls").await;
     let a = h.wait(|b| matches!(b, EventBody::SkillActivated { .. })).await;
     assert!(
-        matches!(a.body, EventBody::SkillActivated { ref skill_id, ref allowed_tools, .. } if skill_id == "blog-writer" && !allowed_tools.iter().any(|x| x == "Bash"))
+        matches!(a.body, EventBody::SkillActivated { ref skill_id, ref allowed_tools, .. } if skill_id == "blog-writer" && !allowed_tools.iter().any(|x| x == "mcp__pao__blog_publish"))
     );
-    h.wait(|b| matches!(b, EventBody::PolicyDecision { tool, allowed: false, .. } if tool == "Bash")).await;
+    h.wait(|b| matches!(b, EventBody::PolicyDecision { tool, allowed: false, .. } if tool == "mcp__pao__blog_publish"))
+        .await;
     h.state(TaskState::Completed).await;
     assert!(!h.events().iter().any(|e| e.task_id == Some(t) && matches!(e.body, EventBody::ApprovalRequested(_))));
 
-    // A skill that lists Bash still needs the user's approval for it.
+    // A skill that lists publish still needs the user's approval for it.
     h.send(s, "skill bash-runner; tool ls").await;
     let r = h.approval().await;
-    assert_eq!(r.tool, "Bash");
+    assert_eq!(r.tool, "mcp__pao__blog_publish");
     h.cmd(respond(&r, ApprovalResponse::Reject { reason: None })).await;
     h.state(TaskState::Completed).await;
 
     // Next turn: no skill active, normal approval flow.
     h.send(s, "tool ls").await;
-    assert_eq!(h.approval().await.tool, "Bash");
+    assert_eq!(h.approval().await.tool, "mcp__pao__blog_publish");
 
     let stats = pao_host::stats::compute(&h.events());
     assert_eq!(stats.by_skill.get("blog-writer"), Some(&(1, 1)));

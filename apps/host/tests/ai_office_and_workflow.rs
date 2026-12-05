@@ -9,7 +9,6 @@ use pao_core::{Decision, PolicyCtx};
 use pao_host::engine::{Config, Engine};
 use pao_protocol::*;
 use serde_json::json;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
@@ -471,16 +470,9 @@ async fn orch12_representative_skill_chains_and_hides_child_sessions_from_sideba
 #[tokio::test]
 async fn orch13_batch_approval_allows_intermediate_tools_but_keeps_publish_login_and_host_dir_protected() {
     // Part A: Pure `pao_core::evaluate` verification under `batch_approved_workflow: true`.
-    let none = HashSet::new();
     let host_dir = Path::new("/Users/tester/.pao");
     let ws = Path::new("/Users/tester/workspace");
-    let batch_ctx = PolicyCtx {
-        host_data_dir: host_dir,
-        workspace: ws,
-        session_allowed: &none,
-        skill_tools: None,
-        batch_approved_workflow: true,
-    };
+    let batch_ctx = PolicyCtx { host_data_dir: host_dir, workspace: ws, skill_tools: None };
 
     for tool in ["mcp__pao__browser_goto", "mcp__pao__browser_fill", "mcp__pao__blog_draft_save"] {
         assert!(
@@ -491,13 +483,11 @@ async fn orch13_batch_approval_allows_intermediate_tools_but_keeps_publish_login
             "expected {tool} to be auto-allowed under batch_approved_workflow"
         );
     }
-    for always_ask_tool in ["mcp__pao__blog_publish", "mcp__pao__browser_login"] {
-        assert_eq!(
-            pao_core::evaluate(always_ask_tool, &json!({"account_id": "naver-main"}), &batch_ctx),
-            Decision::Ask(Risk::High),
-            "{always_ask_tool} must remain Ask(Risk::High) under batch_approved_workflow"
-        );
-    }
+    assert_eq!(
+        pao_core::evaluate("mcp__pao__blog_publish", &json!({"account_id": "naver-main"}), &batch_ctx),
+        Decision::Ask(Risk::High),
+        "blog_publish must still ask"
+    );
     assert!(
         matches!(
             pao_core::evaluate("mcp__pao__browser_fill", &json!({"value": "/Users/tester/.pao/token"}), &batch_ctx),
@@ -609,11 +599,7 @@ async fn orch13_batch_approval_allows_intermediate_tools_but_keeps_publish_login
         denied_by_policy.iter().any(|(t, r)| t == "mcp__pao__browser_fill" && r.contains("host data dir")),
         "expected ~/.pao host data dir access hard-denied by policy; got {denied_by_policy:?}"
     );
-    assert_eq!(
-        asked_tools,
-        vec![("mcp__pao__browser_login".into(), Risk::High), ("mcp__pao__blog_publish".into(), Risk::High)],
-        "browser_login and blog_publish MUST still require explicit Risk::High approval"
-    );
+    assert_eq!(asked_tools, vec![("mcp__pao__blog_publish".into(), Risk::High)], "only blog_publish asks (D-030)");
 }
 
 #[tokio::test]

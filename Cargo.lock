@@ -3890,14 +3890,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pao-media"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "pao-memory"
 version = "0.1.0"
 dependencies = [
@@ -3920,17 +3912,6 @@ dependencies = [
  "pao-ui",
  "pao-vault",
  "tokio",
-]
-
-[[package]]
-name = "pao-mobile-ffi"
-version = "0.1.0"
-dependencies = [
- "pao-client",
- "pao-protocol",
- "pao-vault",
- "serde",
- "serde_json",
 ]
 
 [[package]]

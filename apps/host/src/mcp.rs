@@ -732,19 +732,19 @@ mod blog_tool_tests {
         let names: Vec<&str> =
             listed.as_array().unwrap().iter().filter_map(|v| v.get("name").and_then(Value::as_str)).collect();
         assert!(!names.contains(&"blog_publish"));
-        assert!(!names.contains(&"browser_login"));
-        assert!(!names.contains(&"browser_resume"));
+        assert!(names.contains(&"browser_login"));
         assert!(names.contains(&"browser_snapshot"));
         assert!(names.contains(&"blog_draft_save"));
 
         let mut blocked_srv = test_server_with(&dir, Some("owner"), true);
-        for tool in ["blog_publish", "browser_login", "browser_resume"] {
-            let err = blocked_srv
-                .call(tool, &json!({ "channel": "naver", "account_id": "a", "field": "password", "target": "#p" }))
-                .await
-                .expect_err("ALWAYS_ASK tool must be rejected when block_always_ask=true");
-            assert!(err.contains("PAO_MCP_BLOCK_ALWAYS_ASK"), "unexpected err for {tool}: {err}");
-        }
+        let err = blocked_srv
+            .call(
+                "blog_publish",
+                &json!({ "channel": "naver", "account_id": "a", "field": "password", "target": "#p" }),
+            )
+            .await
+            .expect_err("ALWAYS_ASK tool must be rejected when block_always_ask=true");
+        assert!(err.contains("PAO_MCP_BLOCK_ALWAYS_ASK"), "unexpected err: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -25,6 +25,9 @@ pub(super) struct Run {
 }
 
 /// Hard upper bound (bytes) for step summaries passed between workflow steps and emitted over wire (`ORCH-12`).
+/// Safety net for a hung agent; approval waits do not count (see `workflow_timeouts`).
+pub(super) const DEFAULT_STEP_TIMEOUT_SECS: u64 = 2 * 60 * 60;
+
 const STEP_SUMMARY_MAX_BYTES: usize = 900;
 
 /// Upper bound (Unicode chars) for human-readable workflow reports persisted to `office_tasks.summary` (`UX-09`).
@@ -417,7 +420,6 @@ impl Engine {
             spec.parent_session_id,
             hidden_from_sidebar,
             office_room_id,
-            spec.batch_approved,
             step.role_id.clone(),
         ) {
             Ok(Outcome::Ok { session_id: Some(s), .. }) => s,
@@ -565,13 +567,25 @@ impl Engine {
 
     pub(super) fn workflow_timeouts(&mut self) -> pao_store::Result<()> {
         let now = now_ms();
+        // Time spent waiting on the owner is not the agent's time: keep the clock pinned
+        // while a step awaits approval. ponytail: restarts the full limit after approval.
+        let tasks = &self.tasks;
+        for run in self.workflows.values_mut() {
+            for (i, s) in run.states.iter().enumerate() {
+                if let StepState::Running { task_id, .. } = s
+                    && matches!(tasks.get(task_id), Some((_, TaskState::WaitingForApproval { .. })))
+                {
+                    run.started_at.insert(i, now);
+                }
+            }
+        }
         let expired: Vec<(WorkflowId, usize, SessionId, TaskId)> = self
             .workflows
             .iter()
             .flat_map(|(wf, run)| {
                 run.states.iter().enumerate().filter_map(move |(i, s)| match s {
                     StepState::Running { session_id, task_id, .. } => {
-                        let limit = run.spec.steps[i].timeout_secs.unwrap_or(1800) as i64 * 1000;
+                        let limit = run.spec.steps[i].timeout_secs.unwrap_or(DEFAULT_STEP_TIMEOUT_SECS) as i64 * 1000;
                         let started = *run.started_at.get(&i)?;
                         (now - started > limit).then_some((*wf, i, *session_id, *task_id))
                     }

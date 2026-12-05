@@ -432,7 +432,7 @@ async fn device_role_command_and_query_scoped_to_owner_device() {
     send(&mut ws_b_replay, &ClientMsg::Ping).await;
     assert_eq!(recv(&mut ws_b_replay).await, HostMsg::Pong, "Device B backlog must exclude Device A events");
 
-    // 5. Device A cannot self-approve Bash; Owner can approve it.
+    // 5. Device A can approve the publish prompt on its own session (only prompt left, D-030).
     let tool_cmd = Command::SendMessage { session_id: sess_a, text: "tool ls".into() };
     assert!(matches!(send_cmd_collect(&mut ws_a, tool_cmd, &mut a_ev).await, Outcome::Ok { .. }));
     let req = loop {
@@ -451,19 +451,6 @@ async fn device_role_command_and_query_scoped_to_owner_device() {
                 response: ApprovalResponse::ApproveOnce,
             },
             &mut a_ev,
-        )
-        .await,
-        Outcome::Err { code: ErrorCode::Unauthorized, .. }
-    ));
-    assert!(matches!(
-        send_cmd_collect(
-            &mut ws_owner,
-            Command::RespondApproval {
-                approval_id: req.approval_id,
-                action_hash: req.action_hash,
-                response: ApprovalResponse::ApproveOnce,
-            },
-            &mut owner_ev,
         )
         .await,
         Outcome::Ok { .. }

@@ -178,11 +178,7 @@ personal-agent-os/
 │   ├── e2e/                          # Noise IK 종단간 암호화
 │   ├── client/                       # UI 비의존 클라이언트 + 명시적 AppFacade/ViewModel
 │   ├── ui/                           # 공유 GPUI 프레젠테이션 (디자인 교체 가능 계층)
-│   ├── memory/                       # 개인화 메모리 (SQLite FTS5 5계층 + AuthorRubric + PromptFavorite)
-│   ├── media/                        # WebRTC 1단계 수신 관전·시그널링·DTLS 바인딩·TURN 정책·PreviewFallback·BrowserLease
-│   └── mobile-ffi/                   # 모바일 네이티브 공용 FFI 브리지 (C ABI/JSON + Android/iOS KeyStore 콜백)
-│
-├── mobile/                           # 네이티브 모바일 토큰·셸 자산 (ios/DesignTokens.swift, android/DesignTokens.kt)
+│   └── memory/                       # 개인화 메모리 (SQLite FTS5 5계층 + AuthorRubric + PromptFavorite)
 │
 ├── apps/                             # [실행 바이너리 — 조합 계층]
 │   ├── host/                         # Mac Host 데몬 (Single Actor, WS, MCP, Relay Bridge)
