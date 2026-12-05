@@ -7,7 +7,8 @@ pub mod orchestration;
 pub use coordinator::DecisionGateReason;
 pub use orchestration::{
     FastRouteCategory, LocalTaskClassification, ModelTier, PlannedAutoStep, TaskComplexity, build_auto_workflow_plan,
-    classify_task_locally, parse_fast_classifier_response, route_from_fast_category,
+    classify_task_locally, next_scheduled_run, parse_fast_classifier_response, route_from_fast_category,
+    validate_cron_expr,
 };
 
 use pao_protocol::{ApprovalId, ApprovalRequest, Risk, TaskId, TaskState, WorkflowSpec};
@@ -51,6 +52,9 @@ pub struct PolicyCtx<'a> {
     pub session_allowed: &'a HashSet<String>,
     /// While a skill is active: the only tools it may use (exact or `prefix*`).
     pub skill_tools: Option<&'a [String]>,
+    /// True when the user approved a multi-step workflow plan with batch approval (`ORCH-13`).
+    /// Only covers `is_batch_approvable_tool(tool)` and NEVER bypasses hard deny or `ALWAYS_ASK`.
+    pub batch_approved_workflow: bool,
 }
 
 pub fn tool_matches(patterns: &[String], tool: &str) -> bool {
@@ -85,6 +89,28 @@ pub fn is_always_ask(tool: &str) -> bool {
     ALWAYS_ASK.contains(&tool)
 }
 
+/// Intermediate tools covered by one-time workflow plan batch approval (`ORCH-13`).
+/// Never includes `ALWAYS_ASK` tools (`blog_publish`, `browser_login`, `browser_resume`).
+pub const BATCH_APPROVABLE_TOOLS: &[&str] = &[
+    "mcp__pao__browser_goto",
+    "mcp__pao__browser_snapshot",
+    "mcp__pao__browser_click",
+    "mcp__pao__browser_fill",
+    "mcp__pao__browser_press",
+    "mcp__pao__browser_screenshot",
+    "mcp__pao__browser_accounts",
+    "mcp__pao__browser_handoff",
+    "mcp__pao__skill_list",
+    "mcp__pao__skill_load",
+    "mcp__pao__blog_draft_save",
+    "mcp__pao__blog_draft_read",
+];
+
+/// Returns `true` for intermediate tools eligible for plan-level batch approval (`ORCH-13`).
+pub fn is_batch_approvable_tool(tool: &str) -> bool {
+    !is_always_ask(tool) && BATCH_APPROVABLE_TOOLS.contains(&tool)
+}
+
 pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
     let raw = input.to_string();
     if touches_host_data_dir(&raw, ctx.host_data_dir, ctx.workspace) {
@@ -107,6 +133,9 @@ pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
     }
     if ctx.session_allowed.contains(tool) && !is_always_ask(tool) {
         return Decision::Allow("approved for session".into());
+    }
+    if ctx.batch_approved_workflow && !is_always_ask(tool) && is_batch_approvable_tool(tool) {
+        return Decision::Allow("workflow batch approved".into());
     }
     Decision::Ask(match tool {
         "Read" | "Glob" | "Grep" | "LS" | "mcp__pao__browser_screenshot" => Risk::Low,
@@ -470,6 +499,7 @@ mod tests {
             workspace: Path::new("/Users/me/proj"),
             session_allowed: &allowed,
             skill_tools: None,
+            batch_approved_workflow: false,
         };
         evaluate(tool, &input, &ctx)
     }
@@ -483,6 +513,7 @@ mod tests {
             workspace: Path::new("/w"),
             session_allowed: &none,
             skill_tools: Some(&tools),
+            batch_approved_workflow: false,
         };
         assert!(matches!(evaluate("Bash", &json!({"command": "ls"}), &ctx), Decision::Deny(_)));
         // Inside the skill's list it still needs approval: skills don't grant anything.
@@ -542,7 +573,13 @@ mod tests {
 
         let none = HashSet::new();
         let host_dir = root.join("data");
-        let ctx = PolicyCtx { host_data_dir: &host_dir, workspace: &ws, session_allowed: &none, skill_tools: None };
+        let ctx = PolicyCtx {
+            host_data_dir: &host_dir,
+            workspace: &ws,
+            session_allowed: &none,
+            skill_tools: None,
+            batch_approved_workflow: false,
+        };
         assert_eq!(evaluate("Read", &json!({"file_path": "escape.txt"}), &ctx), Decision::Ask(Risk::Low));
         assert!(matches!(evaluate("Read", &json!({"file_path": "inside.txt"}), &ctx), Decision::Allow(_)));
 
@@ -589,6 +626,46 @@ mod tests {
         assert_eq!(verify_approval(&changed, &r.action_hash, 0), Err(ApprovalError::Mismatch));
     }
 
+    #[test]
+    fn batch_approved_workflow_allows_intermediate_tools_but_keeps_always_ask_and_hard_deny() {
+        let none = HashSet::new();
+        let ctx = PolicyCtx {
+            host_data_dir: Path::new("/Users/me/.pao"),
+            workspace: Path::new("/Users/me/proj"),
+            session_allowed: &none,
+            skill_tools: None,
+            batch_approved_workflow: true,
+        };
+
+        for tool in BATCH_APPROVABLE_TOOLS {
+            assert!(is_batch_approvable_tool(tool), "{tool} should be batch approvable");
+            assert!(
+                matches!(evaluate(tool, &json!({"url": "https://blog.naver.com"}), &ctx), Decision::Allow(_)),
+                "expected Allow for batch-approved tool {tool}"
+            );
+        }
+
+        // ALWAYS_ASK tools NEVER auto-allow, even with batch approval enabled.
+        for tool in ALWAYS_ASK {
+            assert!(!is_batch_approvable_tool(tool));
+            assert_eq!(evaluate(tool, &json!({"account_id": "naver"}), &ctx), Decision::Ask(Risk::High));
+        }
+
+        // Shell / file writes are NOT batch approvable.
+        assert_eq!(evaluate("Bash", &json!({"command": "ls"}), &ctx), Decision::Ask(Risk::High));
+        assert_eq!(evaluate("Write", &json!({"file_path": "/Users/me/proj/a.md"}), &ctx), Decision::Ask(Risk::Medium));
+
+        // Hard deny (~/.pao and ~/.ssh) ALWAYS wins over batch approval.
+        assert!(matches!(
+            evaluate("mcp__pao__browser_fill", &json!({"text": "/Users/me/.pao/token"}), &ctx),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            evaluate("mcp__pao__blog_draft_save", &json!({"body": "/Users/me/.ssh/id_ed25519"}), &ctx),
+            Decision::Deny(_)
+        ));
+    }
+
     fn wf(steps: &[(&str, &[&str])]) -> WorkflowSpec {
         WorkflowSpec {
             name: "t".into(),
@@ -611,6 +688,10 @@ mod tests {
             budget_usd: None,
             model: None,
             agent: pao_protocol::AgentKind::Mock,
+            parent_session_id: None,
+            batch_approved: false,
+            office_room_id: None,
+            office_task_id: None,
         }
     }
 

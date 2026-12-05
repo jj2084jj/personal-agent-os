@@ -3828,6 +3828,7 @@ dependencies = [
 name = "pao-core"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "hex",
  "pao-protocol",
  "proptest",
@@ -3936,6 +3937,7 @@ dependencies = [
 name = "pao-protocol"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "serde",
  "serde_json",
  "uuid",

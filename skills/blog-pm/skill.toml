@@ -6,6 +6,7 @@ agents = ["claude"]
 platforms = ["macos", "ios", "android"]
 allowed_tools = ["mcp__pao__workflow_run", "mcp__pao__skill_list", "mcp__pao__skill_load", "Read"]
 depends_on = []
+default_room = "blog-room"
 on_failure = "stop_and_report"
 verify = [
   "Brief에 author_id와 AuthorRubric 버전을 명시·고정하고 실행 중 임의 변경 금지",

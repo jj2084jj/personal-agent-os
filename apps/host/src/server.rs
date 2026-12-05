@@ -148,7 +148,12 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
     }
     let scope = role.scope();
     let Some(mut sub) = ctx.gateway.engine.subscribe(resume_from.unwrap_or(0)).await else { return };
-    if !send(&mut socket, &HostMsg::Welcome { protocol: version, latest_seq: sub.latest_seq }).await {
+    if !send(
+        &mut socket,
+        &HostMsg::Welcome { protocol: version, latest_seq: sub.latest_seq, is_owner: matches!(role, Role::Owner) },
+    )
+    .await
+    {
         return;
     }
     for ev in sub.backlog.drain(..) {
@@ -331,6 +336,9 @@ async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScope, query: Q
                         builtin: s.builtin,
                         description: s.manifest.description.clone(),
                         allowed_tools: s.manifest.allowed_tools.clone(),
+                        representative: s.manifest.representative,
+                        companion_skills: s.manifest.companion_skills.clone(),
+                        default_room: s.manifest.default_room.clone(),
                     })
                     .collect(),
             },
@@ -479,6 +487,7 @@ async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScope, query: Q
             Ok(publishes) => QueryResult::UncertainPublishes { publishes },
             Err(e) => err(e),
         },
+        Query::OfficeState => QueryResult::OfficeState { snapshot: pao_protocol::OfficeSnapshotWire::default() },
     }
 }
 

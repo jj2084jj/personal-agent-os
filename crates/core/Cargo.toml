@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 hex = "0.4.3"
 pao-protocol = { version = "0.1.0", path = "../protocol" }
 serde_json = "1.0.154"

@@ -394,7 +394,17 @@ fn stats_compute_provider_usage_aggregates_tokens_and_cost_per_profile() {
     };
 
     let events = vec![
-        ev(s1, EventBody::SessionCreated { agent: AgentKind::Claude, model: None, workspace: "/tmp".into() }),
+        ev(
+            s1,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: "/tmp".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
+        ),
         ev(s1, EventBody::Usage { input_tokens: 100, output_tokens: 50, cost_usd: Some(0.0125) }),
         ev(
             s1,
@@ -406,7 +416,17 @@ fn stats_compute_provider_usage_aggregates_tokens_and_cost_per_profile() {
             },
         ),
         ev(s1, EventBody::Usage { input_tokens: 200, output_tokens: 80, cost_usd: Some(0.025) }),
-        ev(s2, EventBody::SessionCreated { agent: AgentKind::Agy, model: None, workspace: "/tmp".into() }),
+        ev(
+            s2,
+            EventBody::SessionCreated {
+                agent: AgentKind::Agy,
+                model: None,
+                workspace: "/tmp".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
+        ),
         ev(s2, EventBody::Usage { input_tokens: 300, output_tokens: 120, cost_usd: None }),
         ev(s1, EventBody::Usage { input_tokens: 50, output_tokens: 20, cost_usd: Some(0.005) }),
     ];

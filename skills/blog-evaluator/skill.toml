@@ -6,6 +6,7 @@ agents = ["claude"]
 platforms = ["macos", "ios", "android"]
 allowed_tools = ["Read", "mcp__pao__skill_load"]
 depends_on = []
+default_room = "review-room"
 on_failure = "stop_and_report"
 verify = [
   "사실성(supported/partially_supported/contradicted/unverifiable)과 저자 스타일(AuthorRubric)을 엄격히 분리 판정",

@@ -20,7 +20,7 @@ const CONTEXT_LIMIT: usize = 4000;
 impl Engine {
     pub(super) fn apply_workflow(&mut self, ev: &Event) {
         match &ev.body {
-            EventBody::WorkflowStarted { spec } => {
+            EventBody::WorkflowStarted { spec, .. } => {
                 self.ensure_inferred_owner(ev.session_id, &spec.workspace);
                 let states = vec![StepState::Pending; spec.steps.len()];
                 self.workflows.insert(
@@ -35,7 +35,7 @@ impl Engine {
                     },
                 );
             }
-            EventBody::WorkflowStepChanged { step_id, state } => {
+            EventBody::WorkflowStepChanged { step_id, state, .. } => {
                 if let Some(run) = self.workflows.get_mut(&ev.session_id)
                     && let Some(i) = run.spec.steps.iter().position(|s| &s.id == step_id)
                 {
@@ -155,14 +155,36 @@ impl Engine {
         let id = Uuid::now_v7();
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
         self.record_owner(id, scope);
-        self.emit(id, None, EventBody::WorkflowStarted { spec }).map_err(db)?;
+        let parent_session_id = spec.parent_session_id;
+        let batch_approved = spec.batch_approved;
+        let office_room_id = spec.office_room_id.clone();
+        let office_task_id = spec.office_task_id.clone();
+        self.emit(
+            id,
+            None,
+            EventBody::WorkflowStarted { spec, parent_session_id, batch_approved, office_room_id, office_task_id },
+        )
+        .map_err(db)?;
         self.schedule(id).map_err(db)?;
         Ok(Outcome::Ok { session_id: Some(id), task_id: None })
     }
 
     fn step_changed(&mut self, wf: WorkflowId, i: usize, state: StepState) -> pao_store::Result<()> {
-        let step_id = self.workflows[&wf].spec.steps[i].id.clone();
-        self.emit(wf, None, EventBody::WorkflowStepChanged { step_id, state })
+        let step = &self.workflows[&wf].spec.steps[i];
+        let step_id = step.id.clone();
+        let role_id = step.role_id.clone();
+        self.emit(
+            wf,
+            None,
+            EventBody::WorkflowStepChanged {
+                step_id,
+                state,
+                role_id,
+                step_title: None,
+                summary: None,
+                artifact_ids: vec![],
+            },
+        )
     }
 
     /// Start every ready step the limits allow; finish the workflow when nothing is left.
@@ -177,7 +199,11 @@ impl Engine {
             if run.states.iter().all(StepState::is_final) {
                 let failed = run.states.iter().filter(|s| !matches!(s, StepState::Done)).count();
                 let reason = (failed > 0).then(|| format!("{failed} step(s) did not complete"));
-                return self.emit(wf, None, EventBody::WorkflowFinished { ok: failed == 0, reason });
+                return self.emit(
+                    wf,
+                    None,
+                    EventBody::WorkflowFinished { ok: failed == 0, reason, summary: None, awaiting_review: false },
+                );
             }
             if running.len() >= run.spec.max_parallel as usize {
                 return Ok(());

@@ -30,6 +30,12 @@ pub struct Manifest {
     pub verify: Vec<String>,
     #[serde(default)]
     pub evals: Vec<Eval>,
+    #[serde(default)]
+    pub representative: bool,
+    #[serde(default)]
+    pub companion_skills: Vec<String>,
+    #[serde(default)]
+    pub default_room: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -218,6 +224,36 @@ impl Registry {
     /// Union of allowed tools of a skill and its dependencies.
     pub fn allowed_tools(&self, id: &str) -> Result<Vec<String>, String> {
         Ok(self.resolve(id)?.iter().flat_map(|s| s.manifest.allowed_tools.clone()).collect())
+    }
+
+    /// Returns `[id]` followed by unique installed companion skills in deterministic
+    /// recursive order (cycle-safe). Does not alter `allowed_tools`.
+    pub fn companion_chain(&self, id: &str) -> Vec<&Manifest> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        fn visit<'a>(reg: &'a Registry, id: &str, seen: &mut HashSet<String>, out: &mut Vec<&'a Manifest>) {
+            if !seen.insert(id.to_string()) {
+                return;
+            }
+            let Some(skill) = reg.skills.get(id) else {
+                return;
+            };
+            out.push(&skill.manifest);
+            for companion in &skill.manifest.companion_skills {
+                visit(reg, companion, seen, out);
+            }
+        }
+        visit(self, id, &mut seen, &mut out);
+        out
+    }
+
+    /// Returns the skill's default AI Office room ID, or `"general-room"` when unset.
+    pub fn default_room_for(&self, id: &str) -> &str {
+        self.skills
+            .get(id)
+            .and_then(|s| s.manifest.default_room.as_deref())
+            .filter(|room| !room.trim().is_empty())
+            .unwrap_or("general-room")
     }
 
     /// Level 1 of progressive disclosure: one line per skill, put in the system prompt.
@@ -418,5 +454,40 @@ mod tests {
         let r = Registry::load(&d).unwrap();
         let txt = r.load_text("test-skill").unwrap();
         assert_eq!(txt.matches("</skill>").count(), 1);
+    }
+
+    #[test]
+    fn companion_chain_and_default_room_preserve_tool_ceilings() {
+        let r = Registry::load(&tmp()).unwrap();
+
+        let naver = &r.skills["naver-blog"].manifest;
+        assert!(naver.representative);
+        assert_eq!(r.default_room_for("naver-blog"), "blog-room");
+        assert_eq!(r.default_room_for("tistory-blog"), "blog-room");
+        assert_eq!(r.default_room_for("blog-evaluator"), "review-room");
+        assert_eq!(r.default_room_for("image-inspector"), "review-room");
+        assert_eq!(r.default_room_for("browser-operator"), "browser-room");
+        assert_eq!(r.default_room_for("nonexistent-skill"), "general-room");
+
+        let chain_ids: Vec<&str> = r.companion_chain("naver-blog").into_iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            chain_ids,
+            vec!["naver-blog", "blog-pm", "blog-writer", "blog-evaluator", "browser-operator", "image-inspector"]
+        );
+
+        let browser_chain: Vec<&str> =
+            r.companion_chain("browser-operator").into_iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(browser_chain, vec!["browser-operator", "image-inspector"]);
+        assert!(r.companion_chain("unknown-skill").is_empty());
+
+        // Companion chaining must NOT widen allowed_tools of the representative skill itself.
+        let naver_tools = r.allowed_tools("naver-blog").unwrap();
+        assert!(!naver_tools.iter().any(|t| t == "mcp__pao__browser_*" || t == "mcp__pao__workflow_run"));
+
+        // Cycle safety: manually wire a cycle and confirm companion_chain terminates with unique items.
+        let mut cyclic = r;
+        cyclic.skills.get_mut("blog-pm").unwrap().manifest.companion_skills = vec!["naver-blog".into()];
+        let cyclic_ids: Vec<&str> = cyclic.companion_chain("naver-blog").into_iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(cyclic_ids.len(), 6);
     }
 }

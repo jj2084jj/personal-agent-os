@@ -1,6 +1,7 @@
 //! Client ↔ Host wire types. See docs/PROTOCOL.md.
 //! Rule: within a major version, only add fields (with `#[serde(default)]`) or variants.
 
+pub use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -94,6 +95,8 @@ pub enum Query {
     RoutingPreferences,
     /// Lists pending uncertain publish intents requiring manual verification.
     UncertainPublishes,
+    /// Reads the current AI Office snapshot (rooms, tasks, activity feed, schedules).
+    OfficeState,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -110,6 +113,7 @@ pub enum QueryResult {
     Providers { providers: Vec<ProviderStatusWire> },
     RoutingPreferences { preferences: RoutingPreferencesWire },
     UncertainPublishes { publishes: Vec<UncertainPublishWire> },
+    OfficeState { snapshot: OfficeSnapshotWire },
     Error { message: String },
 }
 
@@ -201,6 +205,14 @@ fn default_true() -> bool {
     true
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Owner-configured runtime auto-routing preferences (`ORCH-09`, `ORCH-10`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingPreferencesWire {
@@ -262,6 +274,103 @@ pub struct UncertainPublishWire {
     pub revision_hash: String,
 }
 
+/// Live operational status of an AI Office room (`UX-07`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OfficeRoomStatus {
+    #[default]
+    Idle,
+    Working,
+    AwaitingReview,
+    Blocked,
+}
+
+/// Lifecycle status of an AI Office task card (`UX-07`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OfficeTaskStatus {
+    #[default]
+    InProgress,
+    AwaitingReview,
+    OnHold,
+    Done,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfficeRoomWire {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub avatar_key: String,
+    pub skill_ids: Vec<String>,
+    pub is_default: bool,
+    pub status: OfficeRoomStatus,
+    pub status_bubble: String,
+    pub pending_review_count: u32,
+    pub active_task_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfficeSubtaskWire {
+    pub id: String,
+    pub task_id: String,
+    pub title: String,
+    pub assignee: String,
+    pub done: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfficeTaskWire {
+    pub id: String,
+    pub room_id: String,
+    pub title: String,
+    pub status: OfficeTaskStatus,
+    pub workflow_id: Option<WorkflowId>,
+    pub session_id: Option<SessionId>,
+    pub artifact_ids: Vec<String>,
+    pub summary: String,
+    pub subtasks: Vec<OfficeSubtaskWire>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfficeFeedItemWire {
+    pub id: String,
+    pub room_id: String,
+    pub room_name: String,
+    pub actor: String,
+    pub message: String,
+    pub level: String,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfficeScheduleWire {
+    pub id: String,
+    pub room_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub representative_skill: Option<String>,
+    pub cron_expr: String,
+    pub enabled: bool,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub last_status: Option<String>,
+    pub last_task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct OfficeSnapshotWire {
+    pub rooms: Vec<OfficeRoomWire>,
+    pub tasks: Vec<OfficeTaskWire>,
+    pub feed: Vec<OfficeFeedItemWire>,
+    pub schedules: Vec<OfficeScheduleWire>,
+    pub total_pending_review: u32,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ArtifactContent {
     pub path: PathBuf,
@@ -287,6 +396,12 @@ pub struct SkillInfo {
     pub builtin: bool,
     pub description: String,
     pub allowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub representative: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_room: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -315,10 +430,13 @@ pub struct StatsInfo {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum HostMsg {
     Welcome {
         protocol: u16,
         latest_seq: u64,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        is_owner: bool,
     },
     Event(Event),
     /// Live text stream. Not persisted, no seq; the finished text arrives as `AgentMessage`.
@@ -401,6 +519,54 @@ pub enum Command {
         plan_id: String,
         approve: bool,
     },
+    SaveOfficeRoom {
+        room_id: Option<String>,
+        name: String,
+        description: String,
+        avatar_key: String,
+        skill_ids: Vec<String>,
+    },
+    DeleteOfficeRoom {
+        room_id: String,
+    },
+    CreateOfficeTask {
+        room_id: String,
+        title: String,
+        summary: String,
+    },
+    UpdateOfficeTaskStatus {
+        task_id: String,
+        status: OfficeTaskStatus,
+    },
+    AddOfficeSubtask {
+        task_id: String,
+        title: String,
+        assignee: String,
+    },
+    ToggleOfficeSubtask {
+        task_id: String,
+        subtask_id: String,
+        done: bool,
+    },
+    DeleteOfficeSubtask {
+        task_id: String,
+        subtask_id: String,
+    },
+    SaveOfficeSchedule {
+        schedule_id: Option<String>,
+        room_id: String,
+        name: String,
+        prompt: String,
+        representative_skill: Option<String>,
+        cron_expr: String,
+        enabled: bool,
+    },
+    DeleteOfficeSchedule {
+        schedule_id: String,
+    },
+    RunOfficeScheduleNow {
+        schedule_id: String,
+    },
 }
 
 pub type WorkflowId = Uuid;
@@ -421,6 +587,14 @@ pub struct WorkflowSpec {
     pub model: Option<String>,
     #[serde(default = "default_agent")]
     pub agent: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub batch_approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub office_room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub office_task_id: Option<String>,
 }
 
 fn default_parallel() -> u8 {
@@ -540,6 +714,12 @@ pub enum EventBody {
         agent: AgentKind,
         model: Option<String>,
         workspace: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        hidden_from_sidebar: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        office_room_id: Option<String>,
     },
     /// Agent process started; `resume_token` is the CLI's own session id.
     AgentAttached {
@@ -604,14 +784,34 @@ pub enum EventBody {
     /// Workflow events use the workflow id as `session_id`.
     WorkflowStarted {
         spec: WorkflowSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        batch_approved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        office_room_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        office_task_id: Option<String>,
     },
     WorkflowStepChanged {
         step_id: String,
         state: StepState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        artifact_ids: Vec<String>,
     },
     WorkflowFinished {
         ok: bool,
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        awaiting_review: bool,
     },
     /// The agent loaded a skill; its `allowed_tools` now bound this turn.
     SkillActivated {
@@ -629,11 +829,19 @@ pub enum EventBody {
         title: String,
         steps: Vec<PlannedStepWire>,
         requires_confirmation: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch_approval_notice: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        representative_skill: Option<String>,
     },
     /// Records Owner confirmation or cancellation of a proposed workflow plan (`ORCH-10`).
     WorkflowPlanResolved {
         plan_id: String,
         approved: bool,
+    },
+    /// Broadcasts an updated AI Office snapshot (`UX-07`).
+    OfficeStateUpdated {
+        snapshot: OfficeSnapshotWire,
     },
 }
 

@@ -486,6 +486,7 @@ impl State {
                     QueryResult::UncertainPublishes { publishes } => {
                         self.admin.uncertain_publishes = Some(publishes.clone());
                     }
+                    QueryResult::OfficeState { .. } => {}
                     QueryResult::Done => {}
                     QueryResult::Error { message } => {
                         self.admin.error = Some(message.clone());
@@ -506,7 +507,7 @@ impl State {
 
     fn apply_event(&mut self, e: &Event) {
         match &e.body {
-            EventBody::WorkflowStarted { spec } => {
+            EventBody::WorkflowStarted { spec, .. } => {
                 self.workflows.push(WorkflowView {
                     id: e.session_id,
                     name: spec.name.clone(),
@@ -515,7 +516,7 @@ impl State {
                 });
                 return;
             }
-            EventBody::WorkflowStepChanged { step_id, state } => {
+            EventBody::WorkflowStepChanged { step_id, state, .. } => {
                 if let Some(w) = self.workflows.iter_mut().find(|w| w.id == e.session_id)
                     && let Some(step) = w.steps.iter_mut().find(|(id, _)| id == step_id)
                 {
@@ -523,7 +524,7 @@ impl State {
                 }
                 return;
             }
-            EventBody::WorkflowFinished { ok, reason } => {
+            EventBody::WorkflowFinished { ok, reason, .. } => {
                 if let Some(w) = self.workflows.iter_mut().find(|w| w.id == e.session_id) {
                     w.finished = Some((*ok, reason.clone()));
                 }
@@ -531,7 +532,7 @@ impl State {
             }
             _ => {}
         }
-        if let EventBody::SessionCreated { agent, model, workspace } = &e.body {
+        if let EventBody::SessionCreated { agent, model, workspace, .. } = &e.body {
             if self.session(e.session_id).is_none() {
                 self.sessions.push(Session {
                     id: e.session_id,
@@ -678,7 +679,7 @@ impl State {
                     *resolution = Some(r.clone());
                 }
             }
-            EventBody::WorkflowPlanProposed { plan_id, title, steps, requires_confirmation } => {
+            EventBody::WorkflowPlanProposed { plan_id, title, steps, requires_confirmation, .. } => {
                 s.items.push(Item::WorkflowPlan {
                     plan_id: plan_id.clone(),
                     title: title.clone(),
@@ -775,7 +776,19 @@ mod tests {
             expires_at: 0,
         };
         for e in [
-            ev(1, s, None, EventBody::SessionCreated { agent: AgentKind::Claude, model: None, workspace: "/w".into() }),
+            ev(
+                1,
+                s,
+                None,
+                EventBody::SessionCreated {
+                    agent: AgentKind::Claude,
+                    model: None,
+                    workspace: "/w".into(),
+                    parent_session_id: None,
+                    hidden_from_sidebar: false,
+                    office_room_id: None,
+                },
+            ),
             ev(2, s, Some(t), EventBody::TaskCreated { text: "안녕".into() }),
             ev(3, s, Some(t), EventBody::TaskStateChanged { state: TaskState::Running }),
             ClientEvent::Host(HostMsg::Delta { session_id: s, task_id: t, text: "반".into() }),
@@ -979,11 +992,34 @@ mod admin_tests {
             budget_usd: None,
             model: None,
             agent: AgentKind::Mock,
+            parent_session_id: None,
+            batch_approved: false,
+            office_room_id: None,
+            office_task_id: None,
         };
         let mut st = State::default();
-        st.apply(&ev(1, EventBody::WorkflowStarted { spec }));
-        st.apply(&ev(2, EventBody::WorkflowStepChanged { step_id: "a".into(), state: StepState::Done }));
-        st.apply(&ev(3, EventBody::WorkflowFinished { ok: true, reason: None }));
+        st.apply(&ev(
+            1,
+            EventBody::WorkflowStarted {
+                spec,
+                parent_session_id: None,
+                batch_approved: false,
+                office_room_id: None,
+                office_task_id: None,
+            },
+        ));
+        st.apply(&ev(
+            2,
+            EventBody::WorkflowStepChanged {
+                step_id: "a".into(),
+                state: StepState::Done,
+                role_id: None,
+                step_title: None,
+                summary: None,
+                artifact_ids: vec![],
+            },
+        ));
+        st.apply(&ev(3, EventBody::WorkflowFinished { ok: true, reason: None, summary: None, awaiting_review: false }));
         assert_eq!(st.workflows[0].steps, vec![("a".to_string(), StepState::Done)]);
         assert_eq!(st.workflows[0].finished, Some((true, None)));
         assert_eq!(st.audit.len(), 3);
@@ -1020,7 +1056,17 @@ mod artifact_tests {
             }))
         };
         let mut st = State::default();
-        st.apply(&ev(1, EventBody::SessionCreated { agent: AgentKind::Mock, model: None, workspace: "/w".into() }));
+        st.apply(&ev(
+            1,
+            EventBody::SessionCreated {
+                agent: AgentKind::Mock,
+                model: None,
+                workspace: "/w".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
+        ));
         st.apply(&ev(
             2,
             EventBody::ToolStarted {
@@ -1065,6 +1111,9 @@ mod artifact_tests {
                 agent: AgentKind::Claude,
                 model: Some(AUTO_MODEL_ID.into()),
                 workspace: "/w".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
             },
         ));
         st.apply(&ev_at(2, 2_000, Some(t1), EventBody::TaskCreated { text: "설계해줘".into() }));
@@ -1145,6 +1194,8 @@ mod artifact_tests {
                 title: "복합 작업 계획".into(),
                 steps: vec![step.clone()],
                 requires_confirmation: true,
+                batch_approval_notice: None,
+                representative_skill: None,
             },
         ));
         st.apply(&ev_at(

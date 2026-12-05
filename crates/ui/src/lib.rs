@@ -6605,8 +6605,8 @@ fn event_label(b: &EventBody) -> String {
         }
         EventBody::Usage { cost_usd, .. } => format!("사용량 ${:.4}", cost_usd.unwrap_or(0.0)),
         EventBody::SkillActivated { skill_id, .. } => format!("스킬 활성화 {skill_id}"),
-        EventBody::WorkflowStarted { spec } => format!("워크플로 시작 {}", spec.name),
-        EventBody::WorkflowStepChanged { step_id, state } => format!("워크플로 단계 {step_id} → {state:?}"),
+        EventBody::WorkflowStarted { spec, .. } => format!("워크플로 시작 {}", spec.name),
+        EventBody::WorkflowStepChanged { step_id, state, .. } => format!("워크플로 단계 {step_id} → {state:?}"),
         EventBody::WorkflowFinished { ok, .. } => format!("워크플로 종료 ok={ok}"),
         EventBody::ModelChanged { model } => {
             format!("모델 변경 → {}", model.as_deref().unwrap_or("기본"))
@@ -6628,6 +6628,9 @@ fn event_label(b: &EventBody) -> String {
         }
         EventBody::WorkflowPlanResolved { plan_id, approved } => {
             format!("작업 계획 {} ({})", if *approved { "승인" } else { "취소" }, short(plan_id))
+        }
+        EventBody::OfficeStateUpdated { snapshot } => {
+            format!("AI 오피스 상태 갱신 (방 {}개)", snapshot.rooms.len())
         }
     }
 }

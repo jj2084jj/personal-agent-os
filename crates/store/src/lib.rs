@@ -1220,7 +1220,14 @@ mod tests {
                 .append(
                     s,
                     None,
-                    EventBody::SessionCreated { agent: AgentKind::Mock, model: None, workspace: "/tmp".into() },
+                    EventBody::SessionCreated {
+                        agent: AgentKind::Mock,
+                        model: None,
+                        workspace: "/tmp".into(),
+                        parent_session_id: None,
+                        hidden_from_sidebar: false,
+                        office_room_id: None,
+                    },
                 )
                 .unwrap();
             let e2 = store.append(s, Some(t), EventBody::TaskStateChanged { state: TaskState::Running }).unwrap();

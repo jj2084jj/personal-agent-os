@@ -1598,6 +1598,9 @@ mod tests {
                 agent: AgentKind::Claude,
                 model: Some("sonnet".into()),
                 workspace: "/work".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
             },
         ));
         app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
@@ -1642,13 +1645,27 @@ mod tests {
             1,
             s1,
             None,
-            EventBody::SessionCreated { agent: AgentKind::Mock, model: None, workspace: "/a".into() },
+            EventBody::SessionCreated {
+                agent: AgentKind::Mock,
+                model: None,
+                workspace: "/a".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
         ));
         app.on_event(&host_ev(
             2,
             s2,
             None,
-            EventBody::SessionCreated { agent: AgentKind::Mock, model: None, workspace: "/b".into() },
+            EventBody::SessionCreated {
+                agent: AgentKind::Mock,
+                model: None,
+                workspace: "/b".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
         ));
 
         // Select s1; canceling with no running task fails cleanly.
@@ -1682,7 +1699,14 @@ mod tests {
             1,
             sid,
             None,
-            EventBody::SessionCreated { agent: AgentKind::Mock, model: None, workspace: "/w".into() },
+            EventBody::SessionCreated {
+                agent: AgentKind::Mock,
+                model: None,
+                workspace: "/w".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
         ));
         assert_eq!(app.admin_panel().audit.len(), 1, "events reach the audit trail");
     }
@@ -1696,7 +1720,14 @@ mod tests {
             1,
             sid,
             None,
-            EventBody::SessionCreated { agent: AgentKind::Mock, model: Some("m".into()), workspace: "/w".into() },
+            EventBody::SessionCreated {
+                agent: AgentKind::Mock,
+                model: Some("m".into()),
+                workspace: "/w".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
         ));
         let snap = app.snapshot();
         assert!(snap.connected && snap.pending_approvals.is_empty());
@@ -1755,6 +1786,9 @@ mod tests {
                 agent: AgentKind::Claude,
                 model: Some("sonnet".into()),
                 workspace: "/proj".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
             },
         ));
         app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
@@ -1817,8 +1851,23 @@ mod tests {
             budget_usd: Some(1.0),
             model: None,
             agent: AgentKind::Mock,
+            parent_session_id: None,
+            batch_approved: false,
+            office_room_id: None,
+            office_task_id: None,
         };
-        app.on_event(&host_ev(7, wid, None, EventBody::WorkflowStarted { spec: wf_spec }));
+        app.on_event(&host_ev(
+            7,
+            wid,
+            None,
+            EventBody::WorkflowStarted {
+                spec: wf_spec,
+                parent_session_id: None,
+                batch_approved: false,
+                office_room_id: None,
+                office_task_id: None,
+            },
+        ));
 
         // Dispatch admin & artifact queries through MockTransport and populate the query cache.
         for intent in [
@@ -1844,6 +1893,9 @@ mod tests {
                     builtin: true,
                     description: "Blog writer".into(),
                     allowed_tools: vec!["Read".into()],
+                    representative: false,
+                    companion_skills: vec![],
+                    default_room: None,
                 }],
             },
             QueryResult::Accounts {
@@ -2032,6 +2084,9 @@ mod tests {
                 agent: AgentKind::Claude,
                 model: Some("sonnet".into()),
                 workspace: "/web".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
             },
         ));
         let DispatchAck::CommandSent(cmd2) = app
@@ -2048,6 +2103,9 @@ mod tests {
                 agent: AgentKind::Claude,
                 model: Some("opus".into()),
                 workspace: "/blog".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
             },
         ));
         app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
@@ -2058,7 +2116,14 @@ mod tests {
             3,
             s3,
             None,
-            EventBody::SessionCreated { agent: AgentKind::Claude, model: None, workspace: "/chat".into() },
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: "/chat".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
         ));
         app.dispatch(AppIntent::SetSessionMode { session_id: s3, mode: SessionMode::GeneralChat }).unwrap();
         app.dispatch(AppIntent::RenameSession { session_id: s2, title: Some("성수동 맛집 리뷰".into()) }).unwrap();
@@ -2347,7 +2412,14 @@ mod tests {
             1,
             sid,
             None,
-            EventBody::SessionCreated { agent: AgentKind::Mock, model: None, workspace: "/w".into() },
+            EventBody::SessionCreated {
+                agent: AgentKind::Mock,
+                model: None,
+                workspace: "/w".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
         ));
 
         let total = DEFAULT_CHAT_PAGE_SIZE + 25;
@@ -2403,6 +2475,9 @@ mod tests {
                 agent: AgentKind::Agy,
                 model: Some("gemini-2.5-pro".into()),
                 workspace: "/agy-ws".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
             },
         ));
 
@@ -2455,6 +2530,9 @@ mod tests {
                 agent: AgentKind::Claude,
                 model: Some("sonnet".into()),
                 workspace: "/w".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
             },
         ));
 
@@ -2502,6 +2580,9 @@ mod tests {
                 agent: AgentKind::Claude,
                 model: Some(AUTO_MODEL_ID.into()),
                 workspace: "/w".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
             },
         ));
         assert!(app.snapshot().active_session.unwrap().active_activity.is_none());
@@ -2603,6 +2684,9 @@ mod tests {
                 agent: AgentKind::Claude,
                 model: Some(AUTO_MODEL_ID.into()),
                 workspace: "/w".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
             },
         ));
 
@@ -2626,6 +2710,8 @@ mod tests {
                 title: "멀티 스텝 자동 실행".into(),
                 steps: vec![step.clone()],
                 requires_confirmation: true,
+                batch_approval_notice: None,
+                representative_skill: None,
             },
         ));
         assert!(app.snapshot().active_session.unwrap().items.contains(&Item::WorkflowPlan {
@@ -2801,6 +2887,9 @@ mod tests {
                 agent: AgentKind::Agy,
                 model: Some("auto".into()),
                 workspace: "/work".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
             },
         })));
         app.on_event(&ClientEvent::Host(HostMsg::CommandResult {
@@ -2846,6 +2935,9 @@ mod tests {
                 agent: AgentKind::Codex,
                 model: Some("gpt-4.1".into()),
                 workspace: "/work".into(),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
             },
         })));
         app.on_event(&ClientEvent::Host(HostMsg::CommandResult {

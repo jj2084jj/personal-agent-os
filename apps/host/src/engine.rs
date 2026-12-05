@@ -485,7 +485,7 @@ impl Engine {
     /// Projection update. Must stay deterministic: it runs on replay too.
     fn apply(&mut self, ev: &Event) {
         match &ev.body {
-            EventBody::SessionCreated { agent, model, workspace } => {
+            EventBody::SessionCreated { agent, model, workspace, .. } => {
                 self.ensure_inferred_owner(ev.session_id, workspace);
                 self.sessions.insert(
                     ev.session_id,
@@ -953,6 +953,18 @@ impl Engine {
                     Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
                 }
             }
+            Command::SaveOfficeRoom { .. }
+            | Command::DeleteOfficeRoom { .. }
+            | Command::CreateOfficeTask { .. }
+            | Command::UpdateOfficeTaskStatus { .. }
+            | Command::AddOfficeSubtask { .. }
+            | Command::ToggleOfficeSubtask { .. }
+            | Command::DeleteOfficeSubtask { .. }
+            | Command::SaveOfficeSchedule { .. }
+            | Command::DeleteOfficeSchedule { .. }
+            | Command::RunOfficeScheduleNow { .. } => {
+                Err(err(ErrorCode::InvalidState, "AI Office commands are not yet enabled"))
+            }
         }
     }
 
@@ -975,7 +987,19 @@ impl Engine {
         }
         let id = Uuid::now_v7();
         self.record_owner(id, scope);
-        self.emit(id, None, EventBody::SessionCreated { agent, model, workspace }).map_err(db)?;
+        self.emit(
+            id,
+            None,
+            EventBody::SessionCreated {
+                agent,
+                model,
+                workspace,
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
+        )
+        .map_err(db)?;
         Ok(Outcome::Ok { session_id: Some(id), task_id: None })
     }
 
@@ -1254,6 +1278,10 @@ impl Engine {
             budget_usd: self.cfg.task_budget_usd,
             model: None,
             agent,
+            parent_session_id: Some(session_id),
+            batch_approved: false,
+            office_room_id: None,
+            office_task_id: None,
         };
         if let Err(reason) = pao_core::validate_workflow(&spec) {
             self.set_state(task_id, TaskState::Failed { reason: reason.clone() }).map_err(db)?;
@@ -1285,6 +1313,8 @@ impl Engine {
                 title: title.clone(),
                 steps: wire_steps.clone(),
                 requires_confirmation,
+                batch_approval_notice: None,
+                representative_skill: None,
             },
         )
         .map_err(db)?;
@@ -2144,6 +2174,7 @@ impl Engine {
                     workspace: &s.workspace,
                     session_allowed: &s.allowed,
                     skill_tools: s.skill_tools.as_deref(),
+                    batch_approved_workflow: false,
                 },
             )
         };
