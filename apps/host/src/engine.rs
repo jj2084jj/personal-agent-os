@@ -269,6 +269,8 @@ struct FallbackCandidate {
 
 const PENDING_PLAN_TTL_MS: i64 = 15 * 60 * 1000;
 const MAX_PENDING_PLANS: usize = 32;
+pub(super) const MAX_TASK_ARTIFACTS: usize = 32;
+pub(super) const MAX_ARTIFACT_ID_BYTES: usize = 256;
 
 #[derive(Clone, Debug)]
 struct PendingWorkflowPlan {
@@ -290,6 +292,8 @@ struct Session {
     workspace: PathBuf,
     /// True when this session belongs to a workflow with one-time batch approval (`ORCH-13`).
     batch_approved_workflow: bool,
+    /// Optional orchestration role ID (`AgentRegistry` fixed ceiling enforced in `on_approval_request`).
+    role_id: Option<String>,
     resume_token: Option<String>,
     agent_handle: Option<AgentHandle>,
     generation: u64,
@@ -359,6 +363,7 @@ pub struct Engine {
     tasks: HashMap<TaskId, (SessionId, TaskState)>,
     pending: HashMap<ApprovalId, Pending>,
     skills: pao_skills::Registry,
+    agent_registry: pao_core::orchestration::AgentRegistry,
     providers: ProviderRegistry,
     routing_preferences: RoutingPreferencesWire,
     pending_workflow_plans: HashMap<String, PendingWorkflowPlan>,
@@ -409,6 +414,7 @@ impl Engine {
             tasks: HashMap::new(),
             pending: HashMap::new(),
             skills: pao_skills::Registry::load(&cfg_dir).map_err(pao_store::Error::InvalidParameterName)?,
+            agent_registry: pao_core::orchestration::AgentRegistry::with_defaults(),
             providers: load_provider_registry(&cfg_dir),
             routing_preferences: load_routing_preferences(&cfg_dir),
             pending_workflow_plans: HashMap::new(),
@@ -534,6 +540,7 @@ impl Engine {
                         requested_model: model.clone(),
                         workspace: workspace.clone(),
                         batch_approved_workflow: false,
+                        role_id: None,
                         resume_token: None,
                         agent_handle: None,
                         generation: 0,
@@ -631,10 +638,13 @@ impl Engine {
                     && *ok
                 {
                     let artifact = candidate.or_else(|| extract_artifact_from_tool_output(&tool_name, output));
-                    if let Some(item) = artifact {
-                        let entry = self.task_artifacts.entry(t).or_default();
-                        if !entry.iter().any(|existing| existing == &item) {
-                            entry.push(item);
+                    if let Some(raw_item) = artifact {
+                        let item = truncate_artifact_id(&raw_item);
+                        if !item.is_empty() {
+                            let entry = self.task_artifacts.entry(t).or_default();
+                            if entry.len() < MAX_TASK_ARTIFACTS && !entry.iter().any(|existing| existing == &item) {
+                                entry.push(item);
+                            }
                         }
                     }
                 }
@@ -1009,7 +1019,10 @@ impl Engine {
                     let mut spec = plan.spec;
                     spec.parent_session_id = Some(session_id);
                     let plan_owner = self.owner_of(session_id);
-                    if plan.representative_skill.is_some() && matches!(plan_owner, OwnershipScope::Owner) {
+                    if plan.representative_skill.is_some()
+                        && matches!(scope, OwnershipScope::Owner)
+                        && matches!(plan_owner, OwnershipScope::Owner)
+                    {
                         spec.batch_approved = true;
                     }
                     pao_core::validate_workflow(&spec).map_err(|m| err(ErrorCode::BadRequest, m))?;
@@ -1046,7 +1059,7 @@ impl Engine {
         workspace: PathBuf,
         scope: OwnershipScope,
     ) -> Res {
-        self.create_session_with_meta(agent, model, workspace, scope, None, false, None, false)
+        self.create_session_with_meta(agent, model, workspace, scope, None, false, None, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1060,6 +1073,7 @@ impl Engine {
         hidden_from_sidebar: bool,
         office_room_id: Option<String>,
         batch_approved_workflow: bool,
+        role_id: Option<String>,
     ) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
         validate_model(model.as_deref())?;
@@ -1086,8 +1100,11 @@ impl Engine {
             },
         )
         .map_err(db)?;
-        if batch_approved_workflow && let Some(s) = self.sessions.get_mut(&id) {
-            s.batch_approved_workflow = true;
+        if let Some(s) = self.sessions.get_mut(&id) {
+            if batch_approved_workflow {
+                s.batch_approved_workflow = true;
+            }
+            s.role_id = role_id;
         }
         Ok(Outcome::Ok { session_id: Some(id), task_id: None })
     }
@@ -1429,7 +1446,8 @@ impl Engine {
             model: None,
             agent,
             parent_session_id: Some(session_id),
-            batch_approved: is_owner && representative_skill.is_some(),
+            // Never grant batch approval without explicit Owner plan approval (`ORCH-13`).
+            batch_approved: false,
             office_room_id: if is_owner { office_room_id } else { None },
             office_task_id: None,
         };
@@ -1758,13 +1776,25 @@ impl Engine {
         task_id: TaskId,
         route: Option<RouteAttributionWire>,
     ) -> Res {
+        let probe = text.clone();
+        self.start_task_with_id_and_probe(session_id, text, task_id, route, &probe)
+    }
+
+    fn start_task_with_id_and_probe(
+        &mut self,
+        session_id: SessionId,
+        text: String,
+        task_id: TaskId,
+        route: Option<RouteAttributionWire>,
+        trusted_skill_probe: &str,
+    ) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
         self.validate_session_ready_for_task(session_id)?;
         self.emit(session_id, Some(task_id), EventBody::TaskCreated { text: text.clone() }).map_err(db)?;
         if let Some(attribution) = route {
             self.emit(session_id, Some(task_id), EventBody::RouteAssigned { attribution }).map_err(db)?;
         }
-        if self.init_turn_safety_and_check_mcp_gate(session_id, task_id, &text).map_err(db)? {
+        if self.init_turn_safety_and_check_mcp_gate(session_id, task_id, trusted_skill_probe).map_err(db)? {
             return Ok(Outcome::Ok { session_id: Some(session_id), task_id: Some(task_id) });
         }
         if let Err(e) = self.ensure_agent(session_id) {
@@ -1885,15 +1915,6 @@ impl Engine {
                 if trimmed.is_empty() { device_id } else { trimmed.to_string() }
             }
         };
-        let mcp = self.cfg.mcp.clone().map(|(bin, ego)| pao_agents::McpServer {
-            command: bin,
-            args: vec!["mcp".into(), "--session".into(), session_id.to_string()],
-            env: vec![
-                ("PAO_HOME".into(), self.cfg.data_dir.display().to_string()),
-                ("PAO_EGO_BIN".into(), ego.display().to_string()),
-                ("PAO_AUTHOR_ID".into(), author_id),
-            ],
-        });
         if self.sessions[&session_id].agent_handle.is_some() {
             return Ok(());
         }
@@ -1901,6 +1922,23 @@ impl Engine {
         let profile_id = self.sessions[&session_id].profile_id.clone();
         let agent = self.sessions[&session_id].agent;
         let needs_handoff = self.sessions[&session_id].pending_handoff;
+        let mcp = self.cfg.mcp.clone().map(|(bin, ego)| {
+            let mut env = vec![
+                ("PAO_HOME".into(), self.cfg.data_dir.display().to_string()),
+                ("PAO_EGO_BIN".into(), ego.display().to_string()),
+                ("PAO_AUTHOR_ID".into(), author_id),
+            ];
+            // Runtimes without host pre-execution permission hooks (e.g. Codex CLI) MUST NOT
+            // expose or execute `ALWAYS_ASK` MCP tools (`blog_publish`, `browser_login`, `browser_resume`).
+            if !supports_permission_hook(agent) {
+                env.push(("PAO_MCP_BLOCK_ALWAYS_ASK".into(), "1".into()));
+            }
+            pao_agents::McpServer {
+                command: bin,
+                args: vec!["mcp".into(), "--session".into(), session_id.to_string()],
+                env,
+            }
+        });
         let api = self.resolve_direct_api_config(&profile_id);
         let handoff_messages =
             if needs_handoff || api.is_some() { self.build_handoff_messages(session_id) } else { vec![] };
@@ -2325,17 +2363,18 @@ impl Engine {
         }
         let decision = {
             let s = &self.sessions[&session_id];
-            pao_core::evaluate(
-                &tool,
-                &input,
-                &PolicyCtx {
-                    host_data_dir: &self.cfg.data_dir,
-                    workspace: &s.workspace,
-                    session_allowed: &s.allowed,
-                    skill_tools: s.skill_tools.as_deref(),
-                    batch_approved_workflow: s.batch_approved_workflow,
-                },
-            )
+            let ctx = PolicyCtx {
+                host_data_dir: &self.cfg.data_dir,
+                workspace: &s.workspace,
+                session_allowed: &s.allowed,
+                skill_tools: s.skill_tools.as_deref(),
+                batch_approved_workflow: s.batch_approved_workflow,
+            };
+            if let Some(profile) = s.role_id.as_deref().and_then(|id| self.agent_registry.get(id)) {
+                pao_core::orchestration::evaluate_agent_action(profile, &tool, &input, &ctx)
+            } else {
+                pao_core::evaluate(&tool, &input, &ctx)
+            }
         };
         if !matches!(decision, Decision::Deny(_)) {
             let high_cost_tripped = if is_high_cost_visual_tool(&tool, &input) {
@@ -2415,11 +2454,30 @@ impl Engine {
         );
         self.emit(session_id, Some(task_id), EventBody::PolicyDecision { tool, allowed, reason })?;
         if let Some((skill_id, version, allowed_tools)) = skill {
-            if let Some(s) = self.sessions.get_mut(&session_id) {
-                s.skill_tools = Some(allowed_tools.clone());
+            let effective_tools = if let Some(s) = self.sessions.get_mut(&session_id) {
+                let mut narrowed = match s.skill_tools.as_deref() {
+                    Some(existing) => pao_core::intersect_tool_patterns(existing, &allowed_tools),
+                    None => allowed_tools,
+                };
+                if let Some(profile) = s
+                    .role_id
+                    .as_deref()
+                    .and_then(|id| self.agent_registry.get(id))
+                    .filter(|p| p.plane == pao_core::orchestration::AgentPlane::Runtime)
+                {
+                    narrowed = filter_tools_against_profile(&narrowed, profile);
+                }
+                s.skill_tools = Some(narrowed.clone());
                 s.active_skill_id = Some(skill_id.clone());
-            }
-            self.emit(session_id, Some(task_id), EventBody::SkillActivated { skill_id, version, allowed_tools })?;
+                narrowed
+            } else {
+                allowed_tools
+            };
+            self.emit(
+                session_id,
+                Some(task_id),
+                EventBody::SkillActivated { skill_id, version, allowed_tools: effective_tools },
+            )?;
         }
         Ok(())
     }
@@ -2580,6 +2638,33 @@ pub fn detect_required_skill_for_prompt(prompt: &str, skills: &pao_skills::Regis
         return Some("tistory-blog".to_string());
     }
     None
+}
+
+fn filter_tools_against_profile(patterns: &[String], profile: &pao_core::orchestration::AgentProfile) -> Vec<String> {
+    let intersected = pao_core::intersect_tool_patterns(patterns, &profile.capabilities.allowed_tools);
+    intersected
+        .into_iter()
+        .filter(|pat| match pat.strip_suffix('*') {
+            Some(prefix) => !pao_core::tool_matches(&profile.capabilities.denied_tools, prefix),
+            None => profile.capabilities.permits_tool(pat).is_ok(),
+        })
+        .collect()
+}
+
+fn truncate_artifact_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= MAX_ARTIFACT_ID_BYTES {
+        return trimmed.to_string();
+    }
+    let mut end = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > MAX_ARTIFACT_ID_BYTES {
+            break;
+        }
+        end = next;
+    }
+    trimmed[..end].to_string()
 }
 
 fn extract_artifact_from_tool_input(tool: &str, input: &Value) -> Option<String> {

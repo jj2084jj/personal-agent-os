@@ -50,7 +50,17 @@ impl Engine {
 
     pub(super) fn emit_office_state(&mut self) -> pao_store::Result<OfficeSnapshotWire> {
         let snapshot = self.office_snapshot()?;
-        self.emit(Uuid::nil(), None, EventBody::OfficeStateUpdated { snapshot: snapshot.clone() })?;
+        // Live-only broadcast (`seq: 0`): AI Office tables are already durable in SQLite,
+        // so do not bloat the append-only `events` table with full snapshot blobs.
+        let ev = Event {
+            id: Uuid::now_v7(),
+            seq: 0,
+            at: now_ms(),
+            session_id: Uuid::nil(),
+            task_id: None,
+            body: EventBody::OfficeStateUpdated { snapshot: snapshot.clone() },
+        };
+        let _ = self.live.send(HostMsg::Event(ev));
         Ok(snapshot)
     }
 
@@ -297,7 +307,22 @@ impl Engine {
 
     pub(super) fn trigger_office_schedule(&mut self, schedule: OfficeScheduleWire) -> Res {
         self.ensure_office_rooms_seeded().map_err(office_store_err)?;
-        let workspace = self.resolve_schedule_workspace(&schedule.id)?;
+        let workspace = match self.resolve_schedule_workspace(&schedule.id) {
+            Ok(ws) => ws,
+            Err(outcome) => {
+                // Advance `next_run_at` so `Msg::Tick` never spins in a 200ms retry loop.
+                let _ = self.store.mark_office_schedule_ran(&schedule.id, now_utc(), "failed", None);
+                let _ = self.store.append_office_feed(
+                    &schedule.room_id,
+                    "",
+                    "scheduler",
+                    &format!("정기 작업 워크스페이스 준비 실패: {}", schedule.name),
+                    "warn",
+                );
+                let _ = self.emit_office_state();
+                return Err(outcome);
+            }
+        };
         let role_id = schedule.representative_skill.clone().or_else(|| match schedule.room_id.as_str() {
             "blog-room" => Some("blog-writer".to_string()),
             "browser-room" => Some("browser-operator".to_string()),
@@ -326,7 +351,7 @@ impl Engine {
                 agent: Some(AgentKind::Claude),
             }],
             max_parallel: 1,
-            budget_usd: self.cfg.task_budget_usd,
+            budget_usd: self.cfg.task_budget_usd.or(Some(2.0)),
             model: None,
             agent: AgentKind::Claude,
             parent_session_id: None,
@@ -374,12 +399,16 @@ impl Engine {
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
             .take(64)
             .collect();
-        let dir = std::env::temp_dir().join("pao-office-schedules").join(if safe_id.is_empty() {
-            "default".to_string()
-        } else {
-            safe_id
-        });
+        let root = std::env::temp_dir().join("pao-office-schedules");
+        let dir = root.join(if safe_id.is_empty() { "default".to_string() } else { safe_id });
         std::fs::create_dir_all(&dir).map_err(|e| err(ErrorCode::Internal, format!("schedule workspace: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| err(ErrorCode::Internal, format!("schedule workspace permissions: {e}")))?;
+        }
         let canon = dir.canonicalize().map_err(|e| err(ErrorCode::Internal, format!("schedule workspace: {e}")))?;
         if is_forbidden_host_data_path(&canon, &self.cfg.data_dir) {
             return Err(err(ErrorCode::BadRequest, "schedule workspace cannot be inside host data dir"));

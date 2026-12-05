@@ -97,6 +97,7 @@ async fn main() -> anyhow::Result<()> {
                 session_name: format!("pao {}", &session[..session.len().min(13)]),
                 session_id: session,
                 author_id,
+                block_always_ask: pao_host::mcp::block_always_ask_from_env(),
             })
             .await?;
         }

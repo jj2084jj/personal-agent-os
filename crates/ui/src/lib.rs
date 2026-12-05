@@ -868,7 +868,6 @@ impl ChatApp {
                 let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::UncertainPublishes));
                 let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Providers));
                 let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Skills));
-                let _ = self.facade.dispatch(AppIntent::RefreshOffice);
             }
             ClientEvent::Host(HostMsg::CommandResult { cmd_id, outcome: Outcome::Ok { session_id: Some(_), .. } })
                 if self.facade.is_pending_create(*cmd_id) =>
@@ -908,6 +907,9 @@ impl ChatApp {
             }
         }
         self.facade.on_event(&ev);
+        if matches!(ev, ClientEvent::Host(HostMsg::Welcome { is_owner: true, .. })) {
+            let _ = self.facade.dispatch(AppIntent::RefreshOffice);
+        }
         let offset = self.scroll.offset();
         let max_offset = self.scroll.max_offset();
         if max_offset.y > px(0.) && (max_offset.y + offset.y) > px(24.) {

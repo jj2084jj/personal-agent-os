@@ -743,6 +743,7 @@ fn facade_error_code(err: &FacadeError) -> &'static str {
 fn ack_label(ack: DispatchAck) -> String {
     match ack {
         DispatchAck::LocalStateChanged => "local_state_changed".into(),
+        DispatchAck::NoOp => "no_op".into(),
         DispatchAck::CommandSent(id) => format!("command_sent:{id}"),
         DispatchAck::QuerySent(id) => format!("query_sent:{id}"),
     }

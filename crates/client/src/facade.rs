@@ -641,6 +641,8 @@ pub enum AdminResource {
 pub enum DispatchAck {
     /// Local UI state changed; no network call needed.
     LocalStateChanged,
+    /// Intent intentionally skipped with no state change or network call.
+    NoOp,
     /// Host command queued with idempotent `CommandId`.
     CommandSent(CommandId),
     /// Host read/admin query sent with `Uuid`.
@@ -1135,6 +1137,9 @@ impl<T: CommandTransport> AppFacade<T> {
             AppIntent::SelectSection(section) => {
                 self.section = section;
                 if section == AppSection::Office && self.state.connected && self.transport.is_some() {
+                    if !self.state.is_owner {
+                        return Ok(DispatchAck::NoOp);
+                    }
                     if self.state.admin.skills.is_none() {
                         let _ = self.send_query(Query::Skills);
                     }
@@ -1452,7 +1457,12 @@ impl<T: CommandTransport> AppFacade<T> {
                 self.visible_item_limits.insert(session_id, next);
                 Ok(DispatchAck::LocalStateChanged)
             }
-            AppIntent::RefreshOffice => Ok(DispatchAck::QuerySent(self.send_query(Query::OfficeState)?)),
+            AppIntent::RefreshOffice => {
+                if !self.state.is_owner {
+                    return Ok(DispatchAck::NoOp);
+                }
+                Ok(DispatchAck::QuerySent(self.send_query(Query::OfficeState)?))
+            }
             AppIntent::SelectOfficeTab(tab) => {
                 self.office_tab = tab;
                 Ok(DispatchAck::LocalStateChanged)
@@ -3882,8 +3892,15 @@ mod tests {
             "guest rejections must not emit any host commands"
         );
 
-        // Guest can still read/refresh Office and switch tabs/filters locally.
-        assert!(matches!(app.dispatch(AppIntent::RefreshOffice), Ok(DispatchAck::QuerySent(_))));
+        // Guest skips Owner-only `Query::OfficeState` without network noise while local tab switches still work.
+        let queries_before = app.transport.as_ref().unwrap().queries.borrow().len();
+        assert_eq!(app.dispatch(AppIntent::RefreshOffice), Ok(DispatchAck::NoOp));
+        assert_eq!(app.dispatch(AppIntent::SelectSection(AppSection::Office)), Ok(DispatchAck::NoOp));
+        assert_eq!(
+            app.transport.as_ref().unwrap().queries.borrow().len(),
+            queries_before,
+            "guest RefreshOffice / SelectSection(Office) must not send Query::OfficeState"
+        );
         assert_eq!(app.dispatch(AppIntent::SelectOfficeTab(OfficeTab::Schedules)), Ok(DispatchAck::LocalStateChanged));
     }
 }

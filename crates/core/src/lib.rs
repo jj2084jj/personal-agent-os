@@ -64,6 +64,49 @@ pub fn tool_matches(patterns: &[String], tool: &str) -> bool {
     })
 }
 
+/// Computes the intersection of two tool-pattern lists (exact names or `prefix*`).
+/// Used so dynamically loading an additional skill can only narrow, never widen, active tools.
+pub fn intersect_tool_patterns(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in a {
+        for q in b {
+            let hit = match (p.strip_suffix('*'), q.strip_suffix('*')) {
+                (Some(pp), Some(qp)) => {
+                    if pp.starts_with(qp) {
+                        Some(p.clone())
+                    } else if qp.starts_with(pp) {
+                        Some(q.clone())
+                    } else {
+                        None
+                    }
+                }
+                (Some(pp), None) => q.starts_with(pp).then(|| q.clone()),
+                (None, Some(qp)) => p.starts_with(qp).then(|| p.clone()),
+                (None, None) => (p == q).then(|| p.clone()),
+            };
+            if let Some(pat) = hit
+                && !out.contains(&pat)
+            {
+                out.push(pat);
+            }
+        }
+    }
+    out
+}
+
+/// Detects indirect publish clicks/key-presses on browser UI elements so `batch_approved_workflow`
+/// and `session_allowed` can never bypass explicit publish approval (`ORCH-13`, `POL-PUB-04`).
+pub fn looks_like_publish_action(tool: &str, input: &Value) -> bool {
+    if !matches!(tool, "mcp__pao__browser_click" | "mcp__pao__browser_press") {
+        return false;
+    }
+    const PUBLISH_CUES: &[&str] = &["publish", "발행", "게시", "공개하기", "submit-publish", "submit_publish"];
+    ["target", "label", "text", "selector"].iter().filter_map(|k| input.get(*k).and_then(Value::as_str)).any(|val| {
+        let lower = val.to_lowercase();
+        PUBLISH_CUES.iter().any(|cue| lower.contains(cue))
+    })
+}
+
 // ponytail: substring match on the serialized input. Stops accidents and naive
 // injections, not a determined attacker (`cat ~/.s''sh`). The real boundary is the
 // OS sandbox (ADR-006); this list stays as defense in depth.
@@ -131,11 +174,15 @@ pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
     if matches!(tool, "Read" | "Glob" | "Grep" | "LS") && reads_inside(input, ctx.workspace) {
         return Decision::Allow("read inside workspace".into());
     }
-    if ctx.session_allowed.contains(tool) && !is_always_ask(tool) {
+    let publish_click = looks_like_publish_action(tool, input);
+    if ctx.session_allowed.contains(tool) && !is_always_ask(tool) && !publish_click {
         return Decision::Allow("approved for session".into());
     }
-    if ctx.batch_approved_workflow && !is_always_ask(tool) && is_batch_approvable_tool(tool) {
+    if ctx.batch_approved_workflow && !is_always_ask(tool) && !publish_click && is_batch_approvable_tool(tool) {
         return Decision::Allow("workflow batch approved".into());
+    }
+    if publish_click {
+        return Decision::Ask(Risk::High);
     }
     Decision::Ask(match tool {
         "Read" | "Glob" | "Grep" | "LS" | "mcp__pao__browser_screenshot" => Risk::Low,
@@ -150,8 +197,11 @@ pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
 }
 
 fn touches_host_data_dir(raw: &str, host_data_dir: &Path, workspace: &Path) -> bool {
-    let host_dir = host_data_dir.to_string_lossy();
-    if host_dir.is_empty() || !raw.contains(host_dir.as_ref()) {
+    let normalized = raw.replace("\\\\", "/").replace('\\', "/");
+    let host_dir = host_data_dir.to_string_lossy().replace('\\', "/");
+    let mentions_host_dir = !host_dir.is_empty() && normalized.contains(host_dir.as_str());
+    let mentions_literal_pao = contains_pao_dir_ref(&normalized);
+    if !mentions_host_dir && !mentions_literal_pao {
         return false;
     }
     let dev_root = host_data_dir.join("device-workspaces");
@@ -160,11 +210,38 @@ fn touches_host_data_dir(raw: &str, host_data_dir: &Path, workspace: &Path) -> b
         .ok()
         .and_then(|rel| rel.components().next())
         .is_some_and(|c| matches!(c, Component::Normal(_)));
-    if !is_device_ws || raw.contains("..") {
+    if !is_device_ws || normalized.contains("..") {
         return true;
     }
-    let ws = workspace.to_string_lossy();
-    strip_exact_path_prefix(raw, ws.as_ref()).contains(host_dir.as_ref())
+    let ws = workspace.to_string_lossy().replace('\\', "/");
+    let mut stripped = strip_exact_path_prefix(&normalized, ws.as_str());
+    if let Ok(rel_ws) = workspace.strip_prefix(host_data_dir) {
+        let rel_str = rel_ws.to_string_lossy().replace('\\', "/");
+        if !rel_str.is_empty() {
+            stripped = strip_exact_path_prefix(&stripped, &format!("~/.pao/{rel_str}"));
+            stripped = strip_exact_path_prefix(&stripped, &format!("/.pao/{rel_str}"));
+        }
+    }
+    (!host_dir.is_empty() && stripped.contains(host_dir.as_str())) || contains_pao_dir_ref(&stripped)
+}
+
+fn contains_pao_dir_ref(normalized: &str) -> bool {
+    for pat in ["~/.pao", "/.pao"] {
+        let mut rest = normalized;
+        while let Some(pos) = rest.find(pat) {
+            let after = &rest[pos + pat.len()..];
+            let boundary = after.is_empty()
+                || after.starts_with(|c: char| {
+                    matches!(c, '/' | '"' | '\'' | ';' | ':' | ')' | '}' | ']' | ',' | '&' | '|' | '>' | '<' | '$')
+                        || c.is_whitespace()
+                });
+            if boundary {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
 }
 
 fn strip_exact_path_prefix(raw: &str, prefix: &str) -> String {
@@ -664,6 +741,105 @@ mod tests {
             evaluate("mcp__pao__blog_draft_save", &json!({"body": "/Users/me/.ssh/id_ed25519"}), &ctx),
             Decision::Deny(_)
         ));
+    }
+
+    #[test]
+    fn literal_tilde_pao_is_hard_denied_across_batch_session_allow_and_read() {
+        let all_allowed: HashSet<String> = ["Bash", "Read", "mcp__pao__browser_fill", "mcp__pao__blog_draft_save"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let ctx = PolicyCtx {
+            host_data_dir: Path::new("/tmp/custom-host-data"),
+            workspace: Path::new("/Users/me/proj"),
+            session_allowed: &all_allowed,
+            skill_tools: None,
+            batch_approved_workflow: true,
+        };
+        assert!(matches!(
+            evaluate("mcp__pao__browser_fill", &json!({"target": "#q", "text": "~/.pao/token"}), &ctx),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            evaluate("mcp__pao__blog_draft_save", &json!({"body": "~/.pao/vault.enc"}), &ctx),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(evaluate("Bash", &json!({"command": "cat ~/.pao/token"}), &ctx), Decision::Deny(_)));
+        assert!(matches!(evaluate("Read", &json!({"file_path": "~/.pao/token"}), &ctx), Decision::Deny(_)));
+        assert!(matches!(evaluate("Read", &json!({"file_path": "/other/.pao/events.db"}), &ctx), Decision::Deny(_)));
+        // Workspace `.pao-shots` and `.pao-worktrees` must NOT false-positive as `/.pao`.
+        assert!(matches!(
+            evaluate("Read", &json!({"file_path": "/Users/me/proj/.pao-shots/1-1.png"}), &ctx),
+            Decision::Allow(_)
+        ));
+
+        // Device workspace may access ONLY its own `device-workspaces/<id>` suffix, never other `.pao` files.
+        let dev_ctx = PolicyCtx {
+            host_data_dir: Path::new("/Users/me/.pao"),
+            workspace: Path::new("/Users/me/.pao/device-workspaces/dev-1"),
+            session_allowed: &all_allowed,
+            skill_tools: None,
+            batch_approved_workflow: true,
+        };
+        assert!(matches!(
+            evaluate("Read", &json!({"file_path": "/Users/me/.pao/device-workspaces/dev-1/draft.md"}), &dev_ctx,),
+            Decision::Allow(_)
+        ));
+        assert!(matches!(
+            evaluate("Bash", &json!({"command": "cat ~/.pao/device-workspaces/dev-1/draft.md"}), &dev_ctx),
+            Decision::Allow(_)
+        ));
+        assert!(matches!(
+            evaluate("Bash", &json!({"command": "cat ~/.pao/device-workspaces/dev-2/draft.md"}), &dev_ctx),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(evaluate("Bash", &json!({"command": "cat ~/.pao/token"}), &dev_ctx), Decision::Deny(_)));
+    }
+
+    #[test]
+    fn indirect_publish_browser_clicks_always_ask_even_under_batch_approval() {
+        let allowed: HashSet<String> =
+            ["mcp__pao__browser_click", "mcp__pao__browser_press"].into_iter().map(String::from).collect();
+        let ctx = PolicyCtx {
+            host_data_dir: Path::new("/Users/me/.pao"),
+            workspace: Path::new("/Users/me/proj"),
+            session_allowed: &allowed,
+            skill_tools: None,
+            batch_approved_workflow: true,
+        };
+        for target in ["text=발행", "button:has-text('Publish')", "#submit-publish", "공개하기", "게시하기"] {
+            assert_eq!(
+                evaluate("mcp__pao__browser_click", &json!({"target": target}), &ctx),
+                Decision::Ask(Risk::High),
+                "expected Ask(Risk::High) for publish click {target}"
+            );
+        }
+        assert_eq!(
+            evaluate("mcp__pao__browser_press", &json!({"key": "Enter", "selector": ".btn-publish"}), &ctx),
+            Decision::Ask(Risk::High)
+        );
+        // Draft save / editor focus clicks still auto-allow cleanly under ORCH-13.
+        for safe_target in ["text=임시저장", "#editor", "@12"] {
+            assert!(
+                matches!(
+                    evaluate("mcp__pao__browser_click", &json!({"target": safe_target}), &ctx),
+                    Decision::Allow(_)
+                ),
+                "expected Allow for non-publish click {safe_target}"
+            );
+        }
+    }
+
+    #[test]
+    fn intersect_tool_patterns_only_narrows_never_widens() {
+        let a = vec!["Read".into(), "mcp__pao__browser_*".into()];
+        let b = vec!["mcp__pao__browser_snapshot".into(), "Bash".into()];
+        assert_eq!(intersect_tool_patterns(&a, &b), vec!["mcp__pao__browser_snapshot"]);
+        assert_eq!(
+            intersect_tool_patterns(&["mcp__pao__*".into()], &["mcp__pao__browser_*".into()]),
+            vec!["mcp__pao__browser_*"]
+        );
+        assert!(intersect_tool_patterns(&["Read".into()], &["Bash".into()]).is_empty());
     }
 
     fn wf(steps: &[(&str, &[&str])]) -> WorkflowSpec {

@@ -91,6 +91,16 @@ pub fn parse(toml_src: &str, body: &str) -> Result<Manifest, String> {
     if m.description.len() > 300 {
         return Err(format!("{}: description over 300 chars", m.id));
     }
+    if let Some(room) = m.default_room.as_deref()
+        && !pao_core::is_valid_slug(room, 64)
+    {
+        return Err(format!("{}: bad default_room {room:?}", m.id));
+    }
+    for companion in &m.companion_skills {
+        if !pao_core::is_valid_slug(companion, 64) {
+            return Err(format!("{}: bad companion_skill {companion:?}", m.id));
+        }
+    }
     Ok(m)
 }
 
@@ -444,6 +454,34 @@ mod tests {
         );
         assert!(parse("id = \"ok\"\nname=\"x\"\nversion=\"1.0\"\ndescription=\"d\"\nallowed_tools=[]", "b").is_err());
         assert!(parse("id = \"ok\"\nname=\"x\"\nversion=\"1.0.0\"\ndescription=\"d\"\nallowed_tools=[]", " ").is_err());
+        assert!(
+            parse(
+                "id = \"ok\"\nname=\"x\"\nversion=\"1.0.0\"\ndescription=\"d\"\nallowed_tools=[]\ndefault_room=\"../escape\"",
+                "b"
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                "id = \"ok\"\nname=\"x\"\nversion=\"1.0.0\"\ndescription=\"d\"\nallowed_tools=[]\ndefault_room=\"Bad Room\"",
+                "b"
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                "id = \"ok\"\nname=\"x\"\nversion=\"1.0.0\"\ndescription=\"d\"\nallowed_tools=[]\ncompanion_skills=[\"../evil\"]",
+                "b"
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                "id = \"ok\"\nname=\"x\"\nversion=\"1.0.0\"\ndescription=\"d\"\nallowed_tools=[]\ndefault_room=\"blog-room\"\ncompanion_skills=[\"blog-pm\"]",
+                "b"
+            )
+            .is_ok()
+        );
     }
 
     #[test]

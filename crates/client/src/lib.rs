@@ -284,8 +284,8 @@ async fn run(mut target: Target, mut cmds: UnboundedReceiver<Outgoing>, events: 
                             let Some(t) = t else { break };
                             let Ok(msg) = serde_json::from_str::<HostMsg>(&t) else { continue };
                             match &msg {
-                                HostMsg::Event(e) if e.seq <= last_seq => continue,
-                                HostMsg::Event(e) => last_seq = e.seq,
+                                HostMsg::Event(e) if e.seq > 0 && e.seq <= last_seq => continue,
+                                HostMsg::Event(e) if e.seq > 0 => last_seq = e.seq,
                                 HostMsg::CommandResult { cmd_id, .. } => inflight.retain(|(id, _)| id != cmd_id),
                                 HostMsg::Welcome { .. } => { let _ = events.send(ClientEvent::Connected); }
                                 HostMsg::Error { message, .. } => reason = message.clone(),
