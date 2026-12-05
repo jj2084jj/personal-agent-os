@@ -19,7 +19,7 @@
 - **`[미구현·목표]`**: 아키텍처·마이그레이션 설계 목표이나 현재 저장소에 구현이 없는 항목.
 
 ### 0.3 단일 원천(SSOT) 및 비보장 경계
-- **정책·오케스트레이션 단일 원천**: `.agents/orchestration/registry.json` (version 4), `crates/core/src/lib.rs`, `crates/core/src/orchestration.rs`, `crates/core/src/coordinator.rs`, `docs/DECISIONS.md` (ADR-001 ~ ADR-031), `docs/SECURITY.md`, `docs/policy/` (`ORCH-01`~`ORCH-16`, `UX-01`~`UX-08`).
+- **정책·오케스트레이션 단일 원천**: `.agents/orchestration/registry.json` (version 4), `crates/core/src/lib.rs`, `crates/core/src/orchestration.rs`, `crates/core/src/coordinator.rs`, `docs/DECISIONS.md` (ADR-001 ~ ADR-031), `docs/SECURITY.md`, `docs/policy/` (`ORCH-01`~`ORCH-16`, `UX-01`~`UX-09`).
 - **명시적 비보장 사항 (Out-of-Scope)**:
   1. Host OS 사용자 계정 자체가 탈취된 경우 Host 내부 비밀(`Keychain`, 로컬 토큰 파일)은 보호되지 않는다 (`docs/SECURITY.md` §5, T9).
   2. ADR-006이 명시한 바와 같이, 사용자가 일단 승인한 일반 `Bash` 셸 명령 내부의 동작은 macOS Seatbelt `denyRead` 목록 밖의 일반 홈 디렉터리(`~/Documents` 등) 읽기까지 OS 수준에서 완전히 차단하지 못한다.
