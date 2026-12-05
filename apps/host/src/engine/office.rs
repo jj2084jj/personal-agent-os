@@ -1,0 +1,534 @@
+//! AI Office room management, task/subtask checklist sync, live room bubbles,
+//! activity feed, and explicit recurring schedules (`UX-07`, `ORCH-14`).
+
+use super::*;
+use pao_store::{OfficeScheduleInput, WorkflowTaskUpsert};
+use std::time::SystemTime;
+
+fn now_utc() -> DateTime<Utc> {
+    DateTime::<Utc>::from(SystemTime::now())
+}
+
+fn office_store_err(e: pao_store::Error) -> Outcome {
+    match &e {
+        pao_store::Error::ToSqlConversionFailure(inner) => {
+            let msg = inner.to_string();
+            if msg.contains("not found") { err(ErrorCode::NotFound, msg) } else { err(ErrorCode::BadRequest, msg) }
+        }
+        _ => err(ErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn truncate_bubble(text: &str) -> String {
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = clean.chars().take(60).collect();
+    if clean.chars().count() > 60 {
+        out.push('…');
+    }
+    out
+}
+
+fn task_status_label(status: OfficeTaskStatus) -> &'static str {
+    match status {
+        OfficeTaskStatus::InProgress => "진행 중",
+        OfficeTaskStatus::AwaitingReview => "검수 대기",
+        OfficeTaskStatus::OnHold => "보류",
+        OfficeTaskStatus::Done => "완료",
+    }
+}
+
+impl Engine {
+    pub(super) fn ensure_office_rooms_seeded(&mut self) -> pao_store::Result<()> {
+        let infos = skill_infos_from_registry(&self.skills);
+        self.store.ensure_default_office_rooms(&infos)
+    }
+
+    pub(super) fn office_snapshot(&mut self) -> pao_store::Result<OfficeSnapshotWire> {
+        self.ensure_office_rooms_seeded()?;
+        self.store.office_snapshot(&self.office_bubbles)
+    }
+
+    pub(super) fn emit_office_state(&mut self) -> pao_store::Result<OfficeSnapshotWire> {
+        let snapshot = self.office_snapshot()?;
+        self.emit(Uuid::nil(), None, EventBody::OfficeStateUpdated { snapshot: snapshot.clone() })?;
+        Ok(snapshot)
+    }
+
+    pub(super) fn set_office_room_bubble(
+        &mut self,
+        room_id: &str,
+        status: OfficeRoomStatus,
+        bubble: impl Into<String>,
+    ) {
+        self.office_bubbles.insert(room_id.to_string(), (status, truncate_bubble(&bubble.into())));
+    }
+
+    pub(super) fn clear_office_room_bubble(&mut self, room_id: &str) {
+        self.office_bubbles.remove(room_id);
+    }
+
+    pub(super) fn resolve_office_room_for_workflow(&self, spec: &WorkflowSpec) -> Option<String> {
+        if let Some(room) = spec.office_room_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(room.to_string());
+        }
+        if let Some(skill_id) = detect_required_skill_for_prompt(&spec.name, &self.skills)
+            && let Some(room) = self.skills.skills.get(&skill_id).and_then(|s| s.manifest.default_room.as_deref())
+        {
+            return Some(room.to_string());
+        }
+        for step in &spec.steps {
+            if let Some(role) = step.role_id.as_deref()
+                && let Some(room) = self.skills.skills.get(role).and_then(|s| s.manifest.default_room.as_deref())
+            {
+                return Some(room.to_string());
+            }
+            if let Some(skill_id) = detect_required_skill_for_prompt(&step.prompt, &self.skills)
+                && let Some(room) = self.skills.skills.get(&skill_id).and_then(|s| s.manifest.default_room.as_deref())
+            {
+                return Some(room.to_string());
+            }
+        }
+        None
+    }
+
+    pub(super) fn handle_office_command(&mut self, cmd: Command, scope: &OwnershipScope) -> Res {
+        if !matches!(scope, OwnershipScope::Owner) {
+            return Err(err(ErrorCode::Unauthorized, "only the Mac owner can manage AI Office"));
+        }
+        self.ensure_office_rooms_seeded().map_err(office_store_err)?;
+
+        match cmd {
+            Command::SaveOfficeRoom { room_id, name, description, avatar_key, skill_ids } => {
+                let room = self
+                    .store
+                    .save_office_room(room_id.as_deref(), &name, &description, &avatar_key, &skill_ids)
+                    .map_err(office_store_err)?;
+                let _ = self.store.append_office_feed(
+                    &room.id,
+                    &room.name,
+                    "owner",
+                    &format!("방 설정 저장: {}", room.name),
+                    "info",
+                );
+                self.emit_office_state().map_err(office_store_err)?;
+                Ok(Outcome::Ok { session_id: None, task_id: None })
+            }
+            Command::DeleteOfficeRoom { room_id } => {
+                let prev_name =
+                    self.store.get_office_room(&room_id).map_err(office_store_err)?.map(|r| r.name).unwrap_or_default();
+                let deleted = self.store.delete_office_room(&room_id).map_err(office_store_err)?;
+                if !deleted {
+                    return Err(err(ErrorCode::NotFound, format!("office room not found: {room_id}")));
+                }
+                self.clear_office_room_bubble(&room_id);
+                let label = if prev_name.is_empty() { room_id.as_str() } else { prev_name.as_str() };
+                let _ = self.store.append_office_feed(&room_id, label, "owner", &format!("방 삭제: {label}"), "info");
+                self.emit_office_state().map_err(office_store_err)?;
+                Ok(Outcome::Ok { session_id: None, task_id: None })
+            }
+            Command::CreateOfficeTask { room_id, title, summary } => {
+                let task =
+                    self.store.create_office_task(&room_id, &title, &summary, None, None).map_err(office_store_err)?;
+                let _ = self.store.append_office_feed(
+                    &task.room_id,
+                    "",
+                    "owner",
+                    &format!("작업 추가: {}", task.title),
+                    "info",
+                );
+                self.emit_office_state().map_err(office_store_err)?;
+                Ok(Outcome::Ok { session_id: None, task_id: None })
+            }
+            Command::UpdateOfficeTaskStatus { task_id, status } => {
+                let Some(task) =
+                    self.store.update_office_task_status(&task_id, status, None).map_err(office_store_err)?
+                else {
+                    return Err(err(ErrorCode::NotFound, format!("office task not found: {task_id}")));
+                };
+                if matches!(status, OfficeTaskStatus::Done | OfficeTaskStatus::OnHold) {
+                    self.clear_office_room_bubble(&task.room_id);
+                }
+                let _ = self.store.append_office_feed(
+                    &task.room_id,
+                    "",
+                    "owner",
+                    &format!("작업 상태 변경: {} ({})", task.title, task_status_label(status)),
+                    "info",
+                );
+                self.emit_office_state().map_err(office_store_err)?;
+                Ok(Outcome::Ok { session_id: None, task_id: None })
+            }
+            Command::AddOfficeSubtask { task_id, title, assignee } => {
+                let room_id = self
+                    .store
+                    .get_office_task(&task_id)
+                    .map_err(office_store_err)?
+                    .map(|t| t.room_id)
+                    .ok_or_else(|| err(ErrorCode::NotFound, format!("office task not found: {task_id}")))?;
+                let sub = self.store.add_office_subtask(&task_id, &title, &assignee).map_err(office_store_err)?;
+                let _ = self.store.append_office_feed(
+                    &room_id,
+                    "",
+                    "owner",
+                    &format!("하위 작업 추가: {}", sub.title),
+                    "info",
+                );
+                self.emit_office_state().map_err(office_store_err)?;
+                Ok(Outcome::Ok { session_id: None, task_id: None })
+            }
+            Command::ToggleOfficeSubtask { task_id, subtask_id, done } => {
+                let room_id = self
+                    .store
+                    .get_office_task(&task_id)
+                    .map_err(office_store_err)?
+                    .map(|t| t.room_id)
+                    .unwrap_or_default();
+                let Some(sub) =
+                    self.store.toggle_office_subtask(&task_id, &subtask_id, done).map_err(office_store_err)?
+                else {
+                    return Err(err(ErrorCode::NotFound, format!("office subtask not found: {subtask_id}")));
+                };
+                let state_text = if done { "완료" } else { "미완료로 되돌림" };
+                let _ = self.store.append_office_feed(
+                    &room_id,
+                    "",
+                    "owner",
+                    &format!("하위 작업 {state_text}: {}", sub.title),
+                    "info",
+                );
+                self.emit_office_state().map_err(office_store_err)?;
+                Ok(Outcome::Ok { session_id: None, task_id: None })
+            }
+            Command::DeleteOfficeSubtask { task_id, subtask_id } => {
+                let room_id = self
+                    .store
+                    .get_office_task(&task_id)
+                    .map_err(office_store_err)?
+                    .map(|t| t.room_id)
+                    .unwrap_or_default();
+                let deleted = self.store.delete_office_subtask(&task_id, &subtask_id).map_err(office_store_err)?;
+                if !deleted {
+                    return Err(err(ErrorCode::NotFound, format!("office subtask not found: {subtask_id}")));
+                }
+                let _ = self.store.append_office_feed(&room_id, "", "owner", "하위 작업 삭제", "info");
+                self.emit_office_state().map_err(office_store_err)?;
+                Ok(Outcome::Ok { session_id: None, task_id: None })
+            }
+            Command::SaveOfficeSchedule {
+                schedule_id,
+                room_id,
+                name,
+                prompt,
+                representative_skill,
+                cron_expr,
+                enabled,
+            } => {
+                let sched = self
+                    .store
+                    .save_office_schedule(
+                        &OfficeScheduleInput {
+                            schedule_id,
+                            room_id,
+                            name,
+                            prompt,
+                            representative_skill,
+                            cron_expr,
+                            enabled,
+                        },
+                        now_utc(),
+                    )
+                    .map_err(office_store_err)?;
+                let _ = self.store.append_office_feed(
+                    &sched.room_id,
+                    "",
+                    "owner",
+                    &format!("정기 작업 저장: {} ({})", sched.name, sched.cron_expr),
+                    "info",
+                );
+                self.emit_office_state().map_err(office_store_err)?;
+                Ok(Outcome::Ok { session_id: None, task_id: None })
+            }
+            Command::DeleteOfficeSchedule { schedule_id } => {
+                let room_id = self
+                    .store
+                    .get_office_schedule(&schedule_id)
+                    .map_err(office_store_err)?
+                    .map(|s| s.room_id)
+                    .unwrap_or_default();
+                let deleted = self.store.delete_office_schedule(&schedule_id).map_err(office_store_err)?;
+                if !deleted {
+                    return Err(err(ErrorCode::NotFound, format!("office schedule not found: {schedule_id}")));
+                }
+                let _ = self.store.append_office_feed(&room_id, "", "owner", "정기 작업 삭제", "info");
+                self.emit_office_state().map_err(office_store_err)?;
+                Ok(Outcome::Ok { session_id: None, task_id: None })
+            }
+            Command::RunOfficeScheduleNow { schedule_id } => {
+                let Some(sched) = self.store.get_office_schedule(&schedule_id).map_err(office_store_err)? else {
+                    return Err(err(ErrorCode::NotFound, format!("office schedule not found: {schedule_id}")));
+                };
+                self.trigger_office_schedule(sched)
+            }
+            _ => unreachable!("non-office command routed to handle_office_command"),
+        }
+    }
+
+    /// Runs ONLY explicitly registered schedules with `enabled == true` and `next_run_at <= now_utc()` (`ORCH-14`).
+    /// When no schedules are enabled/due, performs ZERO workflow starts, ZERO session spawns, and ZERO LLM calls.
+    pub(super) fn run_due_office_schedules(&mut self) -> pao_store::Result<()> {
+        let due = self.store.due_office_schedules(now_utc())?;
+        if due.is_empty() {
+            return Ok(());
+        }
+        for sched in due {
+            let already_running = self
+                .workflows
+                .values()
+                .any(|run| !run.finished && run.scheduled_by.as_deref() == Some(sched.id.as_str()));
+            if already_running {
+                continue;
+            }
+            if let Err(outcome) = self.trigger_office_schedule(sched.clone()) {
+                tracing::warn!(schedule_id = %sched.id, ?outcome, "due office schedule failed to launch");
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn trigger_office_schedule(&mut self, schedule: OfficeScheduleWire) -> Res {
+        self.ensure_office_rooms_seeded().map_err(office_store_err)?;
+        let workspace = self.resolve_schedule_workspace(&schedule.id)?;
+        let role_id = schedule.representative_skill.clone().or_else(|| match schedule.room_id.as_str() {
+            "blog-room" => Some("blog-writer".to_string()),
+            "browser-room" => Some("browser-operator".to_string()),
+            "review-room" => Some("blog-evaluator".to_string()),
+            _ => None,
+        });
+        let step_prompt = format!(
+            "[정기 작업: {}]\n{}\n\n\
+             [안전 규칙] 초안 작성 및 임시저장까지만 준비하세요. \
+             최종 외부 발행(mcp__pao__blog_publish)이나 저장된 계정 로그인(mcp__pao__browser_login)은 절대 실행하지 말고, \
+             사용자 검수 대기 상태로 요약 보고하세요.",
+            schedule.name, schedule.prompt
+        );
+        let spec = WorkflowSpec {
+            name: schedule.name.clone(),
+            workspace,
+            steps: vec![StepSpec {
+                id: "prepare-draft".into(),
+                prompt: step_prompt,
+                depends_on: Vec::new(),
+                isolate: false,
+                timeout_secs: Some(600),
+                role_id,
+                profile_id: None,
+                model: None,
+                agent: Some(AgentKind::Claude),
+            }],
+            max_parallel: 1,
+            budget_usd: self.cfg.task_budget_usd,
+            model: None,
+            agent: AgentKind::Claude,
+            parent_session_id: None,
+            batch_approved: false,
+            office_room_id: Some(schedule.room_id.clone()),
+            office_task_id: None,
+        };
+
+        match self.start_workflow_with_schedule(spec, OwnershipScope::Owner, Some(schedule.id.clone())) {
+            Ok(outcome) => {
+                let wf_id = match &outcome {
+                    Outcome::Ok { session_id: Some(id), .. } => Some(*id),
+                    _ => None,
+                };
+                let task_id = wf_id.and_then(|id| self.workflows.get(&id).and_then(|r| r.office_task_id.clone()));
+                let _ = self.store.mark_office_schedule_ran(&schedule.id, now_utc(), "in_progress", task_id.as_deref());
+                let _ = self.store.append_office_feed(
+                    &schedule.room_id,
+                    "",
+                    "scheduler",
+                    &format!("정기 작업 실행: {}", schedule.name),
+                    "info",
+                );
+                let _ = self.emit_office_state();
+                Ok(outcome)
+            }
+            Err(outcome) => {
+                let _ = self.store.mark_office_schedule_ran(&schedule.id, now_utc(), "failed", None);
+                let _ = self.store.append_office_feed(
+                    &schedule.room_id,
+                    "",
+                    "scheduler",
+                    &format!("정기 작업 실행 실패: {}", schedule.name),
+                    "warn",
+                );
+                let _ = self.emit_office_state();
+                Err(outcome)
+            }
+        }
+    }
+
+    fn resolve_schedule_workspace(&self, schedule_id: &str) -> Result<PathBuf, Outcome> {
+        let safe_id: String = schedule_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .take(64)
+            .collect();
+        let dir = std::env::temp_dir().join("pao-office-schedules").join(if safe_id.is_empty() {
+            "default".to_string()
+        } else {
+            safe_id
+        });
+        std::fs::create_dir_all(&dir).map_err(|e| err(ErrorCode::Internal, format!("schedule workspace: {e}")))?;
+        let canon = dir.canonicalize().map_err(|e| err(ErrorCode::Internal, format!("schedule workspace: {e}")))?;
+        if is_forbidden_host_data_path(&canon, &self.cfg.data_dir) {
+            return Err(err(ErrorCode::BadRequest, "schedule workspace cannot be inside host data dir"));
+        }
+        Ok(canon)
+    }
+
+    pub(super) fn sync_workflow_office_started(
+        &mut self,
+        wf_id: WorkflowId,
+        room_id: &str,
+        spec: &WorkflowSpec,
+    ) -> pao_store::Result<Option<String>> {
+        self.ensure_office_rooms_seeded()?;
+        if self.store.get_office_room(room_id)?.is_none() {
+            return Ok(None);
+        }
+        let task = self.store.upsert_workflow_office_task(&WorkflowTaskUpsert {
+            workflow_id: wf_id,
+            room_id: room_id.to_string(),
+            title: spec.name.clone(),
+            status: OfficeTaskStatus::InProgress,
+            session_id: spec.parent_session_id,
+            summary: format!("워크플로 시작 ({}단계)", spec.steps.len()),
+            artifact_ids: Vec::new(),
+        })?;
+        self.set_office_room_bubble(room_id, OfficeRoomStatus::Working, format!("{} 진행 중", spec.name));
+        let _ =
+            self.store.append_office_feed(room_id, "", "workflow", &format!("워크플로 시작: {}", spec.name), "info");
+        self.emit_office_state()?;
+        Ok(Some(task.id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_workflow_office_step(
+        &mut self,
+        wf_id: WorkflowId,
+        room_id: &str,
+        title: &str,
+        step_id: &str,
+        state: &StepState,
+        session_id: Option<SessionId>,
+        summary: Option<&str>,
+        artifact_ids: &[String],
+    ) -> pao_store::Result<()> {
+        if self.store.get_office_room(room_id)?.is_none() {
+            return Ok(());
+        }
+        match state {
+            StepState::Running { .. } => {
+                self.set_office_room_bubble(room_id, OfficeRoomStatus::Working, format!("단계 `{step_id}` 진행 중"));
+                let _ = self.store.append_office_feed(
+                    room_id,
+                    "",
+                    "workflow",
+                    &format!("{title}: 단계 `{step_id}` 실행 중"),
+                    "info",
+                );
+            }
+            StepState::Done => {
+                let text = summary.unwrap_or("단계 완료");
+                let _ = self.store.upsert_workflow_office_task(&WorkflowTaskUpsert {
+                    workflow_id: wf_id,
+                    room_id: room_id.to_string(),
+                    title: title.to_string(),
+                    status: OfficeTaskStatus::InProgress,
+                    session_id,
+                    summary: text.to_string(),
+                    artifact_ids: artifact_ids.to_vec(),
+                });
+                self.set_office_room_bubble(room_id, OfficeRoomStatus::Working, format!("단계 `{step_id}` 완료"));
+                let _ = self.store.append_office_feed(
+                    room_id,
+                    "",
+                    "workflow",
+                    &format!("{title}: 단계 `{step_id}` 완료"),
+                    "info",
+                );
+            }
+            StepState::Failed { reason } => {
+                self.set_office_room_bubble(room_id, OfficeRoomStatus::Blocked, format!("단계 `{step_id}` 실패"));
+                let _ = self.store.append_office_feed(
+                    room_id,
+                    "",
+                    "workflow",
+                    &format!("{title}: 단계 `{step_id}` 실패 ({reason})"),
+                    "warn",
+                );
+            }
+            StepState::Pending | StepState::Skipped { .. } => return Ok(()),
+        }
+        self.emit_office_state()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_workflow_office_finished(
+        &mut self,
+        wf_id: WorkflowId,
+        room_id: &str,
+        title: &str,
+        ok: bool,
+        awaiting_review: bool,
+        session_id: Option<SessionId>,
+        summary: &str,
+        artifact_ids: &[String],
+        scheduled_by: Option<&str>,
+    ) -> pao_store::Result<()> {
+        if self.store.get_office_room(room_id)?.is_none() {
+            return Ok(());
+        }
+        let status = if !ok {
+            OfficeTaskStatus::OnHold
+        } else if awaiting_review {
+            OfficeTaskStatus::AwaitingReview
+        } else {
+            OfficeTaskStatus::Done
+        };
+        let task = self.store.upsert_workflow_office_task(&WorkflowTaskUpsert {
+            workflow_id: wf_id,
+            room_id: room_id.to_string(),
+            title: title.to_string(),
+            status,
+            session_id,
+            summary: summary.to_string(),
+            artifact_ids: artifact_ids.to_vec(),
+        })?;
+        if let Some(sched_id) = scheduled_by {
+            let sched_status = if ok { "awaiting_review" } else { "failed" };
+            let _ = self.store.mark_office_schedule_ran(sched_id, now_utc(), sched_status, Some(&task.id));
+        }
+        if !ok {
+            self.set_office_room_bubble(room_id, OfficeRoomStatus::Blocked, format!("{title} 확인 필요"));
+            let _ =
+                self.store.append_office_feed(room_id, "", "workflow", &format!("워크플로 중단/실패: {title}"), "warn");
+        } else if awaiting_review {
+            self.set_office_room_bubble(room_id, OfficeRoomStatus::AwaitingReview, format!("{title} 검수 대기"));
+            let _ = self.store.append_office_feed(
+                room_id,
+                "",
+                "workflow",
+                &format!("검수 대기 준비 완료: {title}"),
+                "info",
+            );
+        } else {
+            self.clear_office_room_bubble(room_id);
+            let _ = self.store.append_office_feed(room_id, "", "workflow", &format!("워크플로 완료: {title}"), "info");
+        }
+        self.emit_office_state()?;
+        Ok(())
+    }
+}

@@ -21,7 +21,24 @@ use std::time::Duration;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+mod office;
 mod workflow;
+
+pub fn skill_infos_from_registry(reg: &pao_skills::Registry) -> Vec<SkillInfo> {
+    reg.skills
+        .values()
+        .map(|s| SkillInfo {
+            id: s.manifest.id.clone(),
+            version: s.manifest.version.clone(),
+            builtin: s.builtin,
+            description: s.manifest.description.clone(),
+            allowed_tools: s.manifest.allowed_tools.clone(),
+            representative: s.manifest.representative,
+            companion_skills: s.manifest.companion_skills.clone(),
+            default_room: s.manifest.default_room.clone(),
+        })
+        .collect()
+}
 
 #[derive(Clone)]
 pub struct Config {
@@ -168,6 +185,7 @@ fn can_access_map(owners: &SessionOwners, scope: &OwnershipScope, session_id: Se
 enum Msg {
     Command { cmd_id: CommandId, cmd: Command, scope: OwnershipScope, reply: oneshot::Sender<Outcome> },
     Subscribe { after: u64, reply: oneshot::Sender<Subscription> },
+    OfficeState { reply: oneshot::Sender<Result<OfficeSnapshotWire, String>> },
     Agent { session_id: SessionId, generation: u64, ev: AgentEvent },
     Tick,
     Shutdown,
@@ -212,6 +230,13 @@ impl EngineHandle {
         rx.await.ok()
     }
 
+    /// Reads the live AI Office snapshot (rooms, tasks, checklists, feed, schedules).
+    pub async fn office_snapshot(&self) -> Result<OfficeSnapshotWire, String> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(Msg::OfficeState { reply });
+        rx.await.unwrap_or_else(|_| Err("engine stopped".into()))
+    }
+
     /// Responds to an approval request with `ApproveOnce` using a fresh command ID.
     pub async fn approve_once(&self, req: &ApprovalRequest) -> Outcome {
         self.command(
@@ -252,6 +277,7 @@ struct PendingWorkflowPlan {
     title: String,
     steps: Vec<PlannedStepWire>,
     spec: WorkflowSpec,
+    representative_skill: Option<String>,
     created_at_ms: i64,
 }
 
@@ -262,6 +288,8 @@ struct Session {
     /// User-requested model selector (`"auto"` vs explicit manual pin vs `None`).
     requested_model: Option<String>,
     workspace: PathBuf,
+    /// True when this session belongs to a workflow with one-time batch approval (`ORCH-13`).
+    batch_approved_workflow: bool,
     resume_token: Option<String>,
     agent_handle: Option<AgentHandle>,
     generation: u64,
@@ -337,6 +365,12 @@ pub struct Engine {
     workflows: HashMap<WorkflowId, workflow::Run>,
     /// Last agent message per task (context handed to dependent workflow steps).
     last_message: HashMap<TaskId, String>,
+    /// Live AI Office room status + speech bubble overlays (`UX-07`).
+    office_bubbles: HashMap<String, (OfficeRoomStatus, String)>,
+    /// In-flight tool calls that may produce artifacts once `ToolFinished { ok: true }` arrives.
+    pending_tool_artifacts: HashMap<(TaskId, String), (String, Option<String>)>,
+    /// Produced artifact paths / IDs recorded per task (`ORCH-12`).
+    task_artifacts: HashMap<TaskId, Vec<String>>,
     task_cost: HashMap<TaskId, f64>,
     live: broadcast::Sender<HostMsg>,
     tx: mpsc::UnboundedSender<Msg>,
@@ -380,6 +414,9 @@ impl Engine {
             pending_workflow_plans: HashMap::new(),
             workflows: HashMap::new(),
             last_message: HashMap::new(),
+            office_bubbles: HashMap::new(),
+            pending_tool_artifacts: HashMap::new(),
+            task_artifacts: HashMap::new(),
             task_cost: HashMap::new(),
             live,
             tx: tx.clone(),
@@ -388,6 +425,7 @@ impl Engine {
             e.apply(&ev);
         }
         e.recover()?;
+        e.ensure_office_rooms_seeded()?;
 
         let ticker = tx.clone();
         tokio::spawn(async move {
@@ -495,6 +533,7 @@ impl Engine {
                         model: model.clone(),
                         requested_model: model.clone(),
                         workspace: workspace.clone(),
+                        batch_approved_workflow: false,
                         resume_token: None,
                         agent_handle: None,
                         generation: 0,
@@ -576,6 +615,30 @@ impl Engine {
                     self.last_message.insert(t, text.clone());
                 }
             }
+            EventBody::ToolStarted { call_id, name, input } => {
+                if let Some(t) = ev.task_id {
+                    let candidate = extract_artifact_from_tool_input(name, input);
+                    if candidate.is_some()
+                        || matches!(name.as_str(), "mcp__pao__browser_screenshot" | "mcp__pao__blog_draft_save")
+                    {
+                        self.pending_tool_artifacts.insert((t, call_id.clone()), (name.clone(), candidate));
+                    }
+                }
+            }
+            EventBody::ToolFinished { call_id, ok, output } => {
+                if let Some(t) = ev.task_id
+                    && let Some((tool_name, candidate)) = self.pending_tool_artifacts.remove(&(t, call_id.clone()))
+                    && *ok
+                {
+                    let artifact = candidate.or_else(|| extract_artifact_from_tool_output(&tool_name, output));
+                    if let Some(item) = artifact {
+                        let entry = self.task_artifacts.entry(t).or_default();
+                        if !entry.iter().any(|existing| existing == &item) {
+                            entry.push(item);
+                        }
+                    }
+                }
+            }
             EventBody::ApprovalRequested(r) => {
                 self.approval_sessions.insert(r.approval_id, ev.session_id);
             }
@@ -624,6 +687,10 @@ impl Engine {
                     live: self.live.subscribe(),
                 });
             }
+            Msg::OfficeState { reply } => {
+                let res = self.office_snapshot().map_err(|e| e.to_string());
+                let _ = reply.send(res);
+            }
             Msg::Agent { session_id, generation, ev } => {
                 if self.sessions.get(&session_id).is_some_and(|s| s.generation == generation) {
                     self.agent_event(session_id, ev)?;
@@ -632,6 +699,7 @@ impl Engine {
             Msg::Tick => {
                 self.expire_approvals()?;
                 self.workflow_timeouts()?;
+                self.run_due_office_schedules()?;
             }
             Msg::Shutdown => {}
         }
@@ -938,9 +1006,14 @@ impl Engine {
                 )
                 .map_err(db)?;
                 if approve {
-                    pao_core::validate_workflow(&plan.spec).map_err(|m| err(ErrorCode::BadRequest, m))?;
+                    let mut spec = plan.spec;
+                    spec.parent_session_id = Some(session_id);
                     let plan_owner = self.owner_of(session_id);
-                    self.start_workflow_for(plan.spec, plan_owner)
+                    if plan.representative_skill.is_some() && matches!(plan_owner, OwnershipScope::Owner) {
+                        spec.batch_approved = true;
+                    }
+                    pao_core::validate_workflow(&spec).map_err(|m| err(ErrorCode::BadRequest, m))?;
+                    self.start_workflow_for(spec, plan_owner)
                 } else {
                     self.emit(
                         session_id,
@@ -953,7 +1026,7 @@ impl Engine {
                     Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
                 }
             }
-            Command::SaveOfficeRoom { .. }
+            cmd @ (Command::SaveOfficeRoom { .. }
             | Command::DeleteOfficeRoom { .. }
             | Command::CreateOfficeTask { .. }
             | Command::UpdateOfficeTaskStatus { .. }
@@ -962,9 +1035,7 @@ impl Engine {
             | Command::DeleteOfficeSubtask { .. }
             | Command::SaveOfficeSchedule { .. }
             | Command::DeleteOfficeSchedule { .. }
-            | Command::RunOfficeScheduleNow { .. } => {
-                Err(err(ErrorCode::InvalidState, "AI Office commands are not yet enabled"))
-            }
+            | Command::RunOfficeScheduleNow { .. }) => self.handle_office_command(cmd, scope),
         }
     }
 
@@ -974,6 +1045,21 @@ impl Engine {
         model: Option<String>,
         workspace: PathBuf,
         scope: OwnershipScope,
+    ) -> Res {
+        self.create_session_with_meta(agent, model, workspace, scope, None, false, None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_session_with_meta(
+        &mut self,
+        agent: AgentKind,
+        model: Option<String>,
+        workspace: PathBuf,
+        scope: OwnershipScope,
+        parent_session_id: Option<SessionId>,
+        hidden_from_sidebar: bool,
+        office_room_id: Option<String>,
+        batch_approved_workflow: bool,
     ) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
         validate_model(model.as_deref())?;
@@ -994,12 +1080,15 @@ impl Engine {
                 agent,
                 model,
                 workspace,
-                parent_session_id: None,
-                hidden_from_sidebar: false,
-                office_room_id: None,
+                parent_session_id,
+                hidden_from_sidebar,
+                office_room_id,
             },
         )
         .map_err(db)?;
+        if batch_approved_workflow && let Some(s) = self.sessions.get_mut(&id) {
+            s.batch_approved_workflow = true;
+        }
         Ok(Outcome::Ok { session_id: Some(id), task_id: None })
     }
 
@@ -1240,36 +1329,97 @@ impl Engine {
         scope: &OwnershipScope,
     ) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
-        let planned_auto = pao_core::build_auto_workflow_plan(text);
-        let mut wire_steps = Vec::with_capacity(planned_auto.len());
-        let mut step_specs = Vec::with_capacity(planned_auto.len());
-        for step in planned_auto {
-            let step_model = self.resolve_model_for_tier(profile_id, agent, step.tier);
-            wire_steps.push(PlannedStepWire {
-                id: step.id.clone(),
-                role_id: step.role_id.clone(),
-                role_label: step.role_label.clone(),
-                tier: step.tier.as_str().to_string(),
-                profile_id: profile_id.to_string(),
-                model: step_model.clone(),
-                parallel_group: step.parallel_group,
-                summary: step.summary.clone(),
-                depends_on: step.depends_on.clone(),
-            });
-            step_specs.push(StepSpec {
-                id: step.id,
-                prompt: step.prompt,
-                depends_on: step.depends_on,
-                isolate: false,
-                timeout_secs: None,
-                role_id: Some(step.role_id),
-                profile_id: Some(profile_id.to_string()),
-                model: Some(step_model),
-                agent: Some(agent),
-            });
+        let representative_skill = detect_required_skill_for_prompt(text, &self.skills)
+            .filter(|id| self.skills.skills.get(id).is_some_and(|s| s.manifest.representative));
+        let office_room_id = representative_skill
+            .as_deref()
+            .and_then(|id| self.skills.skills.get(id).and_then(|s| s.manifest.default_room.clone()));
+        let batch_approval_notice = representative_skill.as_ref().map(|_| {
+            "시작 시 1회 일괄 승인 시 중간 스킬·브라우저·임시저장까지 자동 실행되며, 최종 외부 발행·비밀번호 입력만 별도 확인합니다."
+                .to_string()
+        });
+
+        let mut wire_steps = Vec::new();
+        let mut step_specs = Vec::new();
+        if let Some(rep_id) = representative_skill.as_deref() {
+            let chain: Vec<(String, String)> = self
+                .skills
+                .companion_chain(rep_id)
+                .into_iter()
+                .map(|m| (m.id.clone(), m.description.clone()))
+                .collect();
+            let mut prev_step_id: Option<String> = None;
+            for (idx, (skill_id, desc)) in chain.into_iter().enumerate() {
+                let tier = match skill_id.as_str() {
+                    "blog-pm" => ModelTier::Reasoning,
+                    "image-inspector" => ModelTier::Vision,
+                    _ => ModelTier::Balanced,
+                };
+                let step_model = self.resolve_model_for_tier(profile_id, agent, tier);
+                let step_id = format!("step-{}-{skill_id}", idx + 1);
+                let step_id: String = step_id.chars().take(32).collect();
+                let depends_on = prev_step_id.iter().cloned().collect::<Vec<_>>();
+                let step_prompt = format!(
+                    "대표 스킬 `{rep_id}` 흐름의 `{skill_id}` 단계를 수행하세요. \
+                     필요 시 `mcp__pao__skill_load`로 `{skill_id}` 스킬을 로드하고, \
+                     원본 요청에 맞춰 결과를 간결하게 요약·산출물로 정리하세요.\n요청: {text}"
+                );
+                wire_steps.push(PlannedStepWire {
+                    id: step_id.clone(),
+                    role_id: skill_id.clone(),
+                    role_label: skill_id.clone(),
+                    tier: tier.as_str().to_string(),
+                    profile_id: profile_id.to_string(),
+                    model: step_model.clone(),
+                    parallel_group: idx,
+                    summary: desc,
+                    depends_on: depends_on.clone(),
+                });
+                step_specs.push(StepSpec {
+                    id: step_id.clone(),
+                    prompt: step_prompt,
+                    depends_on,
+                    isolate: false,
+                    timeout_secs: None,
+                    role_id: Some(skill_id),
+                    profile_id: Some(profile_id.to_string()),
+                    model: Some(step_model),
+                    agent: Some(agent),
+                });
+                prev_step_id = Some(step_id);
+            }
+        }
+        if step_specs.is_empty() {
+            let planned_auto = pao_core::build_auto_workflow_plan(text);
+            for step in planned_auto {
+                let step_model = self.resolve_model_for_tier(profile_id, agent, step.tier);
+                wire_steps.push(PlannedStepWire {
+                    id: step.id.clone(),
+                    role_id: step.role_id.clone(),
+                    role_label: step.role_label.clone(),
+                    tier: step.tier.as_str().to_string(),
+                    profile_id: profile_id.to_string(),
+                    model: step_model.clone(),
+                    parallel_group: step.parallel_group,
+                    summary: step.summary.clone(),
+                    depends_on: step.depends_on.clone(),
+                });
+                step_specs.push(StepSpec {
+                    id: step.id,
+                    prompt: step.prompt,
+                    depends_on: step.depends_on,
+                    isolate: false,
+                    timeout_secs: None,
+                    role_id: Some(step.role_id),
+                    profile_id: Some(profile_id.to_string()),
+                    model: Some(step_model),
+                    agent: Some(agent),
+                });
+            }
         }
 
         let title = make_plan_title(text);
+        let is_owner = matches!(scope, OwnershipScope::Owner);
         let spec = WorkflowSpec {
             name: title.clone(),
             workspace,
@@ -1279,8 +1429,8 @@ impl Engine {
             model: None,
             agent,
             parent_session_id: Some(session_id),
-            batch_approved: false,
-            office_room_id: None,
+            batch_approved: is_owner && representative_skill.is_some(),
+            office_room_id: if is_owner { office_room_id } else { None },
             office_task_id: None,
         };
         if let Err(reason) = pao_core::validate_workflow(&spec) {
@@ -1313,8 +1463,8 @@ impl Engine {
                 title: title.clone(),
                 steps: wire_steps.clone(),
                 requires_confirmation,
-                batch_approval_notice: None,
-                representative_skill: None,
+                batch_approval_notice,
+                representative_skill: representative_skill.clone(),
             },
         )
         .map_err(db)?;
@@ -1339,6 +1489,7 @@ impl Engine {
                     title: title.clone(),
                     steps: wire_steps,
                     spec,
+                    representative_skill,
                     created_at_ms: now,
                 },
             );
@@ -1727,12 +1878,20 @@ impl Engine {
             Ok(r) => self.skills = r,
             Err(e) => tracing::warn!("skills: {e}"),
         }
+        let author_id = match self.owner_of(session_id) {
+            OwnershipScope::Owner => "owner".to_string(),
+            OwnershipScope::Device { device_id, author_id } => {
+                let trimmed = author_id.trim();
+                if trimmed.is_empty() { device_id } else { trimmed.to_string() }
+            }
+        };
         let mcp = self.cfg.mcp.clone().map(|(bin, ego)| pao_agents::McpServer {
             command: bin,
             args: vec!["mcp".into(), "--session".into(), session_id.to_string()],
             env: vec![
                 ("PAO_HOME".into(), self.cfg.data_dir.display().to_string()),
                 ("PAO_EGO_BIN".into(), ego.display().to_string()),
+                ("PAO_AUTHOR_ID".into(), author_id),
             ],
         });
         if self.sessions[&session_id].agent_handle.is_some() {
@@ -2174,7 +2333,7 @@ impl Engine {
                     workspace: &s.workspace,
                     session_allowed: &s.allowed,
                     skill_tools: s.skill_tools.as_deref(),
-                    batch_approved_workflow: false,
+                    batch_approved_workflow: s.batch_approved_workflow,
                 },
             )
         };
@@ -2417,7 +2576,47 @@ pub fn detect_required_skill_for_prompt(prompt: &str, skills: &pao_skills::Regis
     {
         return Some("naver-blog".to_string());
     }
+    if skills.skills.contains_key("tistory-blog") && ["티스토리", "tistory"].iter().any(|kw| lower.contains(kw)) {
+        return Some("tistory-blog".to_string());
+    }
     None
+}
+
+fn extract_artifact_from_tool_input(tool: &str, input: &Value) -> Option<String> {
+    match tool {
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => ["file_path", "path", "notebook_path"]
+            .iter()
+            .find_map(|k| input.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        "mcp__pao__blog_draft_save" => input
+            .get("id")
+            .or_else(|| input.get("draft_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| format!("draft:{id}")),
+        _ => None,
+    }
+}
+
+fn extract_artifact_from_tool_output(tool: &str, output: &str) -> Option<String> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match tool {
+        "mcp__pao__blog_draft_save" => serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| v.get("draft_id").and_then(Value::as_str).map(|id| format!("draft:{id}"))),
+        "mcp__pao__browser_screenshot" => trimmed
+            .lines()
+            .map(str::trim)
+            .find(|l| l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".webp"))
+            .map(str::to_string),
+        _ => None,
+    }
 }
 
 /// Returns `true` when the owner explicitly authorized bypassing skill loading via a leading marker.

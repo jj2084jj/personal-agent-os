@@ -226,6 +226,24 @@ async fn dispatch_command(
                 message: "only the Mac owner can update routing preferences".into(),
             };
         }
+        (
+            OwnershipScope::Device { .. },
+            Command::SaveOfficeRoom { .. }
+            | Command::DeleteOfficeRoom { .. }
+            | Command::CreateOfficeTask { .. }
+            | Command::UpdateOfficeTaskStatus { .. }
+            | Command::AddOfficeSubtask { .. }
+            | Command::ToggleOfficeSubtask { .. }
+            | Command::DeleteOfficeSubtask { .. }
+            | Command::SaveOfficeSchedule { .. }
+            | Command::DeleteOfficeSchedule { .. }
+            | Command::RunOfficeScheduleNow { .. },
+        ) => {
+            return Outcome::Err {
+                code: ErrorCode::Unauthorized,
+                message: "only the Mac owner can manage AI Office".into(),
+            };
+        }
         (OwnershipScope::Device { device_id, .. }, Command::CreateSession { agent, model, workspace }) => {
             let strict = role.has_paired_identity();
             let ws = match resolve_device_workspace(&gateway.data_dir, device_id, &workspace, strict) {
@@ -235,6 +253,12 @@ async fn dispatch_command(
             Command::CreateSession { agent, model, workspace: ws }
         }
         (OwnershipScope::Device { device_id, .. }, Command::RunWorkflow { mut workflow }) => {
+            if workflow.batch_approved {
+                return Outcome::Err {
+                    code: ErrorCode::Unauthorized,
+                    message: "only the Mac owner can run batch-approved workflows".into(),
+                };
+            }
             let strict = role.has_paired_identity();
             let ws = match resolve_device_workspace(&gateway.data_dir, device_id, &workflow.workspace, strict) {
                 Ok(ws) => ws,
@@ -326,22 +350,7 @@ async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScope, query: Q
             Err(e) => err(e),
         },
         Query::Skills => match pao_skills::Registry::load(&ctx.data_dir) {
-            Ok(r) => QueryResult::Skills {
-                skills: r
-                    .skills
-                    .values()
-                    .map(|s| SkillInfo {
-                        id: s.manifest.id.clone(),
-                        version: s.manifest.version.clone(),
-                        builtin: s.builtin,
-                        description: s.manifest.description.clone(),
-                        allowed_tools: s.manifest.allowed_tools.clone(),
-                        representative: s.manifest.representative,
-                        companion_skills: s.manifest.companion_skills.clone(),
-                        default_room: s.manifest.default_room.clone(),
-                    })
-                    .collect(),
-            },
+            Ok(r) => QueryResult::Skills { skills: crate::engine::skill_infos_from_registry(&r) },
             Err(e) => err(e),
         },
         Query::InstallSkill { path } => match pao_skills::install(&ctx.data_dir, &path) {
@@ -487,7 +496,16 @@ async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScope, query: Q
             Ok(publishes) => QueryResult::UncertainPublishes { publishes },
             Err(e) => err(e),
         },
-        Query::OfficeState => QueryResult::OfficeState { snapshot: pao_protocol::OfficeSnapshotWire::default() },
+        Query::OfficeState => {
+            if *role != Role::Owner {
+                err("owner permission required".into())
+            } else {
+                match ctx.engine.office_snapshot().await {
+                    Ok(snapshot) => QueryResult::OfficeState { snapshot },
+                    Err(e) => err(e),
+                }
+            }
+        }
     }
 }
 

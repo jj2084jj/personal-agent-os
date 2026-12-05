@@ -89,11 +89,14 @@ async fn main() -> anyhow::Result<()> {
         "repl" => pao_host::client::run(&format!("ws://{addr}/ws"), pao_host::load_or_create_token(&dir)?).await?,
         "mcp" => {
             let session = flag(&args, "--session")?.to_string();
+            let author_id = pao_host::mcp::resolve_author_id(&dir, &session);
             pao_host::mcp::run(pao_host::mcp::McpConfig {
                 data_dir: dir,
                 workspace: std::env::current_dir()?,
                 ego_bin: ego_bin(),
                 session_name: format!("pao {}", &session[..session.len().min(13)]),
+                session_id: session,
+                author_id,
             })
             .await?;
         }
