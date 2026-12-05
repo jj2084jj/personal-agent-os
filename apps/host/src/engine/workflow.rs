@@ -95,6 +95,7 @@ impl Engine {
         spec.workspace = s.workspace.clone();
         spec.agent = s.agent;
         spec.model = s.model.clone();
+        spec.parent_session_id = Some(session_id);
         // AI-proposed workflows cannot smuggle arbitrary per-step providers or models.
         for step in &mut spec.steps {
             step.agent = None;
@@ -404,7 +405,10 @@ impl Engine {
         let owner = self.owner_of(wf);
         let step_agent = step.agent.unwrap_or(spec.agent);
         let step_model = step.model.clone().or_else(|| spec.model.clone());
-        let hidden_from_sidebar = spec.parent_session_id.is_some() || is_scheduled;
+        let _ = is_scheduled;
+        // Internal workflow step sessions (`[Workflow "..."]`) are always hidden from the user's
+        // chat sidebar (`ORCH-12`); progress surfaces via the parent chat card and AI Office.
+        let hidden_from_sidebar = true;
         let session_id = match self.create_session_with_meta(
             step_agent,
             step_model.clone(),

@@ -311,7 +311,11 @@ struct Session {
     allowed: HashSet<String>,
     /// Tools allowed by the skill active in the current turn.
     skill_tools: Option<Vec<String>>,
-    /// Exact skill ID activated in the current turn (`ORCH-11`, `ADR-030`).
+    /// All skill IDs currently contributing to `skill_tools` in this session.
+    loaded_skills: Vec<String>,
+    /// Skill IDs activated in the current turn (`ORCH-11`, `ADR-030`).
+    loaded_skills_in_turn: Vec<String>,
+    /// Exact skill ID activated most recently in the current turn (`ORCH-11`, `ADR-030`).
     active_skill_id: Option<String>,
     /// Skill required by the active turn's prompt, if detected (`ORCH-11`, `ADR-030`).
     required_skill_for_turn: Option<String>,
@@ -339,6 +343,7 @@ struct Session {
 impl Session {
     fn reset_turn_safety_state(&mut self) {
         self.active_skill_id = None;
+        self.loaded_skills_in_turn.clear();
         self.required_skill_for_turn = None;
         self.bypass_skill_confirmed = false;
         self.high_cost_tool_count_in_turn = 0;
@@ -559,6 +564,8 @@ impl Engine {
                         current_task: None,
                         allowed: HashSet::new(),
                         skill_tools: None,
+                        loaded_skills: Vec::new(),
+                        loaded_skills_in_turn: Vec::new(),
                         active_skill_id: None,
                         required_skill_for_turn: None,
                         bypass_skill_confirmed: false,
@@ -2211,6 +2218,9 @@ impl Engine {
                     && let Some(s) = self.sessions.get_mut(&session_id)
                 {
                     s.active_skill_id = Some(loaded_id.to_string());
+                    if !s.loaded_skills_in_turn.iter().any(|id| id == loaded_id) {
+                        s.loaded_skills_in_turn.push(loaded_id.to_string());
+                    }
                 }
 
                 // Stream-only guards apply ONLY to runtimes without a pre-execution permission hook
@@ -2220,7 +2230,7 @@ impl Engine {
                     && !supports_permission_hook(s.agent)
                 {
                     if let Some(req_skill) = s.required_skill_for_turn.as_deref()
-                        && s.active_skill_id.as_deref() != Some(req_skill)
+                        && !s.loaded_skills_in_turn.iter().any(|id| id == req_skill)
                         && !s.bypass_skill_confirmed
                         && is_skill_bypass_tool(&name)
                     {
@@ -2535,7 +2545,7 @@ impl Engine {
                 if !s.bypass_skill_confirmed
                     && is_skill_bypass_tool(&tool)
                     && let Some(req_skill) = s.required_skill_for_turn.as_deref()
-                    && s.active_skill_id.as_deref() != Some(req_skill)
+                    && !s.loaded_skills_in_turn.iter().any(|id| id == req_skill)
                 {
                     Some(req_skill.to_string())
                 } else {
@@ -2600,7 +2610,18 @@ impl Engine {
         self.emit(session_id, Some(task_id), EventBody::PolicyDecision { tool, allowed, reason })?;
         if let Some((skill_id, version, allowed_tools)) = skill {
             let effective_tools = if let Some(s) = self.sessions.get_mut(&session_id) {
+                let is_companion_load = !s.loaded_skills.is_empty()
+                    && s.loaded_skills.iter().all(|prev| self.skills.are_companion_skills(prev, &skill_id));
                 let mut narrowed = match s.skill_tools.as_deref() {
+                    Some(existing) if is_companion_load => {
+                        let mut merged = existing.to_vec();
+                        for pat in allowed_tools {
+                            if !merged.iter().any(|e| e == &pat) {
+                                merged.push(pat);
+                            }
+                        }
+                        merged
+                    }
                     Some(existing) => pao_core::intersect_tool_patterns(existing, &allowed_tools),
                     None => allowed_tools,
                 };
@@ -2622,6 +2643,12 @@ impl Engine {
                     }
                 }
                 s.skill_tools = Some(narrowed.clone());
+                if !s.loaded_skills.iter().any(|id| id == &skill_id) {
+                    s.loaded_skills.push(skill_id.clone());
+                }
+                if !s.loaded_skills_in_turn.iter().any(|id| id == &skill_id) {
+                    s.loaded_skills_in_turn.push(skill_id.clone());
+                }
                 s.active_skill_id = Some(skill_id.clone());
                 narrowed
             } else {

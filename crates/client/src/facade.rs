@@ -372,6 +372,18 @@ fn first_user_prompt_title(s: &Session) -> Option<String> {
     })
 }
 
+/// Returns `true` for internal workflow step sessions that must stay hidden from the
+/// user's chat sidebar (`ORCH-12`), including legacy persisted `[Workflow "..."]` sessions.
+fn is_sidebar_hidden(s: &Session) -> bool {
+    if s.hidden_from_sidebar {
+        return true;
+    }
+    s.items.iter().find_map(|item| match item {
+        Item::User(text) => Some(text.trim_start().starts_with("[Workflow \"")),
+        _ => None,
+    }) == Some(true)
+}
+
 /// Quick-insert prompt or slash-skill favorite (`POL-UI-03`).
 /// Clicking a favorite only inserts `body` into the composer and never auto-sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1204,12 +1216,12 @@ impl<T: CommandTransport> AppFacade<T> {
 
         // Keep selection valid after replay or CloseSession, excluding hidden child workflow sessions (`ORCH-12`).
         if let Some(sel) = self.selected_session
-            && self.state.session(sel).is_none()
+            && self.state.session(sel).is_none_or(is_sidebar_hidden)
         {
-            self.selected_session = self.state.sessions.iter().rev().find(|s| !s.hidden_from_sidebar).map(|s| s.id);
+            self.selected_session = self.state.sessions.iter().rev().find(|s| !is_sidebar_hidden(s)).map(|s| s.id);
         }
         if self.selected_session.is_none() {
-            self.selected_session = self.state.sessions.iter().rev().find(|s| !s.hidden_from_sidebar).map(|s| s.id);
+            self.selected_session = self.state.sessions.iter().rev().find(|s| !is_sidebar_hidden(s)).map(|s| s.id);
         }
     }
 
@@ -1713,7 +1725,7 @@ impl<T: CommandTransport> AppFacade<T> {
         self.state
             .sessions
             .iter()
-            .filter(|s| !s.hidden_from_sidebar)
+            .filter(|s| !is_sidebar_hidden(s))
             .map(|s| self.session_summary(s))
             .filter(|s| {
                 if self.session_busy_only && !s.busy && s.pending_approvals == 0 {
@@ -1750,7 +1762,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 .state
                 .sessions
                 .iter()
-                .filter(|s| !s.hidden_from_sidebar)
+                .filter(|s| !is_sidebar_hidden(s))
                 .map(|s| self.session_summary(s))
                 .collect(),
             pending_approvals: self
@@ -4403,5 +4415,57 @@ mod tests {
             app.snapshot().sessions.iter().find(|s| s.id == s1).unwrap().title.as_deref(),
             Some("제주도 여행 일정 정리")
         );
+    }
+
+    #[test]
+    fn legacy_workflow_step_sessions_are_hidden_from_sidebar() {
+        let mut app: AppFacade<MockTransport> = AppFacade::new(None);
+        let parent = Uuid::now_v7();
+        let legacy_step = Uuid::now_v7();
+
+        app.on_event(&host_ev(
+            1,
+            parent,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: PathBuf::from("/work"),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
+        ));
+        app.on_event(&host_ev(
+            2,
+            parent,
+            Some(Uuid::now_v7()),
+            EventBody::TaskCreated { text: "블로그 글 쓰고싶어".into() },
+        ));
+        // Simulate a legacy persisted workflow child session whose hidden_from_sidebar was false.
+        app.on_event(&host_ev(
+            3,
+            legacy_step,
+            None,
+            EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: PathBuf::from("/work"),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
+        ));
+        app.on_event(&host_ev(
+            4,
+            legacy_step,
+            Some(Uuid::now_v7()),
+            EventBody::TaskCreated { text: "[Workflow \"naver-blog-rewrite\", step \"s1\"]\n자료 수집".into() },
+        ));
+
+        let visible_ids: Vec<SessionId> = app.filtered_sessions().iter().map(|s| s.id).collect();
+        assert_eq!(visible_ids, vec![parent], "legacy [Workflow \"...\"] step sessions must be hidden from sidebar");
+        let overview_ids: Vec<SessionId> = app.overview().sessions.iter().map(|s| s.id).collect();
+        assert_eq!(overview_ids, vec![parent]);
     }
 }

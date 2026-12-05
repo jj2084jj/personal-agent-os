@@ -2225,3 +2225,75 @@ async fn orch15_v2_blog_chat_auto_trigger_builds_runtime_chain_for_owner_and_man
         )
         .await;
 }
+
+#[tokio::test]
+async fn companion_skills_union_tools_so_browser_accounts_stays_allowed_after_loading_three_skills() {
+    // Regression for the blog bot: loading `browser-operator` -> `naver-blog` -> `image-inspector`
+    // used to INTERSECT their allowed_tools down to `{browser_screenshot, skill_load}`, which made the
+    // host reject `browser_accounts` / `browser_snapshot` with "outside the active skill's allowed_tools".
+    let script = r##"#!/bin/sh
+printf '{"type":"system","subtype":"init","session_id":"fake-claude-companion"}\n'
+while IFS= read -r _turn; do
+  printf '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"mcp__pao__skill_load","input":{"id":"browser-operator"}}}\n'
+  IFS= read -r _a1 || exit 0
+  printf '{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"mcp__pao__skill_load","input":{"id":"naver-blog"}}}\n'
+  IFS= read -r _a2 || exit 0
+  printf '{"type":"control_request","request_id":"r3","request":{"subtype":"can_use_tool","tool_name":"mcp__pao__skill_load","input":{"id":"image-inspector"}}}\n'
+  IFS= read -r _a3 || exit 0
+  printf '{"type":"control_request","request_id":"r4","request":{"subtype":"can_use_tool","tool_name":"mcp__pao__browser_accounts","input":{}}}\n'
+  IFS= read -r _a4 || exit 0
+  printf '{"type":"control_request","request_id":"r5","request":{"subtype":"can_use_tool","tool_name":"mcp__pao__browser_snapshot","input":{}}}\n'
+  IFS= read -r _a5 || exit 0
+  printf '{"type":"assistant","message":{"content":[{"type":"text","text":"companion tools ok"}]}}\n'
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":10}}\n'
+done
+"##;
+
+    let srv = TestServer::start("pao-companion-union", Some(script)).await;
+    let mut owner = srv.connect_owner().await;
+
+    let spec = WorkflowSpec {
+        name: "companion-union".into(),
+        workspace: srv.ws_dir.clone(),
+        steps: vec![make_step("collect", "collect info with browser", &[], None)],
+        max_parallel: 1,
+        budget_usd: None,
+        model: None,
+        agent: AgentKind::Claude,
+        parent_session_id: None,
+        batch_approved: true,
+        office_room_id: None,
+        office_task_id: None,
+    };
+    let Outcome::Ok { session_id: Some(wf_id), .. } = owner.cmd(Command::RunWorkflow { workflow: spec }).await else {
+        panic!("workflow must start");
+    };
+
+    let mut accounts_allowed = None;
+    let mut snapshot_allowed = None;
+    let mut last_activation: Vec<String> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "companion union workflow timed out");
+        let ev = owner.next_event(remaining).await;
+        match ev.body {
+            EventBody::SkillActivated { allowed_tools, .. } => last_activation = allowed_tools,
+            EventBody::PolicyDecision { tool, allowed, .. } if tool == "mcp__pao__browser_accounts" => {
+                accounts_allowed = Some(allowed);
+            }
+            EventBody::PolicyDecision { tool, allowed, .. } if tool == "mcp__pao__browser_snapshot" => {
+                snapshot_allowed = Some(allowed);
+            }
+            EventBody::WorkflowFinished { .. } if ev.session_id == wf_id => break,
+            _ => {}
+        }
+    }
+
+    assert!(
+        last_activation.iter().any(|t| t == "mcp__pao__browser_*"),
+        "companion skills must UNION their allowed_tools, got {last_activation:?}"
+    );
+    assert_eq!(accounts_allowed, Some(true), "browser_accounts must stay allowed after loading companion skills");
+    assert_eq!(snapshot_allowed, Some(true), "browser_snapshot must stay allowed after loading companion skills");
+}
