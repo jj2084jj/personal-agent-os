@@ -5,6 +5,36 @@
 //! native `UIEditMenuInteraction` (오려두기 · 복사하기 · 붙여넣기), Korean IME composition,
 //! dictation, and smooth multiline scrolling.
 
+/// Explicit `DesignTokens` RGB hex colors applied to the native iOS composer.
+///
+/// Using explicit sRGB `UIColor` values (instead of dynamic UIKit `labelColor` /
+/// `placeholderTextColor`) guarantees text stays readable when PAO is in Light Mode
+/// while the iPhone OS itself is set to Dark Mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeInputColors {
+    pub text_hex: u32,
+    pub placeholder_hex: u32,
+    pub tint_hex: u32,
+}
+
+/// Resolves explicit `DesignTokenHex` colors for the native iOS composer.
+pub const fn resolve_native_input_colors(dark: bool) -> NativeInputColors {
+    let hex = if dark {
+        crate::tokens::DesignTokenHex::coinbase_dark()
+    } else {
+        crate::tokens::DesignTokenHex::coinbase_light()
+    };
+    NativeInputColors { text_hex: hex.text_primary, placeholder_hex: hex.text_muted, tint_hex: hex.accent_primary }
+}
+
+/// Converts a 24-bit RGB hex value into normalized `(r, g, b)` components in `0.0..=1.0`.
+pub fn hex_to_rgb_f64(hex: u32) -> (f64, f64, f64) {
+    let r = ((hex >> 16) & 0xff) as f64 / 255.0;
+    let g = ((hex >> 8) & 0xff) as f64 / 255.0;
+    let b = (hex & 0xff) as f64 / 255.0;
+    (r, g, b)
+}
+
 #[cfg(target_os = "ios")]
 mod ios {
     use std::cell::RefCell;
@@ -121,6 +151,27 @@ mod ios {
         None
     }
 
+    fn uicolor_from_hex(hex: u32) -> Retained<UIColor> {
+        let (r, g, b) = super::hex_to_rgb_f64(hex);
+        UIColor::colorWithRed_green_blue_alpha(r, g, b, 1.0)
+    }
+
+    fn apply_theme(text_view: &UITextView, placeholder: &UILabel, dark: bool) {
+        let colors = super::resolve_native_input_colors(dark);
+        let fg = uicolor_from_hex(colors.text_hex);
+        let ph = uicolor_from_hex(colors.placeholder_hex);
+        let tint = uicolor_from_hex(colors.tint_hex);
+        // UIUserInterfaceStyleLight = 1, UIUserInterfaceStyleDark = 2 (frozen UIKit ABI).
+        let ui_style: isize = if dark { 2 } else { 1 };
+        unsafe {
+            let _: () = msg_send![text_view, setOverrideUserInterfaceStyle: ui_style];
+            text_view.setTintColor(Some(&tint));
+            placeholder.setTextColor(Some(&ph));
+        }
+        text_view.setTextColor(Some(&fg));
+        text_view.setKeyboardAppearance(if dark { UIKeyboardAppearance::Dark } else { UIKeyboardAppearance::Light });
+    }
+
     fn ensure_composer(mtm: MainThreadMarker) -> bool {
         COMPOSER.with(|slot| {
             if slot.borrow().is_some() {
@@ -142,9 +193,9 @@ mod ios {
             let placeholder = UILabel::initWithFrame(UILabel::alloc(mtm), zero);
             unsafe {
                 placeholder.setFont(Some(&UIFont::systemFontOfSize(15.0)));
-                placeholder.setTextColor(Some(&UIColor::placeholderTextColor()));
             }
             placeholder.setUserInteractionEnabled(false);
+            apply_theme(&text_view, &placeholder, false);
             text_view.addSubview(&placeholder);
 
             let delegate = ComposerDelegate::new(mtm, placeholder.clone());
@@ -191,19 +242,7 @@ mod ios {
                 c.last_placeholder = placeholder_text.to_string();
             }
             if c.last_dark != Some(dark) {
-                let fg = if dark { UIColor::whiteColor() } else { UIColor::labelColor() };
-                c.text_view.setTextColor(Some(&fg));
-                unsafe {
-                    c.text_view.setTintColor(Some(&UIColor::systemBlueColor()));
-                }
-                c.text_view.setKeyboardAppearance(if dark {
-                    UIKeyboardAppearance::Dark
-                } else {
-                    UIKeyboardAppearance::Light
-                });
-                unsafe {
-                    c.placeholder.setTextColor(Some(&UIColor::placeholderTextColor()));
-                }
+                apply_theme(&c.text_view, &c.placeholder, dark);
                 c.last_dark = Some(dark);
             }
             let empty = c.text_view.text().to_string().is_empty();
@@ -292,3 +331,32 @@ pub fn take_text() -> String {
 
 #[cfg(not(target_os = "ios"))]
 pub fn set_text(_text: &str) {}
+
+#[cfg(test)]
+mod tests {
+    use super::{hex_to_rgb_f64, resolve_native_input_colors};
+    use crate::tokens::DesignTokenHex;
+
+    #[test]
+    fn native_ios_input_uses_explicit_design_token_colors_in_light_and_dark_modes() {
+        let light = resolve_native_input_colors(false);
+        assert_eq!(light.text_hex, DesignTokenHex::coinbase_light().text_primary);
+        assert_ne!(light.text_hex, 0xffffff, "Light mode composer text must never render white");
+        assert_eq!(light.placeholder_hex, DesignTokenHex::coinbase_light().text_muted);
+        assert_eq!(light.tint_hex, DesignTokenHex::coinbase_light().accent_primary);
+
+        let dark = resolve_native_input_colors(true);
+        assert_eq!(dark.text_hex, DesignTokenHex::coinbase_dark().text_primary);
+        assert_eq!(dark.placeholder_hex, DesignTokenHex::coinbase_dark().text_muted);
+
+        let (r, g, b) = hex_to_rgb_f64(0x0a0b0d);
+        assert!(r < 0.1 && g < 0.1 && b < 0.1, "Light mode ink must convert to dark sRGB");
+
+        // Regression guard: never rely on dynamic UIKit labelColor/placeholderTextColor
+        // because iOS Dark Mode turns them white even when PAO is in Light Mode.
+        let src = include_str!("native_ios_input.rs");
+        let code_before_tests = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(!code_before_tests.contains("UIColor::labelColor()"));
+        assert!(!code_before_tests.contains("UIColor::placeholderTextColor()"));
+    }
+}
