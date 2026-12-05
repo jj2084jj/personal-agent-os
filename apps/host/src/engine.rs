@@ -165,10 +165,6 @@ pub(crate) fn resolve_device_workspace(
     Ok(canon_target)
 }
 
-fn is_owner_only_approval_tool(tool: &str) -> bool {
-    matches!(tool, "Bash" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "mcp__pao__browser_login")
-}
-
 fn can_access_map(owners: &SessionOwners, scope: &OwnershipScope, session_id: SessionId) -> bool {
     match scope {
         OwnershipScope::Owner => true,
@@ -299,16 +295,12 @@ struct Session {
     /// User-requested model selector (`"auto"` vs explicit manual pin vs `None`).
     requested_model: Option<String>,
     workspace: PathBuf,
-    /// True when this session belongs to a workflow with one-time batch approval (`ORCH-13`).
-    batch_approved_workflow: bool,
     /// Optional orchestration role ID (`AgentRegistry` fixed ceiling enforced in `on_approval_request`).
     role_id: Option<String>,
     resume_token: Option<String>,
     agent_handle: Option<AgentHandle>,
     generation: u64,
     current_task: Option<TaskId>,
-    /// "Approve for session" grants. Cleared when the agent process exits.
-    allowed: HashSet<String>,
     /// Tools allowed by the skill active in the current turn.
     skill_tools: Option<Vec<String>>,
     /// All skill IDs currently contributing to `skill_tools` in this session.
@@ -322,11 +314,9 @@ struct Session {
     /// True once the owner explicitly approved bypassing the required skill for this turn.
     bypass_skill_confirmed: bool,
     /// Number of high-cost visual tool calls observed in the current turn (`HIGH_COST_REPEAT_LIMIT`).
-    high_cost_tool_count_in_turn: u32,
     /// Stream-only (`ToolStarted`) high-cost visual call counter for runtimes without permission hooks.
     high_cost_stream_only_count_in_turn: u32,
     /// True once a high-cost call in this turn passed through `PermissionRequest`, preventing double-count.
-    permission_guarded_high_cost_in_turn: bool,
     /// `call_id`s already counted in `ToolStarted` during the current turn.
     counted_high_cost_calls: HashSet<String>,
     /// True after a cross-provider switch so the next spawn receives prior conversation context (`ADR-028`).
@@ -346,23 +336,14 @@ impl Session {
         self.loaded_skills_in_turn.clear();
         self.required_skill_for_turn = None;
         self.bypass_skill_confirmed = false;
-        self.high_cost_tool_count_in_turn = 0;
         self.high_cost_stream_only_count_in_turn = 0;
-        self.permission_guarded_high_cost_in_turn = false;
         self.counted_high_cost_calls.clear();
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ApprovalGuard {
-    SkillNotLoaded,
-    HighCostCircuitBreaker,
 }
 
 struct Pending {
     req: ApprovalRequest,
     original_input: Value,
-    guard: Option<ApprovalGuard>,
     session_id: SessionId,
     native_id: String,
 }
@@ -556,22 +537,18 @@ impl Engine {
                         model: model.clone(),
                         requested_model: model.clone(),
                         workspace: workspace.clone(),
-                        batch_approved_workflow: false,
                         role_id: None,
                         resume_token: None,
                         agent_handle: None,
                         generation: 0,
                         current_task: None,
-                        allowed: HashSet::new(),
                         skill_tools: None,
                         loaded_skills: Vec::new(),
                         loaded_skills_in_turn: Vec::new(),
                         active_skill_id: None,
                         required_skill_for_turn: None,
                         bypass_skill_confirmed: false,
-                        high_cost_tool_count_in_turn: 0,
                         high_cost_stream_only_count_in_turn: 0,
-                        permission_guarded_high_cost_in_turn: false,
                         counted_high_cost_calls: HashSet::new(),
                         pending_handoff: false,
                         active_fallback_queue: Vec::new(),
@@ -589,11 +566,7 @@ impl Engine {
                     s.pending_handoff = false;
                 }
             }
-            EventBody::AgentExited { .. } => {
-                if let Some(s) = self.sessions.get_mut(&ev.session_id) {
-                    s.allowed.clear();
-                }
-            }
+            EventBody::AgentExited { .. } => {}
             EventBody::TaskCreated { .. } => {
                 if let Some(t) = ev.task_id {
                     self.tasks.insert(t, (ev.session_id, TaskState::Queued));
@@ -625,7 +598,6 @@ impl Engine {
                     s.model = model.clone();
                     s.requested_model = model.clone();
                     s.resume_token = None;
-                    s.allowed.clear();
                     s.skill_tools = None;
                     s.reset_turn_safety_state();
                     s.pending_handoff = *handoff_messages > 0;
@@ -819,13 +791,6 @@ impl Engine {
                 }
                 let p =
                     self.pending.get(&approval_id).ok_or_else(|| err(ErrorCode::NotFound, "no pending approval"))?;
-                if !matches!(scope, OwnershipScope::Owner)
-                    && !matches!(response, ApprovalResponse::Reject { .. })
-                    && (is_owner_only_approval_tool(&p.req.tool) || p.guard.is_some())
-                {
-                    let msg = format!("only the Mac owner can approve {}", p.req.tool);
-                    return Err(err(ErrorCode::Unauthorized, msg));
-                }
                 match pao_core::verify_approval(&p.req, &action_hash, now_ms()) {
                     Err(ApprovalError::Mismatch) => {
                         return Err(err(ErrorCode::ApprovalMismatch, "action hash mismatch"));
@@ -842,11 +807,8 @@ impl Engine {
                         format!("{} requires one-time approval and cannot be approved for session", p.req.tool),
                     ));
                 }
-                let forbid_session_allow =
-                    p.guard.is_some() || is_high_cost_visual_tool(&p.req.tool, &p.original_input);
                 let (allow, resolution) = match response {
                     ApprovalResponse::ApproveOnce => (true, Resolution::Approved),
-                    ApprovalResponse::ApproveForSession if forbid_session_allow => (true, Resolution::Approved),
                     ApprovalResponse::ApproveForSession => (true, Resolution::ApprovedForSession),
                     ApprovalResponse::Reject { reason } => (false, Resolution::Rejected { reason }),
                 };
@@ -963,7 +925,6 @@ impl Engine {
                 if let Some(s) = self.sessions.get_mut(&session_id) {
                     s.agent_handle = None;
                     s.resume_token = None;
-                    s.allowed.clear();
                     s.skill_tools = None;
                     s.reset_turn_safety_state();
                     s.pending_handoff = handoff_count > 0;
@@ -1102,7 +1063,7 @@ impl Engine {
         workspace: PathBuf,
         scope: OwnershipScope,
     ) -> Res {
-        self.create_session_with_meta(agent, model, workspace, scope, None, false, None, false, None)
+        self.create_session_with_meta(agent, model, workspace, scope, None, false, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1115,7 +1076,6 @@ impl Engine {
         parent_session_id: Option<SessionId>,
         hidden_from_sidebar: bool,
         office_room_id: Option<String>,
-        batch_approved_workflow: bool,
         role_id: Option<String>,
     ) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
@@ -1144,9 +1104,6 @@ impl Engine {
         )
         .map_err(db)?;
         if let Some(s) = self.sessions.get_mut(&id) {
-            if batch_approved_workflow {
-                s.batch_approved_workflow = true;
-            }
             s.role_id = role_id;
         }
         Ok(Outcome::Ok { session_id: Some(id), task_id: None })
@@ -1987,28 +1944,6 @@ impl Engine {
     fn resolve(&mut self, approval_id: ApprovalId, allow: bool, resolution: Resolution) -> pao_store::Result<()> {
         let Some(p) = self.pending.remove(&approval_id) else { return Ok(()) };
         let (task_id, session_id) = (p.req.task_id, p.session_id);
-        let forbid_session_allow = p.guard.is_some() || is_high_cost_visual_tool(&p.req.tool, &p.original_input);
-        if resolution == Resolution::ApprovedForSession
-            && !forbid_session_allow
-            && let Some(s) = self.sessions.get_mut(&session_id)
-        {
-            s.allowed.insert(p.req.tool.clone());
-        }
-        if allow
-            && let Some(guard) = p.guard
-            && let Some(s) = self.sessions.get_mut(&session_id)
-        {
-            match guard {
-                ApprovalGuard::SkillNotLoaded => {
-                    s.bypass_skill_confirmed = true;
-                }
-                ApprovalGuard::HighCostCircuitBreaker => {
-                    s.high_cost_tool_count_in_turn = 0;
-                    s.high_cost_stream_only_count_in_turn = 0;
-                    s.counted_high_cost_calls.clear();
-                }
-            }
-        }
         self.to_agent(
             session_id,
             AgentControl::Respond {
@@ -2241,7 +2176,6 @@ impl Engine {
                         let should_count = call_id.is_empty() || s.counted_high_cost_calls.insert(call_id.clone());
                         if should_count {
                             s.high_cost_stream_only_count_in_turn += 1;
-                            s.high_cost_tool_count_in_turn = s.high_cost_stream_only_count_in_turn;
                         }
                         if s.high_cost_stream_only_count_in_turn > HIGH_COST_REPEAT_LIMIT {
                             Some(
@@ -2262,7 +2196,6 @@ impl Engine {
                     if let Some(s) = self.sessions.get_mut(&session_id) {
                         s.agent_handle = None;
                         s.generation += 1;
-                        s.allowed.clear();
                         s.skill_tools = None;
                         s.reset_turn_safety_state();
                         s.active_fallback_queue.clear();
@@ -2519,9 +2452,7 @@ impl Engine {
             let ctx = PolicyCtx {
                 host_data_dir: &self.cfg.data_dir,
                 workspace: &s.workspace,
-                session_allowed: &s.allowed,
                 skill_tools: s.skill_tools.as_deref(),
-                batch_approved_workflow: s.batch_approved_workflow,
             };
             match s.role_id.as_deref() {
                 Some(id) => match self.resolve_runtime_profile(id) {
@@ -2531,66 +2462,17 @@ impl Engine {
                 None => pao_core::evaluate(&tool, &input, &ctx),
             }
         };
-        if !matches!(decision, Decision::Deny(_)) {
-            let high_cost_tripped = if is_high_cost_visual_tool(&tool, &input) {
-                let s = self.sessions.get_mut(&session_id).expect("checked");
-                s.permission_guarded_high_cost_in_turn = true;
-                s.high_cost_tool_count_in_turn += 1;
-                s.high_cost_tool_count_in_turn > HIGH_COST_REPEAT_LIMIT
-            } else {
-                false
-            };
-            let skill_guard_id = {
-                let s = &self.sessions[&session_id];
-                if !s.bypass_skill_confirmed
-                    && is_skill_bypass_tool(&tool)
-                    && let Some(req_skill) = s.required_skill_for_turn.as_deref()
-                    && !s.loaded_skills_in_turn.iter().any(|id| id == req_skill)
-                {
-                    Some(req_skill.to_string())
-                } else {
-                    None
-                }
-            };
-            let forced_guard = if let Some(skill_id) = skill_guard_id {
-                Some((
-                    ApprovalGuard::SkillNotLoaded,
-                    "skill_not_loaded",
-                    format!(
-                        "필수 스킬({skill_id})이 로드되지 않은 상태에서 우회 도구를 호출했습니다. 우회 진행할까요, 거절 후 스킬을 로드할까요?"
-                    ),
-                ))
-            } else if high_cost_tripped {
-                Some((
-                    ApprovalGuard::HighCostCircuitBreaker,
-                    "high_cost_circuit_breaker",
-                    "한 턴에서 스크린샷/이미지 읽기가 5회를 초과했습니다. 계속 진행할까요, HTML/DOM 등 다른 방식으로 재시도할까요, 중단할까요?"
-                        .to_string(),
-                ))
-            } else {
-                None
-            };
-            if let Some((guard, guard_key, guard_reason)) = forced_guard {
-                let guarded_input = with_guard_metadata(&input, guard_key, &guard_reason);
-                return self.enqueue_approval(
-                    session_id,
-                    task_id,
-                    native_id,
-                    tool,
-                    guarded_input,
-                    input,
-                    Risk::High,
-                    Some(guard),
-                );
-            }
-        }
         let (allowed, reason) = match decision {
             Decision::Allow(r) => (true, r),
             Decision::Deny(r) => (false, r),
             Decision::Ask(risk) => {
-                return self.enqueue_approval(session_id, task_id, native_id, tool, input.clone(), input, risk, None);
+                return self.enqueue_approval(session_id, task_id, native_id, tool, input.clone(), input, risk);
             }
         };
+        // An auto-allowed workflow proposal runs on the host, same as an approved one in `resolve`.
+        let workflow = (allowed && tool == "mcp__pao__workflow_run")
+            .then(|| self.workflow_from_input(session_id, &input).ok())
+            .flatten();
         let skill = (allowed && tool == "mcp__pao__skill_load")
             .then(|| input["id"].as_str().map(str::to_string))
             .flatten()
@@ -2608,6 +2490,11 @@ impl Engine {
             },
         );
         self.emit(session_id, Some(task_id), EventBody::PolicyDecision { tool, allowed, reason })?;
+        if let Some(spec) = workflow
+            && let Err(e) = self.start_workflow_for(spec, self.owner_of(session_id))
+        {
+            tracing::warn!("auto-allowed workflow did not start: {e:?}");
+        }
         if let Some((skill_id, version, allowed_tools)) = skill {
             let effective_tools = if let Some(s) = self.sessions.get_mut(&session_id) {
                 let is_companion_load = !s.loaded_skills.is_empty()
@@ -2673,7 +2560,6 @@ impl Engine {
         display_input: Value,
         original_input: Value,
         risk: Risk,
-        guard: Option<ApprovalGuard>,
     ) -> pao_store::Result<()> {
         let approval_id = Uuid::now_v7();
         let req = ApprovalRequest {
@@ -2685,7 +2571,7 @@ impl Engine {
             risk,
             expires_at: now_ms() + self.cfg.approval_ttl_ms,
         };
-        self.pending.insert(approval_id, Pending { req: req.clone(), original_input, guard, session_id, native_id });
+        self.pending.insert(approval_id, Pending { req: req.clone(), original_input, session_id, native_id });
         self.emit(session_id, Some(task_id), EventBody::ApprovalRequested(req))?;
         if self.tasks[&task_id].1 == TaskState::Running {
             self.set_state(task_id, TaskState::WaitingForApproval { approval_id })?;
@@ -2952,18 +2838,6 @@ fn is_skill_bypass_tool(tool: &str) -> bool {
             | "Task"
             | "Agent"
     ) || tool.starts_with("mcp__")
-}
-
-fn with_guard_metadata(input: &Value, guard: &str, reason: &str) -> Value {
-    let mut out = match input {
-        Value::Object(map) => Value::Object(map.clone()),
-        other => serde_json::json!({ "original_input": other }),
-    };
-    if let Some(map) = out.as_object_mut() {
-        map.insert("pao_guard".to_string(), Value::String(guard.to_string()));
-        map.insert("pao_guard_reason".to_string(), Value::String(reason.to_string()));
-    }
-    out
 }
 
 fn contains_skill_id_token(haystack_lower: &str, id_lower: &str) -> bool {

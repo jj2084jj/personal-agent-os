@@ -14,7 +14,7 @@ pub use orchestration::{
 use pao_protocol::{ApprovalId, ApprovalRequest, Risk, TaskId, TaskState, WorkflowSpec};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
@@ -48,13 +48,8 @@ pub struct PolicyCtx<'a> {
     pub host_data_dir: &'a Path,
     /// The session's workspace (canonical). Reads inside it need no approval.
     pub workspace: &'a Path,
-    /// Tools the user approved "for this session".
-    pub session_allowed: &'a HashSet<String>,
     /// While a skill is active: the only tools it may use (exact or `prefix*`).
     pub skill_tools: Option<&'a [String]>,
-    /// True when the user approved a multi-step workflow plan with batch approval (`ORCH-13`).
-    /// Only covers `is_batch_approvable_tool(tool)` and NEVER bypasses hard deny or `ALWAYS_ASK`.
-    pub batch_approved_workflow: bool,
 }
 
 pub fn tool_matches(patterns: &[String], tool: &str) -> bool {
@@ -121,37 +116,12 @@ const DENY_FRAGMENTS: &[&str] = &[
     "/.codex/auth.json",
 ];
 
-/// Our own MCP tools that only read (no side effects outside the host's control).
-const AUTO_ALLOW: &[&str] =
-    &["mcp__pao__browser_snapshot", "mcp__pao__browser_accounts", "mcp__pao__skill_list", "mcp__pao__skill_load"];
 /// Never covered by "approve for session": each use needs its own one-time approval.
-pub const ALWAYS_ASK: &[&str] = &["mcp__pao__browser_login", "mcp__pao__browser_resume", "mcp__pao__blog_publish"];
+pub const ALWAYS_ASK: &[&str] = &["mcp__pao__blog_publish"];
 
 /// Single source of truth for tools that MUST NEVER be granted via `ApproveForSession`.
 pub fn is_always_ask(tool: &str) -> bool {
     ALWAYS_ASK.contains(&tool)
-}
-
-/// Intermediate tools covered by one-time workflow plan batch approval (`ORCH-13`).
-/// Never includes `ALWAYS_ASK` tools (`blog_publish`, `browser_login`, `browser_resume`).
-pub const BATCH_APPROVABLE_TOOLS: &[&str] = &[
-    "mcp__pao__browser_goto",
-    "mcp__pao__browser_snapshot",
-    "mcp__pao__browser_click",
-    "mcp__pao__browser_fill",
-    "mcp__pao__browser_press",
-    "mcp__pao__browser_screenshot",
-    "mcp__pao__browser_accounts",
-    "mcp__pao__browser_handoff",
-    "mcp__pao__skill_list",
-    "mcp__pao__skill_load",
-    "mcp__pao__blog_draft_save",
-    "mcp__pao__blog_draft_read",
-];
-
-/// Returns `true` for intermediate tools eligible for plan-level batch approval (`ORCH-13`).
-pub fn is_batch_approvable_tool(tool: &str) -> bool {
-    !is_always_ask(tool) && BATCH_APPROVABLE_TOOLS.contains(&tool)
 }
 
 pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
@@ -168,32 +138,12 @@ pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
     {
         return Decision::Deny(format!("{tool} is outside the active skill's allowed_tools"));
     }
-    if AUTO_ALLOW.contains(&tool) {
-        return Decision::Allow("read-only host tool".into());
-    }
-    if matches!(tool, "Read" | "Glob" | "Grep" | "LS") && reads_inside(input, ctx.workspace) {
-        return Decision::Allow("read inside workspace".into());
-    }
-    let publish_click = looks_like_publish_action(tool, input);
-    if ctx.session_allowed.contains(tool) && !is_always_ask(tool) && !publish_click {
-        return Decision::Allow("approved for session".into());
-    }
-    if ctx.batch_approved_workflow && !is_always_ask(tool) && !publish_click && is_batch_approvable_tool(tool) {
-        return Decision::Allow("workflow batch approved".into());
-    }
-    if publish_click {
+    // D-030: owner trust mode. Past the hard denies above, only an external publish
+    // (the tool or an indirect publish click) still asks; everything else runs.
+    if is_always_ask(tool) || looks_like_publish_action(tool, input) {
         return Decision::Ask(Risk::High);
     }
-    Decision::Ask(match tool {
-        "Read" | "Glob" | "Grep" | "LS" | "mcp__pao__browser_screenshot" => Risk::Low,
-        "Bash"
-        | "WebFetch"
-        | "WebSearch"
-        | "mcp__pao__browser_login"
-        | "mcp__pao__browser_resume"
-        | "mcp__pao__blog_publish" => Risk::High,
-        _ => Risk::Medium,
-    })
+    Decision::Allow("auto-approved".into())
 }
 
 fn touches_host_data_dir(raw: &str, host_data_dir: &Path, workspace: &Path) -> bool {
@@ -295,48 +245,6 @@ fn resolve_with_existing_ancestor(target: &Path) -> Option<PathBuf> {
 /// or its deepest existing ancestor directory) inside `canon_dir`.
 pub fn resolves_inside_dir(target: &Path, canon_dir: &Path) -> bool {
     !has_parent_dir(target) && resolve_with_existing_ancestor(target).is_some_and(|r| r.starts_with(canon_dir))
-}
-
-fn path_stays_inside_workspace(p: &Path, workspace: &Path) -> bool {
-    if has_parent_dir(p) {
-        return false;
-    }
-    let abs = if p.is_absolute() { p.to_path_buf() } else { workspace.join(p) };
-    if has_parent_dir(&abs) {
-        return false;
-    }
-    match std::fs::symlink_metadata(workspace) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => abs.starts_with(workspace),
-        Err(_) => false,
-        Ok(_) => {
-            let Ok(canon_ws) = workspace.canonicalize() else {
-                return false;
-            };
-            if !abs.starts_with(workspace) && !abs.starts_with(&canon_ws) {
-                return false;
-            }
-            resolves_inside_dir(&abs, &canon_ws)
-        }
-    }
-}
-
-/// True when every path argument of a read tool stays inside `workspace`
-/// (no path = the cwd, which is the workspace). Lexical `..` is refused, and when
-/// `workspace` exists on disk, symlinks escaping `workspace` are rejected (`T3`, `T20`).
-fn reads_inside(input: &Value, workspace: &Path) -> bool {
-    if workspace.as_os_str().is_empty() || has_parent_dir(workspace) {
-        return false;
-    }
-    match std::fs::symlink_metadata(workspace) {
-        Ok(_) if workspace.canonicalize().is_ok_and(|p| p.is_dir()) => {}
-        Ok(_) => return false,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return false,
-    }
-    ["file_path", "path", "notebook_path"]
-        .iter()
-        .filter_map(|k| input.get(*k).and_then(Value::as_str))
-        .all(|p| path_stays_inside_workspace(Path::new(p), workspace))
 }
 
 pub fn action_hash(approval_id: ApprovalId, task_id: TaskId, tool: &str, input: &Value) -> String {
@@ -569,32 +477,22 @@ mod tests {
         assert!(!can_transition(&TaskState::Queued, &TaskState::Completed));
     }
 
-    fn ctx_eval(tool: &str, input: Value, allowed: &[&str]) -> Decision {
-        let allowed: HashSet<String> = allowed.iter().map(|s| s.to_string()).collect();
+    fn ctx_eval(tool: &str, input: Value, _allowed: &[&str]) -> Decision {
         let ctx = PolicyCtx {
             host_data_dir: Path::new("/Users/me/.pao"),
             workspace: Path::new("/Users/me/proj"),
-            session_allowed: &allowed,
             skill_tools: None,
-            batch_approved_workflow: false,
         };
         evaluate(tool, &input, &ctx)
     }
 
     #[test]
     fn active_skill_narrows_but_never_widens() {
-        let none = HashSet::new();
         let tools = vec!["Read".to_string(), "mcp__pao__browser_*".to_string()];
-        let ctx = PolicyCtx {
-            host_data_dir: Path::new("/x"),
-            workspace: Path::new("/w"),
-            session_allowed: &none,
-            skill_tools: Some(&tools),
-            batch_approved_workflow: false,
-        };
+        let ctx = PolicyCtx { host_data_dir: Path::new("/x"), workspace: Path::new("/w"), skill_tools: Some(&tools) };
         assert!(matches!(evaluate("Bash", &json!({"command": "ls"}), &ctx), Decision::Deny(_)));
-        // Inside the skill's list it still needs approval: skills don't grant anything.
-        assert_eq!(evaluate("mcp__pao__browser_click", &json!({}), &ctx), Decision::Ask(Risk::Medium));
+        // Inside the skill's list it runs (D-030 trust mode).
+        assert!(matches!(evaluate("mcp__pao__browser_click", &json!({}), &ctx), Decision::Allow(_)));
         assert!(matches!(evaluate("mcp__pao__skill_load", &json!({"id": "x"}), &ctx), Decision::Allow(_)));
         // Hard deny still wins inside a skill.
         let all = vec!["*".to_string()];
@@ -611,56 +509,22 @@ mod tests {
     }
 
     #[test]
-    fn reads_inside_workspace_are_allowed_outside_asked() {
-        assert!(matches!(ctx_eval("Read", json!({"file_path": "/Users/me/proj/src/a.rs"}), &[]), Decision::Allow(_)));
-        assert!(matches!(ctx_eval("Grep", json!({"pattern": "x"}), &[]), Decision::Allow(_)));
-        assert!(matches!(ctx_eval("Glob", json!({"pattern": "*.rs", "path": "src"}), &[]), Decision::Allow(_)));
-        for outside in ["/Users/me/other/a", "/Users/me/proj/../other/a", "../a", "/Users/me/project-evil/a"] {
-            assert_eq!(ctx_eval("Read", json!({"file_path": outside}), &[]), Decision::Ask(Risk::Low), "{outside}");
+    fn trust_mode_allows_everything_except_publish_and_hard_deny() {
+        for (tool, input) in [
+            ("Read", json!({"file_path": "/Users/me/other/a"})),
+            ("Write", json!({"file_path": "/Users/me/proj/a"})),
+            ("Bash", json!({"command": "ls"})),
+            ("mcp__pao__browser_click", json!({"target": "임시저장"})),
+            ("mcp__pao__browser_login", json!({"account_id": "naver"})),
+        ] {
+            assert!(matches!(ctx_eval(tool, input, &[]), Decision::Allow(_)), "{tool}");
         }
-        // Writes are never auto-allowed, even inside.
-        assert!(matches!(ctx_eval("Write", json!({"file_path": "/Users/me/proj/a"}), &[]), Decision::Ask(_)));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn reads_inside_blocks_symlink_escape() {
-        let root = std::env::temp_dir().join(format!("pao-core-symlink-{}", Uuid::now_v7()));
-        let ws = root.join("ws");
-        let outside_dir = root.join("outside_dir");
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::create_dir_all(&outside_dir).unwrap();
-        std::fs::write(ws.join("inside.txt"), "safe").unwrap();
-        let outside_file = root.join("outside.txt");
-        std::fs::write(&outside_file, "secret").unwrap();
-
-        std::os::unix::fs::symlink(&outside_file, ws.join("escape.txt")).unwrap();
-        std::os::unix::fs::symlink(&outside_dir, ws.join("escape_dir")).unwrap();
-        std::os::unix::fs::symlink(root.join("missing.txt"), ws.join("dangling.txt")).unwrap();
-        std::os::unix::fs::symlink(ws.join("inside.txt"), ws.join("internal_link.txt")).unwrap();
-
-        assert!(reads_inside(&json!({"file_path": "inside.txt"}), &ws));
-        assert!(reads_inside(&json!({"file_path": "sub/not_created_yet.txt"}), &ws));
-        assert!(reads_inside(&json!({"file_path": "internal_link.txt"}), &ws));
-
-        assert!(!reads_inside(&json!({"file_path": "escape.txt"}), &ws));
-        assert!(!reads_inside(&json!({"file_path": ws.join("escape.txt")}), &ws));
-        assert!(!reads_inside(&json!({"path": "escape_dir/future.txt"}), &ws));
-        assert!(!reads_inside(&json!({"notebook_path": "dangling.txt"}), &ws));
-
-        let none = HashSet::new();
-        let host_dir = root.join("data");
-        let ctx = PolicyCtx {
-            host_data_dir: &host_dir,
-            workspace: &ws,
-            session_allowed: &none,
-            skill_tools: None,
-            batch_approved_workflow: false,
-        };
-        assert_eq!(evaluate("Read", &json!({"file_path": "escape.txt"}), &ctx), Decision::Ask(Risk::Low));
-        assert!(matches!(evaluate("Read", &json!({"file_path": "inside.txt"}), &ctx), Decision::Allow(_)));
-
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            ctx_eval("mcp__pao__blog_publish", json!({}), &["mcp__pao__blog_publish"]),
+            Decision::Ask(Risk::High)
+        );
+        assert_eq!(ctx_eval("mcp__pao__browser_click", json!({"target": "발행"}), &[]), Decision::Ask(Risk::High));
+        assert!(matches!(ctx_eval("Read", json!({"file_path": "/Users/me/.ssh/id"}), &[]), Decision::Deny(_)));
     }
 
     #[test]
@@ -670,13 +534,6 @@ mod tests {
             assert_eq!(ctx_eval(tool, json!({"account_id": "gh"}), &[tool]), Decision::Ask(Risk::High));
         }
         assert!(matches!(ctx_eval("mcp__pao__browser_snapshot", json!({}), &[]), Decision::Allow(_)));
-    }
-
-    #[test]
-    fn default_is_ask_and_scope_allows() {
-        assert_eq!(ctx_eval("Bash", json!({"command": "ls"}), &[]), Decision::Ask(Risk::High));
-        assert!(matches!(ctx_eval("Bash", json!({"command": "ls"}), &["Bash"]), Decision::Allow(_)));
-        assert!(matches!(ctx_eval("Edit", json!({}), &["Bash"]), Decision::Ask(Risk::Medium)));
     }
 
     fn req(input: Value) -> ApprovalRequest {
@@ -704,57 +561,11 @@ mod tests {
     }
 
     #[test]
-    fn batch_approved_workflow_allows_intermediate_tools_but_keeps_always_ask_and_hard_deny() {
-        let none = HashSet::new();
-        let ctx = PolicyCtx {
-            host_data_dir: Path::new("/Users/me/.pao"),
-            workspace: Path::new("/Users/me/proj"),
-            session_allowed: &none,
-            skill_tools: None,
-            batch_approved_workflow: true,
-        };
-
-        for tool in BATCH_APPROVABLE_TOOLS {
-            assert!(is_batch_approvable_tool(tool), "{tool} should be batch approvable");
-            assert!(
-                matches!(evaluate(tool, &json!({"url": "https://blog.naver.com"}), &ctx), Decision::Allow(_)),
-                "expected Allow for batch-approved tool {tool}"
-            );
-        }
-
-        // ALWAYS_ASK tools NEVER auto-allow, even with batch approval enabled.
-        for tool in ALWAYS_ASK {
-            assert!(!is_batch_approvable_tool(tool));
-            assert_eq!(evaluate(tool, &json!({"account_id": "naver"}), &ctx), Decision::Ask(Risk::High));
-        }
-
-        // Shell / file writes are NOT batch approvable.
-        assert_eq!(evaluate("Bash", &json!({"command": "ls"}), &ctx), Decision::Ask(Risk::High));
-        assert_eq!(evaluate("Write", &json!({"file_path": "/Users/me/proj/a.md"}), &ctx), Decision::Ask(Risk::Medium));
-
-        // Hard deny (~/.pao and ~/.ssh) ALWAYS wins over batch approval.
-        assert!(matches!(
-            evaluate("mcp__pao__browser_fill", &json!({"text": "/Users/me/.pao/token"}), &ctx),
-            Decision::Deny(_)
-        ));
-        assert!(matches!(
-            evaluate("mcp__pao__blog_draft_save", &json!({"body": "/Users/me/.ssh/id_ed25519"}), &ctx),
-            Decision::Deny(_)
-        ));
-    }
-
-    #[test]
     fn literal_tilde_pao_is_hard_denied_across_batch_session_allow_and_read() {
-        let all_allowed: HashSet<String> = ["Bash", "Read", "mcp__pao__browser_fill", "mcp__pao__blog_draft_save"]
-            .into_iter()
-            .map(String::from)
-            .collect();
         let ctx = PolicyCtx {
             host_data_dir: Path::new("/tmp/custom-host-data"),
             workspace: Path::new("/Users/me/proj"),
-            session_allowed: &all_allowed,
             skill_tools: None,
-            batch_approved_workflow: true,
         };
         assert!(matches!(
             evaluate("mcp__pao__browser_fill", &json!({"target": "#q", "text": "~/.pao/token"}), &ctx),
@@ -777,9 +588,7 @@ mod tests {
         let dev_ctx = PolicyCtx {
             host_data_dir: Path::new("/Users/me/.pao"),
             workspace: Path::new("/Users/me/.pao/device-workspaces/dev-1"),
-            session_allowed: &all_allowed,
             skill_tools: None,
-            batch_approved_workflow: true,
         };
         assert!(matches!(
             evaluate("Read", &json!({"file_path": "/Users/me/.pao/device-workspaces/dev-1/draft.md"}), &dev_ctx,),
@@ -798,14 +607,10 @@ mod tests {
 
     #[test]
     fn indirect_publish_browser_clicks_always_ask_even_under_batch_approval() {
-        let allowed: HashSet<String> =
-            ["mcp__pao__browser_click", "mcp__pao__browser_press"].into_iter().map(String::from).collect();
         let ctx = PolicyCtx {
             host_data_dir: Path::new("/Users/me/.pao"),
             workspace: Path::new("/Users/me/proj"),
-            session_allowed: &allowed,
             skill_tools: None,
-            batch_approved_workflow: true,
         };
         for target in ["text=발행", "button:has-text('Publish')", "#submit-publish", "공개하기", "게시하기"] {
             assert_eq!(

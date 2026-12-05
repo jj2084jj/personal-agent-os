@@ -93,7 +93,7 @@ impl Engine {
                 prompt: step_prompt,
                 depends_on,
                 isolate: false,
-                timeout_secs: Some(600),
+                timeout_secs: Some(super::workflow::DEFAULT_STEP_TIMEOUT_SECS),
                 role_id: Some(role_id),
                 profile_id: profile_id.map(str::to_string),
                 model: profile_id.map(|pid| self.resolve_model_for_tier(pid, agent, tier)),

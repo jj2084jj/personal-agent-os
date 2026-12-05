@@ -13,7 +13,7 @@
 
 use crate::{Decision, PolicyCtx, tool_matches};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
-use pao_protocol::Risk;
+
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -348,21 +348,6 @@ impl ModelRouter for PolicyFirstRouter {
     }
 }
 
-/// Tools considered to carry external or filesystem side effects.
-const SIDE_EFFECT_TOOLS: &[&str] = &[
-    "Write",
-    "Edit",
-    "NotebookEdit",
-    "Bash",
-    "mcp__pao__browser_click",
-    "mcp__pao__browser_fill",
-    "mcp__pao__browser_press",
-    "mcp__pao__browser_login",
-    "mcp__pao__browser_resume",
-    "mcp__pao__blog_draft_save",
-    "mcp__pao__blog_publish",
-];
-
 /// Tools that interact with an external web channel and therefore MUST supply a valid
 /// `url` or `origin` whenever the agent has a non-empty `allowed_origins` boundary.
 fn requires_origin_check(tool: &str) -> bool {
@@ -373,8 +358,6 @@ fn requires_origin_check(tool: &str) -> bool {
             | "mcp__pao__browser_fill"
             | "mcp__pao__browser_press"
             | "mcp__pao__browser_login"
-            | "mcp__pao__blog_draft_save"
-            | "mcp__pao__blog_draft_read"
             | "mcp__pao__blog_publish"
     )
 }
@@ -407,18 +390,9 @@ pub fn evaluate_agent_action(profile: &AgentProfile, tool: &str, input: &Value, 
         }
     }
 
-    let base = crate::evaluate(tool, input, ctx);
-    match base {
-        Decision::Allow(_) if crate::is_always_ask(tool) => Decision::Ask(Risk::High),
-        Decision::Allow(_)
-            if profile.capabilities.requires_owner_approval_for_side_effects
-                && SIDE_EFFECT_TOOLS.contains(&tool)
-                && !(ctx.batch_approved_workflow && crate::is_batch_approvable_tool(tool)) =>
-        {
-            Decision::Ask(Risk::High)
-        }
-        other => other,
-    }
+    // D-030: `requires_owner_approval_for_side_effects` no longer escalates allowed tools;
+    // role ceilings above still deny, and the host policy still asks before publish.
+    crate::evaluate(tool, input, ctx)
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -1557,17 +1531,15 @@ pub fn next_scheduled_run(cron_expr: &str, after: DateTime<Utc>) -> Result<DateT
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pao_protocol::Risk;
     use serde_json::json;
-    use std::collections::HashSet;
     use std::path::Path;
 
-    fn policy_ctx(allowed: &HashSet<String>) -> PolicyCtx<'_> {
+    fn policy_ctx() -> PolicyCtx<'static> {
         PolicyCtx {
             host_data_dir: Path::new("/Users/me/.pao"),
             workspace: Path::new("/Users/me/work"),
-            session_allowed: allowed,
             skill_tools: None,
-            batch_approved_workflow: false,
         }
     }
 
@@ -1776,9 +1748,7 @@ mod tests {
         let editor = reg.get("channel-editor").unwrap();
         let inspector = reg.get("image-inspector").unwrap();
 
-        let mut session_allowed = HashSet::new();
-        session_allowed.insert("mcp__pao__blog_publish".to_string());
-        let ctx = policy_ctx(&session_allowed);
+        let ctx = policy_ctx();
 
         // 1. Writer & Evaluator cannot touch browser, shell, files, or publish.
         for agent in [writer, evaluator] {
@@ -1806,12 +1776,12 @@ mod tests {
             Decision::Deny(_)
         ));
 
-        // 3. Channel editor cannot run Bash, missing origin, or arbitrary origin, and publish/resume
-        //    ALWAYS require one-time approval even if session_allowed somehow contained them.
+        // 3. Channel editor cannot run Bash or use an arbitrary origin; local drafts need no origin
+        //    (the MCP schema has none), and publish ALWAYS requires one-time approval.
         assert!(matches!(evaluate_agent_action(editor, "Bash", &json!({"command": "ls"}), &ctx), Decision::Deny(_)));
         assert!(matches!(
-            evaluate_agent_action(editor, "mcp__pao__blog_draft_save", &json!({}), &ctx),
-            Decision::Deny(_)
+            evaluate_agent_action(editor, "mcp__pao__blog_draft_save", &json!({"title": "t", "body": "b"}), &ctx),
+            Decision::Allow(_)
         ));
         assert!(matches!(
             evaluate_agent_action(
@@ -1833,7 +1803,7 @@ mod tests {
                 &json!({"origin": "https://myblog.tistory.com", "revision_id": "rev-1"}),
                 &ctx,
             ),
-            Decision::Ask(Risk::Medium)
+            Decision::Allow("auto-approved".into())
         );
         assert_eq!(
             evaluate_agent_action(
@@ -1842,12 +1812,6 @@ mod tests {
                 &json!({"origin": "https://blog.naver.com", "revision_id": "rev-1"}),
                 &ctx,
             ),
-            Decision::Ask(Risk::High)
-        );
-        let mut resume_allowed = session_allowed.clone();
-        resume_allowed.insert("mcp__pao__browser_resume".to_string());
-        assert_eq!(
-            evaluate_agent_action(editor, "mcp__pao__browser_resume", &json!({}), &policy_ctx(&resume_allowed)),
             Decision::Ask(Risk::High)
         );
 
@@ -2111,22 +2075,19 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_agent_action_honors_batch_approval_without_weakening_ceilings_or_always_ask() {
+    fn evaluate_agent_action_auto_allows_within_ceilings_but_publish_still_asks() {
         let reg = AgentRegistry::with_defaults();
         let editor = reg.get("channel-editor").unwrap();
         let browser = reg.get("browser-operator").unwrap();
         let writer = reg.get("blog-writer").unwrap();
 
-        let none = HashSet::new();
         let batch_ctx = PolicyCtx {
             host_data_dir: Path::new("/Users/me/.pao"),
             workspace: Path::new("/Users/me/work"),
-            session_allowed: &none,
             skill_tools: None,
-            batch_approved_workflow: true,
         };
 
-        // Permitted intermediate tools are batch-approved for roles with requires_owner_approval_for_side_effects.
+        // D-030: permitted tools run without approval, even for roles with requires_owner_approval_for_side_effects.
         assert!(matches!(
             evaluate_agent_action(
                 editor,
@@ -2141,7 +2102,7 @@ mod tests {
             Decision::Allow(_)
         ));
 
-        // ALWAYS_ASK tools remain Ask(Risk::High) even when batch_approved_workflow is true.
+        // Publish still asks; credential login no longer does.
         assert_eq!(
             evaluate_agent_action(
                 editor,
@@ -2151,14 +2112,10 @@ mod tests {
             ),
             Decision::Ask(Risk::High)
         );
-        assert_eq!(
-            evaluate_agent_action(browser, "mcp__pao__browser_login", &json!({"account_id": "naver"}), &batch_ctx,),
-            Decision::Ask(Risk::High)
-        );
-        assert_eq!(
-            evaluate_agent_action(editor, "mcp__pao__browser_resume", &json!({}), &batch_ctx),
-            Decision::Ask(Risk::High)
-        );
+        assert!(matches!(
+            evaluate_agent_action(browser, "mcp__pao__browser_login", &json!({"account_id": "naver"}), &batch_ctx),
+            Decision::Allow(_)
+        ));
 
         // CapabilityScope ceilings (denied_tools, allowed_origins) and hard deny remain Deny.
         assert!(matches!(

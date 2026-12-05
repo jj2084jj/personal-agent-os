@@ -30,9 +30,10 @@ pub(crate) fn spawn(
                 tool: "mcp__pao__workflow_run".into(),
                 input: serde_json::from_str(plan).unwrap_or(json!({})),
             },
+            // The one tool that still asks under D-030, so approval-flow tests keep a prompt.
             _ => AgentEvent::ApprovalRequested {
                 native_id: format!("req-{n}"),
-                tool: "Bash".into(),
+                tool: "mcp__pao__blog_publish".into(),
                 input: json!({ "command": step.trim_start_matches("tool ") }),
             },
         };

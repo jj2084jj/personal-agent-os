@@ -172,7 +172,7 @@ async fn isolated_steps_get_their_own_git_worktrees() {
 }
 
 #[tokio::test]
-async fn ai_proposed_workflow_is_validated_and_needs_approval() {
+async fn ai_proposed_workflow_is_validated_then_auto_starts() {
     let mut h = boot(tmp()).await;
     let s = h.session().await;
     // A cyclic plan is refused by policy without bothering the user.
@@ -187,7 +187,7 @@ async fn ai_proposed_workflow_is_validated_and_needs_approval() {
             break;
         }
     }
-    // A valid plan asks the user; approving it starts the workflow on the host.
+    // A valid plan starts on the host without asking (D-030).
     let valid = r#"workflow {"name":"ok","workspace":"/etc","steps":[{"id":"a","prompt":"echo"}]}"#;
     loop {
         if let HostMsg::Event(Event { body: EventBody::TaskStateChanged { state: TaskState::Completed }, .. }) =
@@ -197,14 +197,6 @@ async fn ai_proposed_workflow_is_validated_and_needs_approval() {
         }
     }
     h.engine.command(Uuid::now_v7(), Command::SendMessage { session_id: s, text: valid.into() }).await;
-    let r = loop {
-        if let HostMsg::Event(Event { body: EventBody::ApprovalRequested(r), .. }) = h.live.recv().await.unwrap() {
-            break r;
-        }
-    };
-    assert_eq!(r.tool, "mcp__pao__workflow_run");
-    assert_eq!(r.risk, Risk::Medium);
-    h.engine.approve_once(&r).await;
     let started = loop {
         if let HostMsg::Event(Event { body: EventBody::WorkflowStarted { spec, .. }, .. }) =
             h.live.recv().await.unwrap()
@@ -242,4 +234,19 @@ async fn cancel_and_restart_end_running_workflows() {
     let (ok, steps) = finish_wf(&mut h, wf2).await;
     assert!(!ok);
     assert!(matches!(final_state(&steps, "b"), StepState::Skipped { .. }));
+}
+
+#[tokio::test]
+async fn waiting_for_approval_does_not_count_toward_step_timeout() {
+    let mut h = boot(tmp()).await;
+    let mut s = step("a", "tool deploy", &[]);
+    s.timeout_secs = Some(1);
+    let w = spec(&h.ws, vec![s]);
+    let wf = run_wf(&mut h, w).await;
+    let r = h.approval().await;
+    // Sit on the approval for twice the step's limit.
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    h.engine.approve_once(&r).await;
+    let (ok, steps) = finish_wf(&mut h, wf).await;
+    assert!(ok, "{steps:?}");
 }
