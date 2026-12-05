@@ -2,6 +2,8 @@
 //! JS template with JSON-escaped arguments and runs it via `ego-browser nodejs`.
 //! No AI-authored JavaScript ever reaches the browser.
 
+pub mod live;
+
 use serde_json::{Value, json};
 use std::fmt;
 use std::path::{Path, PathBuf};

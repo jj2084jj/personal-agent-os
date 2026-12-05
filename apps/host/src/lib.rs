@@ -3,6 +3,7 @@ pub mod client;
 pub mod devices;
 pub mod engine;
 pub mod eval;
+mod live_view;
 pub mod mcp;
 pub mod memory_bridge;
 pub mod server;

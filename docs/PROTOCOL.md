@@ -16,6 +16,8 @@ pub enum HostMsg {
     Welcome { protocol: u16, latest_seq: u64 },
     Event(Event),                                   // 저장됨, seq 있음
     Delta { session_id, task_id, text },            // 실시간 전용, 저장 안 함
+    BrowserFrame { session_id, title, url, jpeg_base64 }, // 관전 중 연결에만, 저장 안 함 (UX-10)
+    BrowserIdle,                                    // 관전 중인데 에이전트 브라우저 탭 없음
     CommandResult { cmd_id, outcome: Outcome },
     Pong,
     Error { code: ErrorCode, message: String },

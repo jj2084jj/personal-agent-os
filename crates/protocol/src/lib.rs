@@ -40,6 +40,14 @@ pub enum ClientMsg {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Query {
     Devices,
+    /// Start/stop live frames of the agent's browser tab for this connection (`UX-10@1`).
+    /// No `QueryResult`: the answer is `HostMsg::BrowserFrame` / `BrowserIdle`.
+    WatchBrowser {
+        on: bool,
+    },
+    /// "Got the last frame, send the next" (no reply). One frame in flight at most, so a
+    /// slow link lowers the frame rate instead of queueing frames in the relay.
+    BrowserFrameAck,
     /// Owner only: a one-time pairing invite (JSON for the QR).
     CreateInvite,
     /// Owner only.
@@ -478,6 +486,16 @@ pub enum HostMsg {
         task_id: TaskId,
         text: String,
     },
+    /// Live JPEG frame of the agent's browser tab, only while this connection watches.
+    /// Not persisted, no seq, never sent to a model (`UX-10@1`).
+    BrowserFrame {
+        session_id: SessionId,
+        title: String,
+        url: String,
+        jpeg_base64: String,
+    },
+    /// Watching, but no agent browser tab is open.
+    BrowserIdle,
     CommandResult {
         cmd_id: CommandId,
         outcome: Outcome,

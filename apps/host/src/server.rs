@@ -36,12 +36,14 @@ pub struct Gateway {
     pub device_token: Option<String>,
     pub data_dir: std::path::PathBuf,
     pub relay_url: Option<String>,
+    /// ego-browser for the live view; `None` reports no browser tab.
+    pub ego_bin: Option<std::path::PathBuf>,
 }
 
 impl Gateway {
     /// Local-only gateway (tests, no relay).
     pub fn local(engine: EngineHandle, owner_token: String, data_dir: std::path::PathBuf) -> Self {
-        Self { engine, owner_token, device_token: None, data_dir, relay_url: None }
+        Self { engine, owner_token, device_token: None, data_dir, relay_url: None, ego_bin: None }
     }
 }
 
@@ -180,8 +182,15 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
 
     let mut last_seen = Instant::now();
     let mut idle = tokio::time::interval(Duration::from_secs(15));
+    let mut watch: Option<crate::live_view::Watch> = None;
     loop {
         tokio::select! {
+            Some(frame) = async {
+                match watch.as_mut() {
+                    Some(w) => w.frames.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => if !send(&mut socket, &frame).await { return },
             live = sub.live.recv() => match live {
                 Ok(m) => {
                     let visible = match &m {
@@ -211,6 +220,16 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
                     Some(ClientMsg::Command { cmd_id, cmd }) => {
                         let outcome = dispatch_command(&ctx.gateway, &role, &scope, cmd_id, cmd).await;
                         HostMsg::CommandResult { cmd_id, outcome }
+                    }
+                    Some(ClientMsg::Query { query: Query::BrowserFrameAck, .. }) => {
+                        if let Some(w) = &watch { w.ack() }
+                        continue;
+                    }
+                    // No reply: frames (or `BrowserIdle`) are the answer.
+                    Some(ClientMsg::Query { query: Query::WatchBrowser { on }, .. }) => {
+                        let engine = ctx.gateway.engine.clone();
+                        watch = on.then(|| crate::live_view::start(engine, ctx.gateway.ego_bin.clone(), scope.clone()));
+                        continue;
                     }
                     Some(ClientMsg::Query { query_id, query }) => {
                         let result = query_result(&ctx, &role, &scope, query).await;
@@ -300,6 +319,8 @@ async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScope, query: Q
     let ctx = &state.gateway;
     let err = |m: String| QueryResult::Error { message: m };
     match query {
+        // Handled per connection in `connection`.
+        Query::WatchBrowser { .. } | Query::BrowserFrameAck => QueryResult::Done,
         Query::Devices => match crate::devices::list(&ctx.data_dir) {
             Ok(list) => QueryResult::Devices {
                 devices: list

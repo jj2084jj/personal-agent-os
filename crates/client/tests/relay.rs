@@ -33,6 +33,7 @@ async fn world() -> World {
             device_token: Some("host-token".into()),
             data_dir: dir.join("data"),
             relay_url: Some("ws://unused".into()),
+            ego_bin: None,
         },
     ));
 

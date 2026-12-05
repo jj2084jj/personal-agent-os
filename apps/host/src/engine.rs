@@ -220,6 +220,15 @@ impl EngineHandle {
         can_access_map(&self.owners, scope, session_id)
     }
 
+    /// ego task space name → session, for every session this scope may watch (`UX-10@1`).
+    pub(crate) fn browser_spaces(&self, scope: &OwnershipScope) -> crate::live_view::Spaces {
+        let ids: Vec<SessionId> = self.owners.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        ids.into_iter()
+            .filter(|id| can_access_map(&self.owners, scope, *id))
+            .map(|id| (pao_browser::live::space_name(&id.to_string()), id))
+            .collect()
+    }
+
     /// Backlog and live stream are taken in one engine step: no gap, no overlap.
     pub async fn subscribe(&self, after: u64) -> Option<Subscription> {
         let (reply, rx) = oneshot::channel();

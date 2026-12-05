@@ -123,6 +123,7 @@ async fn device_role_cannot_pair_or_revoke_but_can_read() {
         device_token: Some("device".into()),
         data_dir: dir.join("data"),
         relay_url: None,
+        ego_bin: None,
     };
     tokio::spawn(pao_host::server::serve(listener, gw));
 
@@ -696,4 +697,120 @@ async fn set_model_respawns_idle_agent_and_switch_provider_enforces_gates_and_ha
     let reply = ask_turn(&mut ws, &mut seen, sid, "model?").await;
     assert!(reply.starts_with("model=gpt-4.1 handoff="), "expected handoff on switched provider: {reply}");
     assert!(!reply.ends_with("handoff=0"), "expected non-zero handoff messages: {reply}");
+}
+
+/// Stand-in for `ego-browser nodejs -e <script>`: connects back to the port in the script,
+/// sends the token, then a frame for the first watched space every 100 ms (or idle if none).
+const FAKE_EGO: &str = r#"#!/usr/bin/env python3
+import json, os, re, socket, sys, time
+src = sys.argv[3]
+open(os.environ["PAO_FAKE_EGO_PIDS"], "a").write(f"{os.getpid()}\n")
+names = json.loads(re.search(r"const NAMES = (.*);", src).group(1))
+port = int(re.search(r"\.connect\((\d+),", src).group(1))
+token = re.search(r'emit\(("[0-9a-f]+")\);', src).group(1)
+s = socket.create_connection(("127.0.0.1", port))
+s.sendall((json.loads(token) + "\n").encode())
+while True:
+    line = {"space": names[0], "title": "T", "url": "https://a", "data": "/9j/AA=="} if names else None
+    s.sendall((("@@FRAME " + json.dumps(line)) if line else "@@IDLE").encode() + b"\n")
+    time.sleep(0.1)
+"#;
+
+/// `UX-10@1`: frames reach only the watching connection, never the event log, and the
+/// capture process is gone within 1 s of unwatching.
+#[tokio::test]
+async fn browser_live_view_streams_only_while_watching_and_is_never_stored() {
+    let dir = std::env::temp_dir().join(format!("pao-ws-live-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::create_dir_all(dir.join("ws")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let ego = dir.join("fake-ego");
+    std::fs::write(&ego, FAKE_EGO).unwrap();
+    std::fs::set_permissions(&ego, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let pids = dir.join("pids");
+    // SAFETY: set once before the host spawns any child; no other thread reads it concurrently.
+    unsafe { std::env::set_var("PAO_FAKE_EGO_PIDS", &pids) };
+
+    let engine = Engine::spawn(Config::new(dir.join("data")), pao_store::Store::open_in_memory().unwrap()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let gw = pao_host::server::Gateway {
+        ego_bin: Some(ego),
+        device_token: Some("device".into()),
+        ..pao_host::server::Gateway::local(engine, "owner".into(), dir.join("data"))
+    };
+    tokio::spawn(pao_host::server::serve(listener, gw));
+
+    let (mut owner, _) = connect(&url, "owner", PROTOCOL_VERSION, Some(u64::MAX)).await;
+    let create = Command::CreateSession { agent: AgentKind::Mock, model: None, workspace: dir.join("ws") };
+    send(&mut owner, &ClientMsg::Command { cmd_id: Uuid::now_v7(), cmd: create }).await;
+    let session = loop {
+        if let HostMsg::CommandResult { outcome: Outcome::Ok { session_id: Some(s), .. }, .. } = recv(&mut owner).await
+        {
+            break s;
+        }
+    };
+    let (_, welcome) = connect(&url, "owner", PROTOCOL_VERSION, Some(u64::MAX)).await;
+    let HostMsg::Welcome { latest_seq: seq_before, .. } = welcome else { panic!("{welcome:?}") };
+
+    // A bystander connection that does not watch, and a device that owns no session.
+    let (mut bystander, _) = connect(&url, "owner", PROTOCOL_VERSION, Some(u64::MAX)).await;
+    let (mut device, _) = connect(&url, "device", PROTOCOL_VERSION, Some(u64::MAX)).await;
+    let watch = |on| ClientMsg::Query { query_id: Uuid::now_v7(), query: Query::WatchBrowser { on } };
+    send(&mut device, &watch(true)).await;
+    send(&mut owner, &watch(true)).await;
+
+    let mut frames = 0;
+    while frames < 3 {
+        match recv(&mut owner).await {
+            HostMsg::BrowserFrame { session_id, jpeg_base64, .. } => {
+                assert_eq!(session_id, session);
+                assert_eq!(jpeg_base64, "/9j/AA==");
+                frames += 1;
+                if frames == 1 {
+                    // Unacked: the host holds further frames (fake ego sends every 100 ms).
+                    let held = tokio::time::timeout(Duration::from_millis(500), async {
+                        loop {
+                            if let HostMsg::BrowserFrame { .. } = recv(&mut owner).await {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                    assert!(held.is_err(), "a second frame arrived before the ack");
+                }
+                let ack = ClientMsg::Query { query_id: Uuid::now_v7(), query: Query::BrowserFrameAck };
+                send(&mut owner, &ack).await;
+            }
+            HostMsg::QueryResult { result: QueryResult::Done, .. } | HostMsg::Event(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    loop {
+        match recv(&mut device).await {
+            HostMsg::BrowserIdle => break,
+            HostMsg::BrowserFrame { .. } => panic!("device must not see the owner's browser"),
+            _ => {}
+        }
+    }
+    send(&mut bystander, &ClientMsg::Ping).await;
+    loop {
+        match recv(&mut bystander).await {
+            HostMsg::Pong => break,
+            HostMsg::BrowserFrame { .. } | HostMsg::BrowserIdle => panic!("non-watching connection got a frame"),
+            _ => {}
+        }
+    }
+
+    send(&mut owner, &watch(false)).await;
+    send(&mut device, &watch(false)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for pid in std::fs::read_to_string(&pids).unwrap().lines() {
+        let alive = std::process::Command::new("kill").args(["-0", pid]).status().unwrap().success();
+        assert!(!alive, "capture process {pid} still running 1s after unwatch");
+    }
+
+    let (_, welcome) = connect(&url, "owner", PROTOCOL_VERSION, Some(u64::MAX)).await;
+    let HostMsg::Welcome { latest_seq, .. } = welcome else { panic!("{welcome:?}") };
+    assert_eq!(latest_seq, seq_before, "frames must not be written to the event log");
 }
