@@ -1634,7 +1634,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 cron_expr,
                 enabled,
             } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id = self.send_cmd(Command::SaveOfficeSchedule {
                     schedule_id,
                     room_id,
@@ -1647,7 +1647,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::DeleteOfficeSchedule { schedule_id } => {
-                self.require_owner()?;
+                self.require_office_manage()?;
                 let id = self.send_cmd(Command::DeleteOfficeSchedule { schedule_id })?;
                 Ok(DispatchAck::CommandSent(id))
             }
@@ -4098,6 +4098,26 @@ mod tests {
             }),
             Err(FacadeError::OwnerOnlyForbidden)
         );
+        assert_eq!(
+            app.dispatch(AppIntent::SaveOfficeSchedule {
+                schedule_id: None,
+                room_id: "blog-room".into(),
+                name: "읽기 전용 차단".into(),
+                prompt: "read-only".into(),
+                representative_skill: Some("naver-blog".into()),
+                cron_expr: "0 9 * * 1".into(),
+                enabled: true,
+            }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
+        assert_eq!(
+            app.dispatch(AppIntent::DeleteOfficeSchedule { schedule_id: "sched-1".into() }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
+        assert_eq!(
+            app.dispatch(AppIntent::RunOfficeScheduleNow { schedule_id: "sched-1".into() }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
         // SetDeviceOfficeAccess is strictly Owner-only even if office_access is ReadOnly or Manage.
         assert_eq!(
             app.dispatch(AppIntent::SetDeviceOfficeAccess { id: "dev-2".into(), access: OfficeAccessLevel::Manage }),
@@ -4185,8 +4205,8 @@ mod tests {
             Some(Query::OfficeState)
         );
 
-        // Live upgrade -> Manage triggers RefreshOffice AND allows Office room/task/subtask mutations,
-        // while keeping Office Schedules & SetDeviceOfficeAccess strictly Owner-only (F-01).
+        // Live upgrade -> Manage triggers RefreshOffice AND allows Office room/task/subtask/schedule mutations (`ORCH-15@2`),
+        // while keeping SetDeviceOfficeAccess strictly Owner-only.
         let queries_before_manage = app.transport.as_ref().unwrap().queries.borrow().len();
         app.on_event(&host_ev(
             0,
@@ -4224,22 +4244,22 @@ mod tests {
             }),
             Ok(DispatchAck::CommandSent(_))
         ));
-        assert_eq!(
+        assert!(matches!(
             app.dispatch(AppIntent::SaveOfficeSchedule {
                 schedule_id: None,
                 room_id: "blog-room".into(),
-                name: "권한 상승 시도".into(),
-                prompt: "owner-only".into(),
+                name: "모바일 정기 업무".into(),
+                prompt: "manage-allowed".into(),
                 representative_skill: Some("naver-blog".into()),
                 cron_expr: "0 9 * * 1".into(),
                 enabled: true,
             }),
-            Err(FacadeError::OwnerOnlyForbidden)
-        );
-        assert_eq!(
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert!(matches!(
             app.dispatch(AppIntent::DeleteOfficeSchedule { schedule_id: "sched-1".into() }),
-            Err(FacadeError::OwnerOnlyForbidden)
-        );
+            Ok(DispatchAck::CommandSent(_))
+        ));
         assert!(matches!(
             app.dispatch(AppIntent::RunOfficeScheduleNow { schedule_id: "sched-1".into() }),
             Ok(DispatchAck::CommandSent(_))
