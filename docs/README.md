@@ -14,6 +14,7 @@
 | 목차 | 문서 목차 | `docs/README.md` | 이 표 | 있음 |
 | 기획·명세 | 의도 (오케스트레이션 티켓 할당) | `docs/intent/orchestration-ticket-allocation.md` | Build Plane 사전 티켓 할당 및 비충돌 worktree 병렬 실행 의도 | 있음 |
 | 기획·명세 | 의도 (런타임 Auto 모델 라우팅) | `docs/intent/runtime-auto-routing.md` | AI 플랫폼별 Auto 모델 자동 라우팅, 연결 AI 필터링 및 CLI 잔여량 조회 의도 | 있음 |
+| 기획·명세 | 의도 (AI 사무실 및 대표 스킬 통합 워크플로) | `docs/intent/ai-office-and-unified-skill-workflow.md` | 대표 스킬 자동 연결·단일 채팅 통합·1회 일괄 승인 및 좌측 `AI 사무실` 방 단위 스킬·업무·정기 업무 관리 의도 | 있음 |
 | 기획·명세 | 영역별 정책 | `docs/policy/` | 지금 따르는 제품 규칙(`ORCH`, `UX`). 틀은 `docs/policy/README.md` | 있음 |
 | 기획·명세 | 기획 결정 기록 | `docs/decisions.tsv` | 언제, 무엇을, 왜 정했는가. 행을 지우지 않고 새 행이 대체한다 | 있음 |
 | 기획·명세 | 열린 질문 | `docs/open-questions.md` | 아직 답이 없는 기획 질문 | 비어 있음 |
