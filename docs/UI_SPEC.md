@@ -21,9 +21,9 @@
 - **디자인 소스 설정:** `project.config.json` (`design.provider = "getdesign.md"`, `mcpServerName = "getdesign"`, `mcpUrl = "https://getdesign.md/api/mcp"`, `guidePath = "DESIGN.md"`, `style = "coinbase"`, `sourceUrl = "https://getdesign.md/coinbase/design-md"`) — 루트 `DESIGN.md` (`Coinbase-design-analysis`, `version: alpha`) 존재.
 - **명시적 퍼사드 (`[현행 구현]`):** `crates/client/src/facade.rs` (`CommandTransport`, `AppSection`, `OfficeTab`, `OfficeTaskFilter`, `AppIntent`, `AdminResource`, `DispatchAck`, `FacadeError`, `SessionSummaryVm`, `ActiveSessionVm`/`SessionDetailVm`, `UnifiedWorkflowCardVm`, `WorkflowStepProgressVm`, `AdminSnapshotVm`, `UserPreferencesVm`, `PromptFavoriteVm`, `AppOverviewVm`, `AppSnapshot`, `AppFacade`). `crates/ui/src/lib.rs`의 `ChatApp`(Desktop·iOS 공용)은 `AppSnapshot`·`AppOverviewVm`·`admin_panel()` 읽기모델과 `dispatch(AppIntent::...)` 경계만 소비한다.
 - **클라이언트 전송·상태 (`[현행 구현]`):** `crates/client/src/lib.rs` (`ClientEvent`, `Target::Direct|Relay`, `Connection`, `connect_with`, `device_keypair_with`, `target_from_invite_with`, `Item`, `Session`, `WorkflowView`, `WorkflowStepMeta`, `Admin`, `State` — `is_owner`·`office: OfficeSnapshotWire`·live-only `seq == 0` 이벤트 포함). 오프라인 명령 `cmd_id` 재전송, 지수 백오프(500ms→10s), `last_seq` 중복 제거, `KeyStore` 포트 기반 기기 키 보관(`pair_code` 미저장) 구현.
-- **와이어 프로토콜 v1 (`[현행 구현]`):** `crates/protocol/src/lib.rs` (`PROTOCOL_VERSION = 1`, `MIN_PROTOCOL_VERSION = 1`, `ClientMsg`, `Query`, `QueryResult`, `HostMsg`, `Command`, `WorkflowSpec`, `StepSpec`, `StepState`, `OfficeRoomWire`/`OfficeTaskWire`/`OfficeSubtaskWire`/`OfficeFeedItemWire`/`OfficeScheduleWire`/`OfficeSnapshotWire`, `ApprovalResponse`, `AgentKind`, `Outcome`, `ErrorCode`, `Event`, `EventBody` 19종, `TaskState` 12종, `ApprovalRequest`, `Risk`, `Resolution` 5종; 모든 v1 확장 필드는 `#[serde(default)]` + `skip_serializing_if`로 하위 호환성 보존).
-- **현행 공유 UI (`[현행 구현]`):** `crates/ui/src/tokens.rs` (`DesignTokens::coinbase_light/dark` 시맨틱 토큰, UI 이모지 0건 검증), `crates/ui/src/icons.rs` (`LucideIcon` 26종), `crates/ui/src/avatars.rs` (`pixel_room_avatar` 16×16 `DesignTokens` 벡터 아바타), `crates/ui/src/office.rs` (`AI 사무실` 3개 탭: `사무실`·`업무 현황`·`정기 업무`), `crates/ui/src/lib.rs` (`ChatApp`, `View::Home|Chat|Office|Approvals|BrowserView|Artifacts|Admin|Settings`, 좌측 `aside` 7개 주요 메뉴 + 햄버거 버튼, 부모 채팅 접이식 통합 워크플로 진행 카드, `SessionMode`, 세션 검색·필터·별칭 변경, `PromptFavoriteVm` 삽입 전용 바, 메시지/아티팩트 복사·토스트, `onboarding()`, `qr()`, `sized_img()`), `crates/ui/src/input.rs` (`TextInput` 한글 IME `marked_range` 조합 보호, `single_line`, `masked`), `apps/desktop/src/main.rs` (macOS GPUI + `PAO_SNAPSHOT_THEME`), `apps/mobile/src/main.rs` (현행 iOS GPUI + 클립보드 붙여넣기 온보딩).
-- **권한 분리 (`[현행 구현]`):** `apps/host/src/{server,engine,engine/office,mcp}.rs` (`Gateway`, `OwnershipScope::Owner | Device { device_id, author_id }`). `Role::Device`는 관리 쿼리·AI 사무실 조회/변경 10종·일괄 승인 워크플로·전역 `EmergencyStop`·민감 도구 승인·타 기기 세션/아티팩트/계정/블로그 초안/발행 타깃 접근이 Host·MCP·Store에서 전면 차단된다.
+- **와이어 프로토콜 v1 (`[현행 구현]`):** `crates/protocol/src/lib.rs` (`PROTOCOL_VERSION = 1`, `MIN_PROTOCOL_VERSION = 1`, `ClientMsg`, `Query` (`SetDeviceOfficeAccess` 포함), `QueryResult`, `HostMsg`, `Command`, `WorkflowSpec`, `StepSpec`, `StepState`, `OfficeAccessLevel` (`Off|ReadOnly|Manage`), `OfficeRoomWire`/`OfficeTaskWire`/`OfficeSubtaskWire`/`OfficeFeedItemWire`/`OfficeScheduleWire`/`OfficeSnapshotWire`, `ApprovalResponse`, `AgentKind`, `Outcome`, `ErrorCode`, `Event`, `EventBody` 25종, `TaskState` 12종, `ApprovalRequest`, `Risk`, `Resolution` 5종; 모든 v1 확장 필드는 `#[serde(default)]` + `skip_serializing_if`로 하위 호환성 보존).
+- **현행 공유 UI (`[현행 구현]`):** `crates/ui/src/tokens.rs` (`DesignTokens::coinbase_light/dark` 시맨틱 토큰, UI 이모지 0건 검증), `crates/ui/src/icons.rs` (`LucideIcon` 26종), `crates/ui/src/avatars.rs` (`pixel_room_avatar` 16×16 `DesignTokens` 벡터 아바타), `crates/ui/src/office.rs` (`AI 사무실` 3개 탭: `사무실`·`업무 현황`·`정기 업무`, `Off`/`ReadOnly`/`Manage` 3단계 UI 분기 + 정기 업무 편집은 Owner 전용), `crates/ui/src/lib.rs` (`ChatApp`, `View::Home|Chat|Office|Approvals|BrowserView|Artifacts|Admin|Settings`, 좌측 `aside` 7개 주요 메뉴(`대화`, `AI 사무실`, `승인함`, `브라우저 관전`, `결과물`, `AI 관리`, `내설정`) + 햄버거 버튼 + 세션 목록 검색 하단 `새 세션 만들기`, 첫 질문 기반 활성 세션 자동 제목/`새 대화` 폴백(`UX-08`), `AI 관리 → 기기` 기기별 `AI 사무실` 3단계 권한 셀렉터, 부모 채팅 접이식 통합 워크플로 진행 카드, `SessionMode`, 세션 검색·필터·별칭 변경, `PromptFavoriteVm` 삽입 전용 바, 메시지/아티팩트 복사·토스트, `onboarding()`, `qr()`, `sized_img()`), `crates/ui/src/input.rs` (`TextInput` 한글 IME `marked_range` 조합 보호, `single_line`, `masked`), `apps/desktop/src/main.rs` (macOS GPUI + `PAO_SNAPSHOT_THEME`), `apps/mobile/src/main.rs` (현행 iOS GPUI + 클립보드 붙여넣기 온보딩).
+- **권한 분리 (`[현행 구현]`):** `apps/host/src/{server,devices,engine,engine/office,mcp}.rs` (`Gateway`, `OwnershipScope::Owner | Device { device_id, author_id }`). 페어링된 `Role::Device`는 기본값 `OfficeAccessLevel::Off`(차단)이며, Mac 소유자가 `AI 관리 → 기기`에서 `ReadOnly`(조회+실시간 수신) 또는 `Manage`(조회+방·업무·체크리스트 편집)를 기기별로 부여·즉시 회수할 수 있다(`ORCH-15`). `Manage` 기기에서도 자율 실행 정기 업무(`SaveOfficeSchedule`/`DeleteOfficeSchedule`/`RunOfficeScheduleNow`), 관리 쿼리, 일괄 승인 워크플로, 전역 `EmergencyStop`, 민감 도구 승인, 타 기기 세션·계정·블로그 초안·발행 타깃 접근은 Host·MCP·Store에서 전면 차단된다.
 
 ---
 
@@ -121,13 +121,14 @@
 │ • 대화/원고(S3)│  선택된 섹션 본문                      │  3. 결과물(Artifacts)     │
 │ • 평가서(S4)  │  (S2 대시보드 / S3 대화+DraftRevision  │  4. 브라우저 관전 (S6)    │
 │ • 승인함(S5)  │   / S4 루브릭 / S7 Owner 관리)        │                          │
-│ • 관리(S7)*   │                                       │ [하단 고정]               │
+│ • AI 관리(S7)*│                                       │ [하단 고정]               │
 │              │───────────────────────────────────────│  Root 예산 요약 / 긴급정지 │
 │ [세션 목록]   │ [컴포저 (S3 전용, 최대 6줄, IME 보호)] │                          │
+│  [검색]      │                                       │                          │
 │  + 새 세션    │                                       │                          │
-│  [내 설정]  │                                       │                          │
+│  [내 설정]   │                                       │                          │
 └──────────────┴───────────────────────────────────────┴──────────────────────────┘
-* S7 관리는 Owner 토큰(macOS 로컬) 전용 콘솔이며, Device 역할에는 S7 전체 쓰기·타인 정보를 숨기고 본인 범위 읽기 요약(계정 별칭·허용 모델·스킬 목록)만 제한 노출한다.
+* S7 AI 관리는 Owner 토큰(macOS 로컬) 전용 콘솔이며, Device 역할에는 S7 전체 쓰기·타인 정보를 숨기고 본인 범위 읽기 요약(계정 별칭·허용 모델·스킬 목록)만 제한 노출한다.
 ```
 
 ### 2.2 `AppSection` · 현행 UI · S1~S7 매핑
@@ -137,11 +138,11 @@
 | **S1** | 지인 온보딩 & QR 페어링 | 없음 (미연결 분기) | `ChatApp::onboarding()` (`!self.facade.has_transport()`) | `Onboarding` (또는 미페어링 셸 상태) | 최초 실행, 기기 폐기 후 재연결 |
 | **S2** | 홈 · 세션 & 작업 진행 대시보드 | `Workflows` `[부분 매핑]` | `AdminTab::Workflows` + 사이드바 세션 목록 | `Home` | 모바일 탭 1 / 데스크톱 사이드바 1 |
 | **S3** | 대화 & 원고 검토 (단일 채팅 통합 워크플로 카드 포함) | `Chat`, `Artifacts` `[현행 구현]` | `View::Chat` (+ `unified_workflow_card`), `View::Artifacts` | `Chat` (원고·근거·아티팩트·통합 진행 카드) | 좌측 `aside` 메뉴 1 (`대화`) |
-| **S3-O** | **AI 사무실** (`사무실`·`업무 현황`·`정기 업무`, `UX-03@2`/`UX-07`/`ORCH-14`) | `Office` `[현행 구현]` | `View::Office` (`crates/ui/src/office.rs`, `avatars.rs`, Owner 전용 편집) | `Office` (`OfficeTab` 3종) | 좌측 `aside` 메뉴 2 (`AI 사무실`, 확인 배지) |
+| **S3-O** | **AI 사무실** (`사무실`·`업무 현황`·`정기 업무`, `UX-03@3`/`UX-07`/`ORCH-14`/`ORCH-15`) | `Office` `[현행 구현]` | `View::Office` (`crates/ui/src/office.rs`, `avatars.rs`, 기기별 `Off`/`ReadOnly`/`Manage` 분기 · 정기 업무 편집 Owner 전용) | `Office` (`OfficeTab` 3종) | 좌측 `aside` 메뉴 2 (`AI 사무실`, 확인 배지) |
 | **S4** | 저자 개인 평가서(`AuthorRubric`) | 없음 `[확장 예정/목표]` | 없음 | `Rubrics` | 모바일 탭 3 / 데스크톱 사이드바 3 |
 | **S5** | 승인 대기함 & 최종 게시 승인 | `Chat` 내부 인라인 카드 `[현행 구현]` | `Item::Approval` 카드 + `pending_approvals()` | `Approvals` (+ 게시 승인 모달) | 모바일 탭 4 / 우측 인스펙터 / 알림 배지 |
-| **S6** | 실시간 브라우저 관전 | 없음 `[확장 예정/목표]` | `mcp__pao__browser_screenshot` 정적 이미지 `[현행]` | `BrowserView` (모달/인스펙터 패널) | S2/S3 "실시간 화면 보기" 액션 |
-| **S7** | 운영자(Owner) 관리 화면 | `Admin` `[현행 구현]` | `View::Admin` + `AdminTab` 6종 | `Admin` (확장 탭 포함) | 데스크톱 사이드바(Owner 전용) |
+| **S6** | 실시간 브라우저 관전 | `BrowserView` `[현행 구현]` | `View::BrowserView` (`브라우저 관전`) | `BrowserView` (모달/인스펙터 패널) | 좌측 `aside` 메뉴 4 (`브라우저 관전`) |
+| **S7** | 운영자(Owner) AI 관리 화면 | `Admin` `[현행 구현]` | `View::Admin` (`AI 관리`) + `AdminTab` 7종 | `Admin` (확장 탭 포함) | 좌측 `aside` 메뉴 6 (`AI 관리`, Owner 전용) |
 
 ### 2.3 역할별(Owner vs Author/Device) 접근 제어 및 데이터 격리 매트릭스
 
