@@ -143,7 +143,8 @@ async fn tool_started_high_cost_circuit_breaker_interrupts_runaway_stream() {
 #[test]
 fn detect_required_skill_and_high_cost_tool_helpers() {
     let dir = tmp("pao-guard-helpers");
-    let skills = pao_skills::Registry::load(&dir.join("data")).expect("load built-in skills");
+    common::install_test_skills(&dir.join("data"));
+    let skills = pao_skills::Registry::load(&dir.join("data")).expect("load skills");
 
     assert_eq!(detect_required_skill_for_prompt("네이버 블로그 글 발행해줘", &skills).as_deref(), Some("naver-blog"));
     assert_eq!(detect_required_skill_for_prompt("스마트에디터에 초안 저장", &skills).as_deref(), Some("naver-blog"));

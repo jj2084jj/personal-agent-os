@@ -28,7 +28,7 @@ pub async fn boot(dir: PathBuf, ttl_ms: i64) -> Harness {
 }
 
 pub async fn boot_with(dir: PathBuf, cfg: Config) -> Harness {
-    let engine = Engine::spawn(cfg, Store::open(&dir.join("data/events.db")).unwrap()).unwrap();
+    let engine = spawn_with_skills(cfg, Store::open(&dir.join("data/events.db")).unwrap()).unwrap();
     let live = engine.subscribe(u64::MAX).await.unwrap().live;
     Harness { engine, live, ws: dir.join("ws"), dir }
 }
@@ -86,4 +86,22 @@ impl Harness {
 
 pub fn respond(r: &ApprovalRequest, response: ApprovalResponse) -> Command {
     Command::RespondApproval { approval_id: r.approval_id, action_hash: r.action_hash.clone(), response }
+}
+
+/// The blog/browser skills the workflow tests exercise. They are no longer built in,
+/// so tests install them like a user would (`crates/skills/tests/fixtures`).
+pub fn install_test_skills(data_dir: &std::path::Path) {
+    if pao_skills::read_lock(data_dir).is_ok_and(|lock| lock.contains_key("naver-blog")) {
+        return; // same data dir after a host restart
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/skills/tests/fixtures");
+    for entry in std::fs::read_dir(&root).expect("skill fixtures") {
+        pao_skills::install(data_dir, &entry.expect("fixture").path()).expect("install fixture skill");
+    }
+}
+
+/// `Engine::spawn` with the test skills installed in `cfg.data_dir` first.
+pub fn spawn_with_skills(cfg: Config, store: pao_store::Store) -> pao_store::Result<EngineHandle> {
+    install_test_skills(&cfg.data_dir);
+    Engine::spawn(cfg, store)
 }
