@@ -301,14 +301,17 @@ impl Browser {
         let takeover = matches!(action, Action::Resume);
         let prelude = format!(
             r#"const SPACE = {space};
-const entry = SPACE === null ? undefined : (await listTaskSpaces()).find((s) => s.id === SPACE);
+const NAME = {name};
+const spaces = await listTaskSpaces();
+const entry = (SPACE !== null ? spaces.find((s) => s.id === SPACE) : undefined)
+  ?? spaces.find((s) => s.createdBy === "agent" && (s.name === NAME || s.taskId === NAME));
 let task;
-if (!entry) task = await taskSpace({name});
-else if (entry.ownership === "user") task = await claimTaskSpace(SPACE);
+if (!entry) task = await taskSpace(NAME);
+else if (entry.ownership === "user") task = await claimTaskSpace(entry.id);
 else if (entry.ownership === "agentDelegatedToUser") {{
   if (!{takeover}) {{ console.log("@@OUT " + JSON.stringify({{ error: "browser is with the user" }})); process.exit(0); }}
-  task = await takeOverTaskSpace(SPACE);
-}} else task = await taskSpace(SPACE);
+  task = await takeOverTaskSpace(entry.id);
+}} else task = await taskSpace(entry.id);
 console.log("@@SPACE " + task.spaceId);
 let page = (await task.pages())[0];
 if (!page) {{ const tabs = await task.tabs(); page = tabs.length ? await task.adopt((tabs.find((t) => t.active) ?? tabs[0]).page) : await task.newPage(); }}
@@ -376,6 +379,21 @@ mod tests {
         assert!(s.contains(&json!(evil).to_string()));
         assert!(s.contains(r#""x`${process.env}`""#));
         assert!(!s.contains(r#"fill(""); require"#));
+    }
+
+    #[test]
+    fn script_reattaches_existing_agent_task_space_by_name_when_space_id_is_none() {
+        let s = b().script(&Action::Goto { url: "https://example.com".into() });
+        assert!(
+            s.contains(r#"s.createdBy === "agent" && (s.name === NAME || s.taskId === NAME)"#),
+            "when SPACE is null, script must look up existing agent taskSpace by name/taskId to avoid duplicate-name collision"
+        );
+        assert!(
+            s.contains("claimTaskSpace(entry.id)")
+                && s.contains("takeOverTaskSpace(entry.id)")
+                && s.contains("taskSpace(entry.id)"),
+            "script must resume/claim via entry.id rather than potentially-null SPACE"
+        );
     }
 
     #[test]
