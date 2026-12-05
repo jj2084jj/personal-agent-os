@@ -48,19 +48,17 @@ impl Engine {
         self.store.office_snapshot(&self.office_bubbles)
     }
 
+    /// Sends a live-only event (`seq: 0`) over the broadcast channel without appending to `events.db`.
+    pub(super) fn broadcast_live_event(&self, body: EventBody) {
+        let ev = Event { id: Uuid::now_v7(), seq: 0, at: now_ms(), session_id: Uuid::nil(), task_id: None, body };
+        let _ = self.live.send(HostMsg::Event(ev));
+    }
+
     pub(super) fn emit_office_state(&mut self) -> pao_store::Result<OfficeSnapshotWire> {
         let snapshot = self.office_snapshot()?;
         // Live-only broadcast (`seq: 0`): AI Office tables are already durable in SQLite,
         // so do not bloat the append-only `events` table with full snapshot blobs.
-        let ev = Event {
-            id: Uuid::now_v7(),
-            seq: 0,
-            at: now_ms(),
-            session_id: Uuid::nil(),
-            task_id: None,
-            body: EventBody::OfficeStateUpdated { snapshot: snapshot.clone() },
-        };
-        let _ = self.live.send(HostMsg::Event(ev));
+        self.broadcast_live_event(EventBody::OfficeStateUpdated { snapshot: snapshot.clone() });
         Ok(snapshot)
     }
 
@@ -102,9 +100,19 @@ impl Engine {
     }
 
     pub(super) fn handle_office_command(&mut self, cmd: Command, scope: &OwnershipScope) -> Res {
-        if !matches!(scope, OwnershipScope::Owner) {
-            return Err(err(ErrorCode::Unauthorized, "only the Mac owner can manage AI Office"));
+        let can_manage = match scope {
+            OwnershipScope::Owner => true,
+            OwnershipScope::Device { device_id, .. } => {
+                crate::devices::office_access(&self.cfg.data_dir, device_id).can_manage()
+            }
+        };
+        if !can_manage {
+            return Err(err(ErrorCode::Unauthorized, "AI Office manage permission required"));
         }
+        let actor = match scope {
+            OwnershipScope::Owner => "owner",
+            OwnershipScope::Device { device_id, .. } => device_id.as_str(),
+        };
         self.ensure_office_rooms_seeded().map_err(office_store_err)?;
 
         match cmd {
@@ -116,7 +124,7 @@ impl Engine {
                 let _ = self.store.append_office_feed(
                     &room.id,
                     &room.name,
-                    "owner",
+                    actor,
                     &format!("방 설정 저장: {}", room.name),
                     "info",
                 );
@@ -132,7 +140,7 @@ impl Engine {
                 }
                 self.clear_office_room_bubble(&room_id);
                 let label = if prev_name.is_empty() { room_id.as_str() } else { prev_name.as_str() };
-                let _ = self.store.append_office_feed(&room_id, label, "owner", &format!("방 삭제: {label}"), "info");
+                let _ = self.store.append_office_feed(&room_id, label, actor, &format!("방 삭제: {label}"), "info");
                 self.emit_office_state().map_err(office_store_err)?;
                 Ok(Outcome::Ok { session_id: None, task_id: None })
             }
@@ -142,7 +150,7 @@ impl Engine {
                 let _ = self.store.append_office_feed(
                     &task.room_id,
                     "",
-                    "owner",
+                    actor,
                     &format!("작업 추가: {}", task.title),
                     "info",
                 );
@@ -161,7 +169,7 @@ impl Engine {
                 let _ = self.store.append_office_feed(
                     &task.room_id,
                     "",
-                    "owner",
+                    actor,
                     &format!("작업 상태 변경: {} ({})", task.title, task_status_label(status)),
                     "info",
                 );
@@ -179,7 +187,7 @@ impl Engine {
                 let _ = self.store.append_office_feed(
                     &room_id,
                     "",
-                    "owner",
+                    actor,
                     &format!("하위 작업 추가: {}", sub.title),
                     "info",
                 );
@@ -202,7 +210,7 @@ impl Engine {
                 let _ = self.store.append_office_feed(
                     &room_id,
                     "",
-                    "owner",
+                    actor,
                     &format!("하위 작업 {state_text}: {}", sub.title),
                     "info",
                 );
@@ -220,7 +228,7 @@ impl Engine {
                 if !deleted {
                     return Err(err(ErrorCode::NotFound, format!("office subtask not found: {subtask_id}")));
                 }
-                let _ = self.store.append_office_feed(&room_id, "", "owner", "하위 작업 삭제", "info");
+                let _ = self.store.append_office_feed(&room_id, "", actor, "하위 작업 삭제", "info");
                 self.emit_office_state().map_err(office_store_err)?;
                 Ok(Outcome::Ok { session_id: None, task_id: None })
             }
@@ -251,7 +259,7 @@ impl Engine {
                 let _ = self.store.append_office_feed(
                     &sched.room_id,
                     "",
-                    "owner",
+                    actor,
                     &format!("정기 작업 저장: {} ({})", sched.name, sched.cron_expr),
                     "info",
                 );
@@ -269,7 +277,7 @@ impl Engine {
                 if !deleted {
                     return Err(err(ErrorCode::NotFound, format!("office schedule not found: {schedule_id}")));
                 }
-                let _ = self.store.append_office_feed(&room_id, "", "owner", "정기 작업 삭제", "info");
+                let _ = self.store.append_office_feed(&room_id, "", actor, "정기 작업 삭제", "info");
                 self.emit_office_state().map_err(office_store_err)?;
                 Ok(Outcome::Ok { session_id: None, task_id: None })
             }

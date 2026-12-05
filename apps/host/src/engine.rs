@@ -186,6 +186,7 @@ enum Msg {
     Command { cmd_id: CommandId, cmd: Command, scope: OwnershipScope, reply: oneshot::Sender<Outcome> },
     Subscribe { after: u64, reply: oneshot::Sender<Subscription> },
     OfficeState { reply: oneshot::Sender<Result<OfficeSnapshotWire, String>> },
+    BroadcastLive { body: EventBody, ack: oneshot::Sender<()> },
     Agent { session_id: SessionId, generation: u64, ev: AgentEvent },
     Tick,
     Shutdown,
@@ -235,6 +236,14 @@ impl EngineHandle {
         let (reply, rx) = oneshot::channel();
         let _ = self.tx.send(Msg::OfficeState { reply });
         rx.await.unwrap_or_else(|_| Err("engine stopped".into()))
+    }
+
+    /// Sends a live-only event (`seq: 0`) to connected subscribers without writing to `events.db`.
+    pub async fn broadcast_live_event(&self, body: EventBody) {
+        let (ack, rx) = oneshot::channel();
+        if self.tx.send(Msg::BroadcastLive { body, ack }).is_ok() {
+            let _ = rx.await;
+        }
     }
 
     /// Responds to an approval request with `ApproveOnce` using a fresh command ID.
@@ -700,6 +709,10 @@ impl Engine {
             Msg::OfficeState { reply } => {
                 let res = self.office_snapshot().map_err(|e| e.to_string());
                 let _ = reply.send(res);
+            }
+            Msg::BroadcastLive { body, ack } => {
+                self.broadcast_live_event(body);
+                let _ = ack.send(());
             }
             Msg::Agent { session_id, generation, ev } => {
                 if self.sessions.get(&session_id).is_some_and(|s| s.generation == generation) {

@@ -2,6 +2,7 @@
 //! host data dir; codes are stored only as hashes and expire after 5 minutes.
 
 use pao_e2e::{DeviceHello, Keypair};
+use pao_protocol::OfficeAccessLevel;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -12,6 +13,8 @@ pub struct Device {
     pub name: String,
     pub public: String,
     pub paired_at: i64,
+    #[serde(default, skip_serializing_if = "OfficeAccessLevel::is_off")]
+    pub office_access: OfficeAccessLevel,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +39,35 @@ pub fn revoke(dir: &Path, id: &str) -> Result<bool, String> {
     all.retain(|d| d.id != id);
     pao_vault::write_json_atomic(&dir.join("devices.json"), &all)?;
     Ok(all.len() != before)
+}
+
+/// Returns the AI Office access level for `device_id`, failing closed to `Off`
+/// on unknown IDs, empty IDs, or read/parse errors (`ORCH-15`).
+pub fn office_access(dir: &Path, device_id: &str) -> OfficeAccessLevel {
+    let id = device_id.trim();
+    if id.is_empty() {
+        return OfficeAccessLevel::Off;
+    }
+    list(dir)
+        .ok()
+        .and_then(|all| all.into_iter().find(|d| d.id == id).map(|d| d.office_access))
+        .unwrap_or(OfficeAccessLevel::Off)
+}
+
+/// Updates a paired device's AI Office access level and persists `devices.json`
+/// atomically (preserving 0600 permissions) (`ORCH-15`).
+pub fn set_office_access(dir: &Path, device_id: &str, access: OfficeAccessLevel) -> Result<Vec<Device>, String> {
+    let id = device_id.trim();
+    if id.is_empty() {
+        return Err("no such device".into());
+    }
+    let mut all = list(dir)?;
+    let Some(device) = all.iter_mut().find(|d| d.id == id) else {
+        return Err("no such device".into());
+    };
+    device.office_access = access;
+    pao_vault::write_json_atomic(&dir.join("devices.json"), &all)?;
+    Ok(all)
 }
 
 pub fn is_paired(dir: &Path, public: &[u8]) -> bool {
@@ -75,7 +107,13 @@ pub fn authorize(dir: &Path, public: &[u8], hello: &DeviceHello) -> Result<Devic
         return Err("invalid or expired pairing code".into());
     }
     let name: String = hello.device_name.chars().filter(|c| !c.is_control()).take(64).collect();
-    let d = Device { id: hex_pub[..12].to_string(), name, public: hex_pub, paired_at: pao_store::now_ms() };
+    let d = Device {
+        id: hex_pub[..12].to_string(),
+        name,
+        public: hex_pub,
+        paired_at: pao_store::now_ms(),
+        office_access: OfficeAccessLevel::Off,
+    };
     all.push(d.clone());
     pao_vault::write_json_atomic(&dir.join("devices.json"), &all)?;
     Ok(d)
@@ -115,5 +153,52 @@ mod tests {
         assert!(revoke(&dir, &d.id).unwrap());
         assert!(authorize(&dir, &key, &hello(None)).is_err(), "revoked");
         assert!(!std::fs::read_to_string(dir.join("pairing.json")).unwrap().contains(&code), "codes stored hashed");
+    }
+
+    #[test]
+    fn office_access_defaults_off_persists_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("pao-dev-office-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing devices.json -> fail-closed Off.
+        assert_eq!(office_access(&dir, "missing"), OfficeAccessLevel::Off);
+
+        // Legacy devices.json without `office_access` field deserializes cleanly to Off.
+        std::fs::write(
+            dir.join("devices.json"),
+            r#"[{"id":"legacy123456","name":"Old Phone","public":"abcdef","paired_at":123}]"#,
+        )
+        .unwrap();
+        assert_eq!(office_access(&dir, "legacy123456"), OfficeAccessLevel::Off);
+
+        // Newly paired device starts at Off.
+        let code = new_pairing_code(&dir).unwrap();
+        let key = pao_e2e::generate().public;
+        let hello = DeviceHello { pair_code: Some(code), device_name: "iPhone".into() };
+        let dev = authorize(&dir, &key, &hello).unwrap();
+        assert_eq!(dev.office_access, OfficeAccessLevel::Off);
+        assert_eq!(office_access(&dir, &dev.id), OfficeAccessLevel::Off);
+
+        // Transition Off -> ReadOnly -> Manage -> Off.
+        let updated = set_office_access(&dir, &dev.id, OfficeAccessLevel::ReadOnly).unwrap();
+        assert_eq!(updated.iter().find(|d| d.id == dev.id).unwrap().office_access, OfficeAccessLevel::ReadOnly);
+        assert_eq!(office_access(&dir, &dev.id), OfficeAccessLevel::ReadOnly);
+
+        set_office_access(&dir, &format!(" {} ", dev.id), OfficeAccessLevel::Manage).unwrap();
+        assert_eq!(office_access(&dir, &dev.id), OfficeAccessLevel::Manage);
+
+        set_office_access(&dir, &dev.id, OfficeAccessLevel::Off).unwrap();
+        assert_eq!(office_access(&dir, &dev.id), OfficeAccessLevel::Off);
+
+        // Unknown / empty IDs rejected and fail closed.
+        assert_eq!(set_office_access(&dir, "unknown", OfficeAccessLevel::ReadOnly).unwrap_err(), "no such device");
+        assert_eq!(set_office_access(&dir, "   ", OfficeAccessLevel::ReadOnly).unwrap_err(), "no such device");
+        assert_eq!(office_access(&dir, "unknown"), OfficeAccessLevel::Off);
+
+        // Corrupt devices.json -> fail-closed Off.
+        std::fs::write(dir.join("devices.json"), "{invalid json").unwrap();
+        assert_eq!(office_access(&dir, &dev.id), OfficeAccessLevel::Off);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
