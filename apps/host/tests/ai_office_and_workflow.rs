@@ -1,6 +1,7 @@
 //! Integration TDD tests for Representative Skill Chaining & Context Isolation (`ORCH-12`),
 //! Workflow Batch Approval with Hard Safety Exceptions (`ORCH-13`),
 //! Registered Office Schedules with Zero Idle LLM Calls (`ORCH-14`),
+//! Per-Device 3-Level AI Office Access & Live Revocation (`ORCH-15`),
 //! and AI Office Rooms, Subtasks, Live Feed & Guest Isolation (`UX-07`).
 
 use futures_util::{SinkExt, StreamExt};
@@ -83,6 +84,7 @@ impl TestServer {
 
 struct WsClient {
     ws: Ws,
+    welcome: HostMsg,
     seen: Vec<HostMsg>,
 }
 
@@ -101,7 +103,7 @@ impl WsClient {
         .await;
         let first = recv_msg(&mut ws).await;
         assert!(matches!(first, HostMsg::Welcome { .. }), "expected Welcome, got {first:?}");
-        Self { ws, seen: Vec::new() }
+        Self { ws, welcome: first, seen: Vec::new() }
     }
 
     async fn cmd(&mut self, cmd: Command) -> Outcome {
@@ -162,6 +164,61 @@ impl WsClient {
                 _ => None,
             })
             .collect()
+    }
+
+    async fn recv_matching_event<F>(&mut self, timeout: Duration, mut pred: F) -> Event
+    where
+        F: FnMut(&Event) -> bool,
+    {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let m = recv_msg(&mut self.ws).await;
+                if let HostMsg::Event(ev) = m {
+                    let matched = pred(&ev);
+                    self.seen.push(HostMsg::Event(ev.clone()));
+                    if matched {
+                        return ev;
+                    }
+                } else {
+                    self.seen.push(m);
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for matching event")
+    }
+
+    async fn assert_no_event<F>(&mut self, wait: Duration, mut pred: F, desc: &str)
+    where
+        F: FnMut(&Event) -> bool,
+    {
+        let start = self.seen.len();
+        self.flush().await;
+        for m in &self.seen[start..] {
+            if let HostMsg::Event(ev) = m {
+                assert!(!pred(ev), "unexpected {desc} received during flush: {ev:?}");
+            }
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, self.ws.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    let msg: HostMsg = serde_json::from_str(text.as_str()).expect("deserialize host msg");
+                    if let HostMsg::Event(ref ev) = msg {
+                        assert!(!pred(ev), "unexpected {desc} received: {ev:?}");
+                    }
+                    self.seen.push(msg);
+                }
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(e))) => panic!("ws frame error while checking no {desc}: {e}"),
+                Ok(None) => panic!("ws stream ended while checking no {desc}"),
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -1133,4 +1190,480 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":5,"output_tokens":5}}
         args.contains("mcp_servers.pao.env.PAO_MCP_BLOCK_ALWAYS_ASK=\"1\""),
         "Codex inline MCP config MUST set PAO_MCP_BLOCK_ALWAYS_ASK=1; got:\n{args}"
     );
+}
+
+struct OfficeAccessTestServer {
+    _guard: TempDirGuard,
+    url: String,
+    owner_token: String,
+    dev_a_id: String,
+    dev_a_token: String,
+    dev_b_id: String,
+    dev_b_token: String,
+}
+
+impl OfficeAccessTestServer {
+    async fn start(prefix: &str) -> Self {
+        let raw_dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(raw_dir.join("data")).expect("create data dir");
+        std::fs::create_dir_all(raw_dir.join("ws")).expect("create ws dir");
+        let dir = raw_dir.canonicalize().expect("canonicalize temp dir");
+        let data_dir = dir.join("data");
+
+        let pair = |name: &str| {
+            let code = pao_host::devices::new_pairing_code(&data_dir).expect("pairing code");
+            let pub_key = pao_e2e::generate().public;
+            let hello = pao_e2e::DeviceHello { pair_code: Some(code), device_name: name.into() };
+            pao_host::devices::authorize(&data_dir, &pub_key, &hello).expect("authorize paired device")
+        };
+        let dev_a = pair("Device A iPhone");
+        let dev_b = pair("Device B iPad");
+
+        let cfg = Config { approval_ttl_ms: 60_000, ..Config::new(data_dir.clone()) };
+        let engine = Engine::spawn(cfg, pao_store::Store::open_in_memory().expect("in-memory store")).expect("engine");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+        let url = format!("ws://{}/ws", listener.local_addr().expect("local addr"));
+
+        let sessions: pao_host::server::DeviceSessions = Default::default();
+        let dev_a_token = "tok-office-dev-a".to_string();
+        let dev_b_token = "tok-office-dev-b".to_string();
+        {
+            let mut guard = sessions.write().expect("lock device sessions");
+            guard.insert(
+                dev_a_token.clone(),
+                pao_host::server::DeviceIdentity { id: dev_a.id.clone(), name: dev_a.name.clone() },
+            );
+            guard.insert(
+                dev_b_token.clone(),
+                pao_host::server::DeviceIdentity { id: dev_b.id.clone(), name: dev_b.name.clone() },
+            );
+        }
+
+        let owner_token = "owner-office-secret".to_string();
+        let gw = pao_host::server::Gateway::local(engine, owner_token.clone(), data_dir);
+        tokio::spawn(pao_host::server::serve_with_sessions(listener, gw, sessions));
+
+        Self {
+            _guard: TempDirGuard(dir),
+            url,
+            owner_token,
+            dev_a_id: dev_a.id,
+            dev_a_token,
+            dev_b_id: dev_b.id,
+            dev_b_token,
+        }
+    }
+
+    async fn connect_owner(&self) -> WsClient {
+        WsClient::connect(&self.url, &self.owner_token, Some(0)).await
+    }
+
+    async fn connect_dev_a(&self) -> WsClient {
+        WsClient::connect(&self.url, &self.dev_a_token, Some(0)).await
+    }
+
+    async fn connect_dev_b(&self) -> WsClient {
+        WsClient::connect(&self.url, &self.dev_b_token, Some(0)).await
+    }
+}
+
+#[tokio::test]
+async fn device_office_access_defaults_off_and_blocks_queries_commands_and_events() {
+    let srv = OfficeAccessTestServer::start("pao-orch15-default-off").await;
+    let mut owner = srv.connect_owner().await;
+    let mut dev_a = srv.connect_dev_a().await;
+
+    // 1. Paired device Welcome defaults to `is_owner: false` and `office_access: OfficeAccessLevel::Off`.
+    match &dev_a.welcome {
+        HostMsg::Welcome { is_owner, office_access, .. } => {
+            assert!(!is_owner, "paired device must receive is_owner == false");
+            assert_eq!(
+                *office_access,
+                OfficeAccessLevel::Off,
+                "newly paired device must default to OfficeAccessLevel::Off (ORCH-15)"
+            );
+        }
+        other => panic!("expected HostMsg::Welcome, got {other:?}"),
+    }
+
+    // 2. Query::OfficeState returns QueryResult::Error for Off device.
+    let office_res = dev_a.query(Query::OfficeState).await;
+    assert!(
+        matches!(office_res, QueryResult::Error { .. }),
+        "Off device must receive QueryResult::Error for Query::OfficeState, got {office_res:?}"
+    );
+
+    // 3. Command::SaveOfficeRoom returns Unauthorized for Off device.
+    let save_room_out = dev_a
+        .cmd(Command::SaveOfficeRoom {
+            room_id: None,
+            name: "미허가 기기 방".into(),
+            description: "should be denied".into(),
+            avatar_key: "default".into(),
+            skill_ids: vec![],
+        })
+        .await;
+    assert!(
+        matches!(save_room_out, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
+        "Off device must receive Unauthorized for Command::SaveOfficeRoom, got {save_room_out:?}"
+    );
+
+    // 4. Device attempting to self-grant via Query::SetDeviceOfficeAccess returns QueryResult::Error.
+    let self_grant =
+        dev_a.query(Query::SetDeviceOfficeAccess { id: srv.dev_a_id.clone(), access: OfficeAccessLevel::Manage }).await;
+    assert!(
+        matches!(self_grant, QueryResult::Error { .. }),
+        "device must receive QueryResult::Error for Query::SetDeviceOfficeAccess, got {self_grant:?}"
+    );
+
+    // 5. When Owner mutates AI Office, Off device MUST NOT receive EventBody::OfficeStateUpdated.
+    dev_a.flush().await;
+    let owner_save = owner
+        .cmd(Command::SaveOfficeRoom {
+            room_id: None,
+            name: "오너 전용 비공개 방".into(),
+            description: "must not broadcast to Off devices".into(),
+            avatar_key: "default".into(),
+            skill_ids: vec![],
+        })
+        .await;
+    assert!(matches!(owner_save, Outcome::Ok { .. }), "Owner SaveOfficeRoom failed: {owner_save:?}");
+
+    dev_a
+        .assert_no_event(
+            Duration::from_millis(250),
+            |ev| matches!(ev.body, EventBody::OfficeStateUpdated { .. }),
+            "OfficeStateUpdated for Off device",
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn owner_grants_read_only_office_access_allows_read_and_events_but_denies_writes() {
+    let srv = OfficeAccessTestServer::start("pao-orch15-read-only").await;
+    let mut owner = srv.connect_owner().await;
+    let mut dev_a = srv.connect_dev_a().await;
+    let mut dev_b = srv.connect_dev_b().await;
+
+    // 1. Owner grants ReadOnly to dev_a while leaving dev_b at Off.
+    let grant = owner
+        .query(Query::SetDeviceOfficeAccess { id: srv.dev_a_id.clone(), access: OfficeAccessLevel::ReadOnly })
+        .await;
+    assert_eq!(grant, QueryResult::Done, "Owner SetDeviceOfficeAccess(ReadOnly) must succeed");
+
+    // 2. Query::Devices reflects dev_a = ReadOnly and dev_b = Off.
+    match owner.query(Query::Devices).await {
+        QueryResult::Devices { devices } => {
+            let info_a = devices.iter().find(|d| d.id == srv.dev_a_id).expect("dev_a must exist in Query::Devices");
+            let info_b = devices.iter().find(|d| d.id == srv.dev_b_id).expect("dev_b must exist in Query::Devices");
+            assert_eq!(info_a.office_access, OfficeAccessLevel::ReadOnly);
+            assert_eq!(info_b.office_access, OfficeAccessLevel::Off);
+        }
+        other => panic!("expected QueryResult::Devices, got {other:?}"),
+    }
+
+    // 3. dev_a receives targeted DeviceOfficeAccessChanged, while dev_b does NOT.
+    let changed = dev_a
+        .recv_matching_event(Duration::from_secs(3), |ev| {
+            matches!(
+                &ev.body,
+                EventBody::DeviceOfficeAccessChanged { device_id, access }
+                    if device_id == &srv.dev_a_id && *access == OfficeAccessLevel::ReadOnly
+            )
+        })
+        .await;
+    assert!(matches!(
+        changed.body,
+        EventBody::DeviceOfficeAccessChanged { ref device_id, access: OfficeAccessLevel::ReadOnly }
+            if device_id == &srv.dev_a_id
+    ));
+    dev_b
+        .assert_no_event(
+            Duration::from_millis(250),
+            |ev| matches!(ev.body, EventBody::DeviceOfficeAccessChanged { .. }),
+            "DeviceOfficeAccessChanged for unrelated dev_b",
+        )
+        .await;
+
+    // 4. dev_a can now read Query::OfficeState with the default seeded rooms.
+    match dev_a.query(Query::OfficeState).await {
+        QueryResult::OfficeState { snapshot } => {
+            for room_id in ["blog-room", "browser-room", "review-room"] {
+                assert!(
+                    snapshot.rooms.iter().any(|r| r.id == room_id),
+                    "ReadOnly device OfficeState missing default room `{room_id}`: {:?}",
+                    snapshot.rooms
+                );
+            }
+        }
+        other => panic!("expected OfficeState for ReadOnly dev_a, got {other:?}"),
+    }
+
+    // 5. When Owner creates a room, dev_a receives live OfficeStateUpdated while dev_b receives none.
+    let owner_room = owner
+        .cmd(Command::SaveOfficeRoom {
+            room_id: None,
+            name: "읽기전용 관측실".into(),
+            description: "visible to ReadOnly device".into(),
+            avatar_key: "research".into(),
+            skill_ids: vec!["browser-operator".into()],
+        })
+        .await;
+    assert!(matches!(owner_room, Outcome::Ok { .. }), "Owner SaveOfficeRoom failed: {owner_room:?}");
+
+    let live_ev = dev_a
+        .recv_matching_event(Duration::from_secs(3), |ev| {
+            matches!(
+                &ev.body,
+                EventBody::OfficeStateUpdated { snapshot }
+                    if snapshot.rooms.iter().any(|r| r.name == "읽기전용 관측실")
+            )
+        })
+        .await;
+    assert!(matches!(live_ev.body, EventBody::OfficeStateUpdated { .. }));
+
+    dev_b
+        .assert_no_event(
+            Duration::from_millis(250),
+            |ev| matches!(ev.body, EventBody::OfficeStateUpdated { .. }),
+            "OfficeStateUpdated for Off dev_b",
+        )
+        .await;
+
+    // 6. ReadOnly dev_a is still denied on all write/run Office commands with Unauthorized.
+    let denied_cmds = vec![
+        Command::SaveOfficeRoom {
+            room_id: None,
+            name: "읽기전용 쓰기 시도".into(),
+            description: "must fail".into(),
+            avatar_key: "default".into(),
+            skill_ids: vec![],
+        },
+        Command::CreateOfficeTask {
+            room_id: "blog-room".into(),
+            title: "읽기전용 태스크 생성 시도".into(),
+            summary: "must fail".into(),
+        },
+        Command::RunOfficeScheduleNow { schedule_id: "sched-any".into() },
+    ];
+    for cmd in denied_cmds {
+        let out = dev_a.cmd(cmd.clone()).await;
+        assert!(
+            matches!(out, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
+            "ReadOnly device must receive Unauthorized for {cmd:?}, got {out:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn owner_grants_manage_and_immediately_revokes_to_off() {
+    let srv = OfficeAccessTestServer::start("pao-orch15-manage-revoke").await;
+    let mut owner = srv.connect_owner().await;
+    let mut dev_a = srv.connect_dev_a().await;
+
+    // 1. Owner grants Manage access to dev_a and dev_a receives the targeted change event.
+    let grant =
+        owner.query(Query::SetDeviceOfficeAccess { id: srv.dev_a_id.clone(), access: OfficeAccessLevel::Manage }).await;
+    assert_eq!(grant, QueryResult::Done, "Owner SetDeviceOfficeAccess(Manage) must succeed");
+
+    dev_a
+        .recv_matching_event(Duration::from_secs(3), |ev| {
+            matches!(
+                &ev.body,
+                EventBody::DeviceOfficeAccessChanged { device_id, access }
+                    if device_id == &srv.dev_a_id && *access == OfficeAccessLevel::Manage
+            )
+        })
+        .await;
+
+    // 2. Manage device can create rooms, tasks, subtasks, toggle subtasks, and save schedules.
+    let save_room = dev_a
+        .cmd(Command::SaveOfficeRoom {
+            room_id: None,
+            name: "모바일 관리실".into(),
+            description: "created by Manage device".into(),
+            avatar_key: "research".into(),
+            skill_ids: vec!["browser-operator".into()],
+        })
+        .await;
+    assert!(matches!(save_room, Outcome::Ok { .. }), "Manage SaveOfficeRoom failed: {save_room:?}");
+
+    let custom_room_id = match dev_a.query(Query::OfficeState).await {
+        QueryResult::OfficeState { snapshot } => snapshot
+            .rooms
+            .iter()
+            .find(|r| r.name == "모바일 관리실")
+            .unwrap_or_else(|| panic!("Manage custom room missing from OfficeState: {:?}", snapshot.rooms))
+            .id
+            .clone(),
+        other => panic!("expected OfficeState for Manage dev_a, got {other:?}"),
+    };
+
+    let create_task = dev_a
+        .cmd(Command::CreateOfficeTask {
+            room_id: custom_room_id.clone(),
+            title: "모바일 기획 태스크".into(),
+            summary: "Manage 권한으로 생성".into(),
+        })
+        .await;
+    assert!(matches!(create_task, Outcome::Ok { .. }), "Manage CreateOfficeTask failed: {create_task:?}");
+
+    let task_id = match dev_a.query(Query::OfficeState).await {
+        QueryResult::OfficeState { snapshot } => snapshot
+            .tasks
+            .iter()
+            .find(|t| t.room_id == custom_room_id && t.title == "모바일 기획 태스크")
+            .unwrap_or_else(|| panic!("Manage task missing from OfficeState: {:?}", snapshot.tasks))
+            .id
+            .clone(),
+        other => panic!("expected OfficeState after CreateOfficeTask, got {other:?}"),
+    };
+
+    let add_sub = dev_a
+        .cmd(Command::AddOfficeSubtask {
+            task_id: task_id.clone(),
+            title: "초안 검수 항목".into(),
+            assignee: "device".into(),
+        })
+        .await;
+    assert!(matches!(add_sub, Outcome::Ok { .. }), "Manage AddOfficeSubtask failed: {add_sub:?}");
+
+    let subtask_id = match dev_a.query(Query::OfficeState).await {
+        QueryResult::OfficeState { snapshot } => snapshot
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .and_then(|t| t.subtasks.iter().find(|s| s.title == "초안 검수 항목"))
+            .expect("added subtask must exist")
+            .id
+            .clone(),
+        other => panic!("expected OfficeState after AddOfficeSubtask, got {other:?}"),
+    };
+
+    let toggle_sub = dev_a
+        .cmd(Command::ToggleOfficeSubtask { task_id: task_id.clone(), subtask_id: subtask_id.clone(), done: true })
+        .await;
+    assert!(matches!(toggle_sub, Outcome::Ok { .. }), "Manage ToggleOfficeSubtask failed: {toggle_sub:?}");
+
+    match dev_a.query(Query::OfficeState).await {
+        QueryResult::OfficeState { snapshot } => {
+            let sub = snapshot
+                .tasks
+                .iter()
+                .find(|t| t.id == task_id)
+                .and_then(|t| t.subtasks.iter().find(|s| s.id == subtask_id))
+                .expect("subtask must remain after toggle");
+            assert!(sub.done, "subtask must be marked done");
+        }
+        other => panic!("expected OfficeState after ToggleOfficeSubtask, got {other:?}"),
+    }
+
+    let save_sched = dev_a
+        .cmd(Command::SaveOfficeSchedule {
+            schedule_id: None,
+            room_id: custom_room_id.clone(),
+            name: "모바일 주간 초안 예약".into(),
+            prompt: "주간 기술 요약 초안을 준비해줘".into(),
+            representative_skill: Some("naver-blog".into()),
+            cron_expr: "0 9 * * 1".into(),
+            enabled: true,
+        })
+        .await;
+    assert!(matches!(save_sched, Outcome::Ok { .. }), "Manage SaveOfficeSchedule failed: {save_sched:?}");
+
+    // 3. Manage device MUST STILL be rejected on all Owner-only security boundaries.
+    let estop = dev_a.cmd(Command::EmergencyStop).await;
+    assert!(
+        matches!(estop, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
+        "Manage device must be denied EmergencyStop: {estop:?}"
+    );
+    let routing = dev_a.cmd(Command::UpdateRoutingPreferences { preferences: RoutingPreferencesWire::default() }).await;
+    assert!(
+        matches!(routing, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
+        "Manage device must be denied UpdateRoutingPreferences: {routing:?}"
+    );
+    let invite = dev_a.query(Query::CreateInvite).await;
+    assert!(matches!(invite, QueryResult::Error { .. }), "Manage device must be denied CreateInvite: {invite:?}");
+    let revoke_other = dev_a.query(Query::RevokeDevice { id: srv.dev_b_id.clone() }).await;
+    assert!(
+        matches!(revoke_other, QueryResult::Error { .. }),
+        "Manage device must be denied RevokeDevice: {revoke_other:?}"
+    );
+    let set_access =
+        dev_a.query(Query::SetDeviceOfficeAccess { id: srv.dev_b_id.clone(), access: OfficeAccessLevel::Manage }).await;
+    assert!(
+        matches!(set_access, QueryResult::Error { .. }),
+        "Manage device must be denied SetDeviceOfficeAccess: {set_access:?}"
+    );
+
+    // 4. Fresh connection from dev_a receives Welcome with is_owner: false and office_access: Manage.
+    let fresh_dev_a = srv.connect_dev_a().await;
+    match &fresh_dev_a.welcome {
+        HostMsg::Welcome { is_owner, office_access, .. } => {
+            assert!(!is_owner, "fresh Manage device connection must have is_owner == false");
+            assert_eq!(
+                *office_access,
+                OfficeAccessLevel::Manage,
+                "fresh Manage device connection must receive OfficeAccessLevel::Manage in Welcome"
+            );
+        }
+        other => panic!("expected Welcome on fresh dev_a connection, got {other:?}"),
+    }
+    drop(fresh_dev_a);
+
+    // 5. Owner immediately revokes dev_a back to Off; existing connection enforces revocation WITHOUT reconnecting.
+    let revoke =
+        owner.query(Query::SetDeviceOfficeAccess { id: srv.dev_a_id.clone(), access: OfficeAccessLevel::Off }).await;
+    assert_eq!(revoke, QueryResult::Done, "Owner SetDeviceOfficeAccess(Off) must succeed");
+
+    dev_a
+        .recv_matching_event(Duration::from_secs(3), |ev| {
+            matches!(
+                &ev.body,
+                EventBody::DeviceOfficeAccessChanged { device_id, access }
+                    if device_id == &srv.dev_a_id && *access == OfficeAccessLevel::Off
+            )
+        })
+        .await;
+
+    let revoked_query = dev_a.query(Query::OfficeState).await;
+    assert!(
+        matches!(revoked_query, QueryResult::Error { .. }),
+        "immediately after revocation to Off, Query::OfficeState must fail without disconnect: {revoked_query:?}"
+    );
+
+    let revoked_cmd = dev_a
+        .cmd(Command::SaveOfficeRoom {
+            room_id: None,
+            name: "회수 직후 생성 시도".into(),
+            description: "must be rejected immediately".into(),
+            avatar_key: "default".into(),
+            skill_ids: vec![],
+        })
+        .await;
+    assert!(
+        matches!(revoked_cmd, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
+        "immediately after revocation to Off, SaveOfficeRoom must return Unauthorized without disconnect: {revoked_cmd:?}"
+    );
+
+    // Confirm live OfficeStateUpdated broadcasts also stop immediately on the same connection.
+    dev_a.flush().await;
+    let owner_after_revoke = owner
+        .cmd(Command::SaveOfficeRoom {
+            room_id: None,
+            name: "회수 후 오너 방".into(),
+            description: "must not reach revoked device".into(),
+            avatar_key: "default".into(),
+            skill_ids: vec![],
+        })
+        .await;
+    assert!(matches!(owner_after_revoke, Outcome::Ok { .. }));
+
+    dev_a
+        .assert_no_event(
+            Duration::from_millis(250),
+            |ev| matches!(ev.body, EventBody::OfficeStateUpdated { .. }),
+            "OfficeStateUpdated after live revocation to Off",
+        )
+        .await;
 }
