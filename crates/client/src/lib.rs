@@ -445,6 +445,7 @@ const AUDIT_KEEP: usize = 500;
 pub struct State {
     pub connected: bool,
     pub is_owner: bool,
+    pub office_access: OfficeAccessLevel,
     pub status: String,
     pub last_error: Option<String>,
     pub sessions: Vec<Session>,
@@ -462,6 +463,7 @@ impl Default for State {
         Self {
             connected: false,
             is_owner: true,
+            office_access: OfficeAccessLevel::Off,
             status: String::new(),
             last_error: None,
             sessions: Vec::new(),
@@ -500,8 +502,12 @@ impl State {
                 self.status = format!("reconnecting… ({why})");
                 self.providers_loading = false;
             }
-            ClientEvent::Host(HostMsg::Welcome { is_owner, .. }) => {
+            ClientEvent::Host(HostMsg::Welcome { is_owner, office_access, .. }) => {
                 self.is_owner = *is_owner;
+                self.office_access = if *is_owner { OfficeAccessLevel::Manage } else { *office_access };
+                if !self.office_access.can_read() {
+                    self.office = OfficeSnapshotWire::default();
+                }
             }
             ClientEvent::Host(HostMsg::Event(e)) => {
                 if self.audit.len() == AUDIT_KEEP {
@@ -555,6 +561,13 @@ impl State {
         match &e.body {
             EventBody::OfficeStateUpdated { snapshot } => {
                 self.office = snapshot.clone();
+                return;
+            }
+            EventBody::DeviceOfficeAccessChanged { access, .. } => {
+                self.office_access = if self.is_owner { OfficeAccessLevel::Manage } else { *access };
+                if !self.office_access.can_read() {
+                    self.office = OfficeSnapshotWire::default();
+                }
                 return;
             }
             EventBody::WorkflowStarted { spec, parent_session_id, batch_approved, office_room_id, office_task_id } => {
@@ -1337,9 +1350,16 @@ mod artifact_tests {
     fn projects_welcome_is_owner_office_state_child_session_and_workflow_metadata() {
         let mut st = State::default();
         assert!(st.is_owner, "State::default should default is_owner to true");
+        assert_eq!(st.office_access, OfficeAccessLevel::Off, "State::default should default office_access to Off");
 
-        st.apply(&ClientEvent::Host(HostMsg::Welcome { protocol: 1, latest_seq: 10, is_owner: false }));
+        st.apply(&ClientEvent::Host(HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 10,
+            is_owner: false,
+            office_access: OfficeAccessLevel::Off,
+        }));
         assert!(!st.is_owner);
+        assert_eq!(st.office_access, OfficeAccessLevel::Off);
 
         let parent_id = Uuid::now_v7();
         let child_id = Uuid::now_v7();
@@ -1464,5 +1484,32 @@ mod artifact_tests {
         let updated = OfficeSnapshotWire { total_pending_review: 4, ..Default::default() };
         st.apply(&ev(6, Uuid::nil(), EventBody::OfficeStateUpdated { snapshot: updated }));
         assert_eq!(st.office.total_pending_review, 4);
+
+        // Live seq == 0 DeviceOfficeAccessChanged updates access and wipes cached office state when revoked to Off.
+        st.apply(&ev(
+            0,
+            Uuid::nil(),
+            EventBody::DeviceOfficeAccessChanged { device_id: "dev-1".into(), access: OfficeAccessLevel::ReadOnly },
+        ));
+        assert_eq!(st.office_access, OfficeAccessLevel::ReadOnly);
+        assert_eq!(st.office.total_pending_review, 4);
+
+        st.apply(&ev(
+            0,
+            Uuid::nil(),
+            EventBody::DeviceOfficeAccessChanged { device_id: "dev-1".into(), access: OfficeAccessLevel::Off },
+        ));
+        assert_eq!(st.office_access, OfficeAccessLevel::Off);
+        assert_eq!(st.office, OfficeSnapshotWire::default());
+
+        // Owner Welcome always normalizes office_access to Manage even if wire value is Off.
+        st.apply(&ClientEvent::Host(HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 11,
+            is_owner: true,
+            office_access: OfficeAccessLevel::Off,
+        }));
+        assert!(st.is_owner);
+        assert_eq!(st.office_access, OfficeAccessLevel::Manage);
     }
 }
