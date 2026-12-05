@@ -4,3 +4,4 @@
 
 | ID | 질문 | 누가 답하나 | 상태 | 관련 발견 |
 | --- | --- | --- | --- | --- |
+| Q-01 | ego-browser의 nodejs 스크립트에서 CDP `Page.startScreencast`로 탭 프레임을 받을 수 있는가, 아니면 주기적 `page.screenshot()`으로 대신해야 하는가 | 구현 첫 단계 실측(developer) | 열림 | |
