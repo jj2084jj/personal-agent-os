@@ -1778,97 +1778,126 @@ impl ChatApp {
                     .border_color(t.border_subtle)
                     .bg(t.surface_panel)
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
                     .child(
                         div()
-                            .id(SharedString::from(format!("office-subtask-check-{}", sub.id)))
-                            .flex_none()
+                            .w_full()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(compact, |d| d.w(px(32.)).h(px(32.)))
-                            .when(can_manage, |d| {
-                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                    this.dispatch_office_intent(
-                                        AppIntent::ToggleOfficeSubtask {
-                                            task_id: tid_toggle.clone(),
-                                            subtask_id: sid_toggle.clone(),
-                                            done: next_done,
-                                        },
-                                        None,
-                                        cx,
-                                    );
-                                }))
-                            })
-                            .child(lucide_icon(
-                                if sub.done { LucideIcon::CheckCircle } else { LucideIcon::Circle },
-                                16.0,
-                                if sub.done { t.status_ok } else { t.text_muted },
-                            )),
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("office-subtask-check-{}", sub.id)))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(compact, |d| d.w(px(28.)).h(px(28.)))
+                                    .when(can_manage, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dispatch_office_intent(
+                                                AppIntent::ToggleOfficeSubtask {
+                                                    task_id: tid_toggle.clone(),
+                                                    subtask_id: sid_toggle.clone(),
+                                                    done: next_done,
+                                                },
+                                                None,
+                                                cx,
+                                            );
+                                        }))
+                                    })
+                                    .child(lucide_icon(
+                                        if sub.done { LucideIcon::CheckCircle } else { LucideIcon::Circle },
+                                        16.0,
+                                        if sub.done { t.status_ok } else { t.text_muted },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(if sub.done { t.text_muted } else { t.text_primary })
+                                    .when(sub.done, |d| d.line_through())
+                                    .child(sub.title.clone()),
+                            ),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(if sub.done { t.text_muted } else { t.text_primary })
-                            .when(sub.done, |d| d.line_through())
-                            .child(sub.title.clone()),
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(!sub.assignee.trim().is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(RADIUS_PILL))
+                                                .bg(t.surface_strong)
+                                                .text_xs()
+                                                .text_color(t.text_secondary)
+                                                .child(sub.assignee.clone()),
+                                        )
+                                    })
+                                    .child(div().text_xs().text_color(t.text_muted).child(time_str)),
+                            )
+                            .when(can_manage, |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(self.office_icon_btn(
+                                            compact,
+                                            format!("office-subtask-act-{}", sub.id),
+                                            if sub.done { LucideIcon::RotateCcw } else { LucideIcon::CheckCircle },
+                                            if sub.done { "되돌리기" } else { "확인" },
+                                            false,
+                                            cx,
+                                            move |this, _, cx| {
+                                                this.dispatch_office_intent(
+                                                    AppIntent::ToggleOfficeSubtask {
+                                                        task_id: tid_btn.clone(),
+                                                        subtask_id: sid_btn.clone(),
+                                                        done: next_done,
+                                                    },
+                                                    None,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child(self.office_icon_btn(
+                                            compact,
+                                            format!("office-subtask-del-{}", sub.id),
+                                            LucideIcon::Trash2,
+                                            "삭제",
+                                            true,
+                                            cx,
+                                            move |this, _, cx| {
+                                                this.dispatch_office_intent(
+                                                    AppIntent::DeleteOfficeSubtask {
+                                                        task_id: tid_del.clone(),
+                                                        subtask_id: sid_del.clone(),
+                                                    },
+                                                    Some("하위 작업을 삭제했습니다"),
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                )
+                            }),
                     )
-                    .when(!sub.assignee.trim().is_empty(), |row| {
-                        row.child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(RADIUS_PILL))
-                                .bg(t.surface_strong)
-                                .text_xs()
-                                .text_color(t.text_secondary)
-                                .child(sub.assignee.clone()),
-                        )
-                    })
-                    .child(div().text_xs().text_color(t.text_muted).child(time_str))
-                    .when(can_manage, |row| {
-                        row.child(self.office_icon_btn(
-                            compact,
-                            format!("office-subtask-act-{}", sub.id),
-                            if sub.done { LucideIcon::RotateCcw } else { LucideIcon::CheckCircle },
-                            if sub.done { "되돌리기" } else { "확인" },
-                            false,
-                            cx,
-                            move |this, _, cx| {
-                                this.dispatch_office_intent(
-                                    AppIntent::ToggleOfficeSubtask {
-                                        task_id: tid_btn.clone(),
-                                        subtask_id: sid_btn.clone(),
-                                        done: next_done,
-                                    },
-                                    None,
-                                    cx,
-                                );
-                            },
-                        ))
-                        .child(self.office_icon_btn(
-                            compact,
-                            format!("office-subtask-del-{}", sub.id),
-                            LucideIcon::Trash2,
-                            "삭제",
-                            true,
-                            cx,
-                            move |this, _, cx| {
-                                this.dispatch_office_intent(
-                                    AppIntent::DeleteOfficeSubtask {
-                                        task_id: tid_del.clone(),
-                                        subtask_id: sid_del.clone(),
-                                    },
-                                    Some("하위 작업을 삭제했습니다"),
-                                    cx,
-                                );
-                            },
-                        ))
-                    })
             })))
             .when(can_manage, |col| {
                 if is_adding_subtask {
