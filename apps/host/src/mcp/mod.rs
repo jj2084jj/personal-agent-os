@@ -46,7 +46,7 @@ fn tools(block_always_ask: bool, has_skills: bool) -> Value {
           "inputSchema": s(json!({ "target": { "type": "string" }, "text": { "type": "string" } }), &["target", "text"]) },
         { "name": "browser_press", "description": "Press a key or chord (Enter, Tab, ControlOrMeta+A). Returns a new snapshot.",
           "inputSchema": s(json!({ "key": { "type": "string" } }), &["key"]) },
-        { "name": "browser_screenshot", "description": "Save a PNG of the page into the workspace and return its path.",
+        { "name": "browser_screenshot", "description": "Save a PNG of the page into the workspace ONLY when visual layout, image, or canvas verification is strictly necessary (high token/disk cost). ALWAYS prefer browser_snapshot (DOM/accessibility tree) for reading text, checking state, finding buttons/inputs, and verifying edits.",
           "inputSchema": s(json!({}), &[]) },
         { "name": "browser_upload_file", "description": "Upload one or more local workspace/media files into a web page's <input type=file> or button-triggered file chooser (e.g., Naver Blog '사진' button) without opening a native OS dialog. Pass target (snapshot ref like @12 or CSS selector) and path (string) or paths (string array). Returns an updated page snapshot.",
           "inputSchema": s(json!({

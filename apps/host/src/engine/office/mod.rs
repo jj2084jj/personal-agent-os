@@ -139,7 +139,8 @@ impl Engine {
             let collect_prompt = format!(
                 "[작업: {title} — 1/3 자료·현황 수집]\n{prompt}\n\n\
                  필요 시 `mcp__pao__skill_load`로 `browser-operator` 스킬을 로드한 뒤, \
-                 열린 브라우저 에디터·사진·메모·체험단/캠페인 가이드·장소 정보를 `mcp__pao__browser_snapshot`·`mcp__pao__browser_screenshot` 등으로 확인하세요. \
+                 열린 브라우저 에디터·사진·메모·체험단/캠페인 가이드·장소 정보를 우선 `mcp__pao__browser_snapshot`(DOM/접근성 트리)으로 코드 분석하세요. \
+                 `mcp__pao__browser_screenshot`은 이미지/레이아웃 시각 검증이 꼭 필요한 경우에만 최소한으로 사용하세요. \
                  확인된 사실, 필수 가이드 조건, 이미지 목록과 배치 힌트만 근거와 함께 간결하게 요약 보고하세요. \
                  확인되지 않은 정보는 추측하지 말고 누락 사항을 명시하세요."
             );

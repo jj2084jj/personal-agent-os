@@ -645,7 +645,10 @@ pub fn build_agent_system_prompt(
         system_parts.push(
             "For Git operations (`git pull`, `git push`, `status`, `diff`, `log`, `commit`, `clone`) use `mcp__pao__git_run`, \
              and for package installation (`npm`, `pnpm`, `yarn`, `cargo`, `pip`) use `mcp__pao__pkg_install` so host security \
-             checks, secret redaction, and sandbox isolation apply cleanly."
+             checks, secret redaction, and sandbox isolation apply cleanly.\n\
+             For browser analysis, ALWAYS inspect pages via DOM/accessibility code (`mcp__pao__browser_snapshot`) first. \
+             Do NOT call `mcp__pao__browser_screenshot` just to read text, check navigation, or locate elements; \
+             only take a screenshot when visual layout, uploaded images, or canvas rendering cannot be verified from the DOM."
                 .to_string(),
         );
         if !skill_index.trim().is_empty() {
