@@ -184,6 +184,7 @@ fn build_args(spec: &StartSpec, mcp_plugin_dir: Option<&Path>, extra_mcp_names: 
     }
     if let Some(m) = &spec.model
         && !m.trim().is_empty()
+        && !pao_protocol::is_auto_model(m)
     {
         args.push("--model".into());
         args.push(normalize_agy_model(m).to_string());

@@ -161,7 +161,10 @@ pub(crate) fn build_exec_args(
             args.extend(["-c".into(), format!(r#"sandbox_mode="{sandbox_mode}""#), "resume".into(), "--json".into()])
         }
     }
-    if let Some(m) = model {
+    if let Some(m) = model
+        && !m.trim().is_empty()
+        && !pao_protocol::is_auto_model(m)
+    {
         args.push("--model".into());
         args.push(m.into());
     }

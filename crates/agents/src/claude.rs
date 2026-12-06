@@ -73,7 +73,10 @@ pub(crate) fn spawn(
     if let Some(p) = &spec.append_system_prompt {
         cmd.args(["--append-system-prompt", p]);
     }
-    if let Some(m) = &spec.model {
+    if let Some(m) = &spec.model
+        && !m.trim().is_empty()
+        && !pao_protocol::is_auto_model(m)
+    {
         cmd.args(["--model", m]);
     }
     if let Some(r) = &spec.resume_token {
