@@ -35,6 +35,7 @@ impl Engine {
         &mut self,
         mut schedule: OfficeScheduleWire,
         extra_prompt: Option<String>,
+        target_session_id: Option<SessionId>,
         scope: OwnershipScope,
     ) -> Res {
         if let Some(extra) = extra_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -43,38 +44,50 @@ impl Engine {
             first.prompt = format!("{}\n\n[사용자 추가 지시사항]\n{extra}", first.prompt);
         }
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
-        let workspace = match self.resolve_schedule_workspace(&schedule.id) {
-            Ok(ws) => ws,
-            Err(outcome) => {
-                let _ = self.store.mark_office_schedule_ran(&schedule.id, now_utc(), "failed", None);
-                let _ = self.store.append_office_feed(
-                    &schedule.room_id,
-                    "",
-                    "employee",
-                    &format!("직원 작업 워크스페이스 준비 실패: {}", schedule.name),
-                    "warn",
-                );
-                let _ = self.emit_office_state();
-                return Err(outcome);
-            }
-        };
 
-        let agent = self.select_employee_agent();
-        let emp_sid = Uuid::now_v7();
-        self.record_owner(emp_sid, scope);
-        self.emit(
-            emp_sid,
-            None,
-            EventBody::SessionCreated {
-                agent,
-                model: None,
-                workspace,
-                parent_session_id: None,
-                hidden_from_sidebar: false,
-                office_room_id: Some(schedule.room_id.clone()),
-            },
-        )
-        .map_err(db)?;
+        // Reuse the user's current chat session when provided and eligible, so the user can
+        // keep chatting in the same conversation instead of spawning a separate session.
+        let reuse_sid = target_session_id.filter(|&sid| {
+            self.sessions.get(&sid).is_some_and(|s| !s.closed && s.current_task.is_none())
+                && self.has_access(&scope, sid)
+                && !self.employee_runs.contains_key(&sid)
+        });
+        let emp_sid = if let Some(sid) = reuse_sid {
+            sid
+        } else {
+            let workspace = match self.resolve_schedule_workspace(&schedule.id) {
+                Ok(ws) => ws,
+                Err(outcome) => {
+                    let _ = self.store.mark_office_schedule_ran(&schedule.id, now_utc(), "failed", None);
+                    let _ = self.store.append_office_feed(
+                        &schedule.room_id,
+                        "",
+                        "employee",
+                        &format!("직원 작업 워크스페이스 준비 실패: {}", schedule.name),
+                        "warn",
+                    );
+                    let _ = self.emit_office_state();
+                    return Err(outcome);
+                }
+            };
+            let agent = self.select_employee_agent();
+            let sid = Uuid::now_v7();
+            self.record_owner(sid, scope);
+            self.emit(
+                sid,
+                None,
+                EventBody::SessionCreated {
+                    agent,
+                    model: None,
+                    workspace,
+                    parent_session_id: None,
+                    hidden_from_sidebar: false,
+                    office_room_id: Some(schedule.room_id.clone()),
+                },
+            )
+            .map_err(db)?;
+            sid
+        };
 
         let total = schedule.subtasks.len();
         let office_task = self
@@ -190,11 +203,12 @@ impl Engine {
         text: String,
     ) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
-        let Some((schedule_id, employee_name, room_id, office_task_id, step_idx, total, step_title)) =
+        let Some((schedule_id, employee_name, room_id, office_task_id, step_idx, total, step_title, step_prompt)) =
             self.employee_runs.get_mut(&session_id).map(|run| {
                 run.awaiting_user_input = false;
                 let step_title =
                     run.steps.get(run.current_step).map(|s| s.title.clone()).unwrap_or_else(|| "단계 실행".into());
+                let step_prompt = run.steps.get(run.current_step).map(|s| s.prompt.clone()).unwrap_or_default();
                 (
                     run.schedule_id.clone(),
                     run.employee_name.clone(),
@@ -203,6 +217,7 @@ impl Engine {
                     run.current_step,
                     run.steps.len(),
                     step_title,
+                    step_prompt,
                 )
             })
         else {
@@ -218,8 +233,9 @@ impl Engine {
         let _ = self.emit_office_state();
         self.emit(session_id, Some(task_id), EventBody::TaskCreated { text: text.clone() }).map_err(db)?;
         let prompt = format!(
-            "[소유자 답변 — {employee_name} {}/{total}: {step_title}]\n{text}\n\n\
-             위 답변을 반영해 이번 단계({step_title})를 마저 완료하거나, 추가 확인이 여전히 필요하면 마지막 줄에 `[PAO_NEED_USER_INPUT]`을 남겨 주세요.",
+            "[소유자 수정·추가 지시 — {employee_name} {}/{total}: {step_title}]\n{text}\n\n\
+             [현재 단계 기본 지침]\n{step_prompt}\n\n\
+             위 사용자의 업데이트된 지시를 우선 반영해 이번 단계({step_title})를 마저 완료하거나, 추가 확인이 여전히 필요하면 마지막 줄에 `[PAO_NEED_USER_INPUT]`을 남겨 주세요.",
             step_idx + 1,
         );
         self.dispatch_existing_task_turn(session_id, task_id, prompt, None, false)
@@ -392,6 +408,58 @@ impl Engine {
                 room_id: Some(room_id),
             },
         )
+    }
+
+    /// Pauses an active employee run when the user clicks Stop ("중지"), keeping `EmployeeRun`
+    /// alive in `awaiting_user_input` state so the user's next message resumes from the paused step.
+    pub(in crate::engine) fn pause_employee_run_on_session(
+        &mut self,
+        session_id: SessionId,
+        reason: &str,
+    ) -> pao_store::Result<()> {
+        let Some((emp_name, schedule_id, room_id, office_task_id, step_num, total, step_title)) =
+            self.employee_runs.get_mut(&session_id).map(|run| {
+                run.awaiting_user_input = true;
+                let title =
+                    run.steps.get(run.current_step).map(|s| s.title.clone()).unwrap_or_else(|| "현재 단계".into());
+                (
+                    run.employee_name.clone(),
+                    run.schedule_id.clone(),
+                    run.room_id.clone(),
+                    run.office_task_id.clone(),
+                    run.current_step + 1,
+                    run.steps.len().max(1),
+                    title,
+                )
+            })
+        else {
+            return Ok(());
+        };
+        let _ = self.store.update_office_task_status(&office_task_id, OfficeTaskStatus::OnHold, Some(reason));
+        let _ = self.store.mark_office_schedule_ran(&schedule_id, now_utc(), "paused", Some(&office_task_id));
+        self.set_office_room_bubble(
+            &room_id,
+            OfficeRoomStatus::AwaitingReview,
+            format!("{emp_name}: 일시 중지 (새 지시 대기)"),
+        );
+        let _ = self.store.append_office_feed(
+            &room_id,
+            "",
+            &emp_name,
+            &format!("{emp_name} 일시 중지 ({step_num}/{total}: {step_title}) — 사용자 추가 지시 대기 중"),
+            "info",
+        );
+        let _ = self.emit_office_state();
+        self.emit(
+            session_id,
+            None,
+            EventBody::AgentMessage {
+                text: format!(
+                    "작업을 일시 중지했습니다. 수정하거나 반영할 내용을 입력해 주시면 현재 단계({step_num}/{total}: {step_title})부터 업데이트된 지시에 맞춰 이어서 진행합니다."
+                ),
+            },
+        )?;
+        Ok(())
     }
 
     pub(in crate::engine) fn cleanup_employee_run_on_session(

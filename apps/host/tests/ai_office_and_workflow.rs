@@ -658,8 +658,9 @@ async fn orch14_registered_schedule_runs_and_waits_for_review_with_zero_idle_llm
 
     // 3. Triggering the schedule (`RunOfficeScheduleNow`) runs the workflow, prepares a task in
     //    `AwaitingReview` (NEVER auto-publishing), and emits `OfficeStateUpdated`.
-    let run_out =
-        owner.cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone(), extra_prompt: None }).await;
+    let run_out = owner
+        .cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone(), extra_prompt: None, session_id: None })
+        .await;
     assert!(matches!(run_out, Outcome::Ok { .. }), "RunOfficeScheduleNow must succeed for Owner: {run_out:?}");
 
     let mut saw_office_update_awaiting_review = false;
@@ -888,7 +889,7 @@ async fn ux07_owner_can_manage_office_rooms_subtasks_and_feed_while_guest_is_blo
             favorite: None,
         },
         Command::DeleteOfficeSchedule { schedule_id: "sched-any".into() },
-        Command::RunOfficeScheduleNow { schedule_id: "sched-any".into(), extra_prompt: None },
+        Command::RunOfficeScheduleNow { schedule_id: "sched-any".into(), extra_prompt: None, session_id: None },
         Command::AddOfficeSubtask {
             task_id: task_id.clone(),
             title: "게스트 하위작업".into(),
@@ -1466,7 +1467,7 @@ async fn owner_grants_read_only_office_access_allows_read_and_events_but_denies_
             favorite: None,
         },
         Command::DeleteOfficeSchedule { schedule_id: "sched-any".into() },
-        Command::RunOfficeScheduleNow { schedule_id: "sched-any".into(), extra_prompt: None },
+        Command::RunOfficeScheduleNow { schedule_id: "sched-any".into(), extra_prompt: None, session_id: None },
     ];
     for cmd in denied_cmds {
         let out = dev_a.cmd(cmd.clone()).await;
@@ -1651,8 +1652,13 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
         "Manage device editing SaveOfficeSchedule must succeed: {edit_sched:?}"
     );
 
-    let run_sched =
-        dev_a.cmd(Command::RunOfficeScheduleNow { schedule_id: "mobile-sched-1".into(), extra_prompt: None }).await;
+    let run_sched = dev_a
+        .cmd(Command::RunOfficeScheduleNow {
+            schedule_id: "mobile-sched-1".into(),
+            extra_prompt: None,
+            session_id: None,
+        })
+        .await;
     assert!(
         !matches!(run_sched, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
         "Manage device must be authorized to run schedule: {run_sched:?}"
@@ -1754,8 +1760,13 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
         matches!(revoked_cmd, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
         "immediately after revocation to Off, SaveOfficeRoom must return Unauthorized without disconnect: {revoked_cmd:?}"
     );
-    let revoked_run_sched =
-        dev_a.cmd(Command::RunOfficeScheduleNow { schedule_id: "owner-sched-1".into(), extra_prompt: None }).await;
+    let revoked_run_sched = dev_a
+        .cmd(Command::RunOfficeScheduleNow {
+            schedule_id: "owner-sched-1".into(),
+            extra_prompt: None,
+            session_id: None,
+        })
+        .await;
     assert!(
         matches!(revoked_run_sched, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
         "immediately after revocation to Off, RunOfficeScheduleNow must return Unauthorized without disconnect: {revoked_run_sched:?}"
@@ -1871,12 +1882,16 @@ done
 
     // 3. Running the schedule starts a workflow with StepSpec.role_id == Some("channel-editor"),
     //    and a concurrent RunOfficeScheduleNow while still running is rejected (`F-01`).
-    let run1 = owner.cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone(), extra_prompt: None }).await;
+    let run1 = owner
+        .cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone(), extra_prompt: None, session_id: None })
+        .await;
     let Outcome::Ok { session_id: Some(wf_id), .. } = run1 else {
         panic!("first RunOfficeScheduleNow must succeed, got {run1:?}");
     };
 
-    let run2 = owner.cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone(), extra_prompt: None }).await;
+    let run2 = owner
+        .cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone(), extra_prompt: None, session_id: None })
+        .await;
     assert!(
         matches!(run2, Outcome::Err { code: ErrorCode::InvalidState, .. }),
         "concurrent RunOfficeScheduleNow while already running must be rejected (F-01): {run2:?}"
@@ -2456,8 +2471,9 @@ done
         .await;
     assert!(matches!(save_out, Outcome::Ok { .. }));
 
-    let Outcome::Ok { session_id: Some(emp_sid), .. } =
-        owner.cmd(Command::RunOfficeScheduleNow { schedule_id: "emp-seq".into(), extra_prompt: None }).await
+    let Outcome::Ok { session_id: Some(emp_sid), .. } = owner
+        .cmd(Command::RunOfficeScheduleNow { schedule_id: "emp-seq".into(), extra_prompt: None, session_id: None })
+        .await
     else {
         panic!("running employee schedule must return dedicated session_id");
     };

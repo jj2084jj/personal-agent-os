@@ -524,7 +524,7 @@ impl Engine {
                 self.emit_office_state().map_err(office_store_err)?;
                 Ok(Outcome::Ok { session_id: None, task_id: None })
             }
-            Command::RunOfficeScheduleNow { schedule_id, extra_prompt } => {
+            Command::RunOfficeScheduleNow { schedule_id, extra_prompt, session_id } => {
                 let Some(sched) = self.store.get_office_schedule(&schedule_id).map_err(office_store_err)? else {
                     return Err(err(ErrorCode::NotFound, format!("office schedule not found: {schedule_id}")));
                 };
@@ -551,7 +551,7 @@ impl Engine {
                     None => format!("직원/정기 작업 즉시 실행: {}", sched.name),
                 };
                 let _ = self.store.append_office_feed(&sched.room_id, "", actor, &feed_msg, "info");
-                self.trigger_office_schedule(sched, cleaned_extra, scope.clone())
+                self.trigger_office_schedule(sched, cleaned_extra, session_id, scope.clone())
             }
             cmd @ (Command::ProposeEmployeeImprovement { .. }
             | Command::ApplyEmployeeImprovement { .. }
@@ -575,7 +575,7 @@ impl Engine {
             if self.is_schedule_running(&sched.id) {
                 continue;
             }
-            if let Err(outcome) = self.trigger_office_schedule(sched.clone(), None, OwnershipScope::Owner) {
+            if let Err(outcome) = self.trigger_office_schedule(sched.clone(), None, None, OwnershipScope::Owner) {
                 tracing::warn!(schedule_id = %sched.id, ?outcome, "due office schedule failed to launch");
             }
         }
@@ -586,11 +586,12 @@ impl Engine {
         &mut self,
         schedule: OfficeScheduleWire,
         extra_prompt: Option<String>,
+        target_session_id: Option<SessionId>,
         scope: OwnershipScope,
     ) -> Res {
         self.ensure_office_rooms_seeded().map_err(office_store_err)?;
         if !schedule.subtasks.is_empty() {
-            return self.trigger_employee_subtask_run(schedule, extra_prompt, scope);
+            return self.trigger_employee_subtask_run(schedule, extra_prompt, target_session_id, scope);
         }
         let workspace = match self.resolve_schedule_workspace(&schedule.id) {
             Ok(ws) => ws,

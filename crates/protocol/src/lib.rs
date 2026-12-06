@@ -830,6 +830,8 @@ pub enum Command {
         schedule_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         extra_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
     },
     ProposeEmployeeImprovement {
         schedule_id: String,

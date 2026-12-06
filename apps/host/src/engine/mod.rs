@@ -1614,7 +1614,7 @@ impl Engine {
             }
         }
         self.abandon_pending(task_id)?;
-        let _ = self.cleanup_employee_run_on_session(session_id, "작업이 취소되었습니다.");
+        let _ = self.pause_employee_run_on_session(session_id, "사용자가 작업을 일시 중지했습니다.");
         self.set_state(task_id, TaskState::Cancelled)
     }
 

@@ -2364,9 +2364,11 @@ impl ChatApp {
             self.show_favorites_tray = false;
             self.open_select = None;
             let extra = (!text.trim().is_empty()).then(|| text.trim().to_string());
-            if let Err(err) =
-                self.facade.dispatch(AppIntent::RunOfficeScheduleWithPrompt { schedule_id, extra_prompt: extra })
-            {
+            if let Err(err) = self.facade.dispatch(AppIntent::RunOfficeScheduleWithPrompt {
+                schedule_id,
+                extra_prompt: extra,
+                session_id: self.facade.selected_session(),
+            }) {
                 self.show_toast(localize_error_message(&err.to_string()), cx);
             } else {
                 self.show_toast(format!("'{emp_name}' 직원이 작업을 시작했습니다"), cx);
@@ -5878,6 +5880,7 @@ impl ChatApp {
                                                         this.facade.dispatch(AppIntent::RunOfficeScheduleWithPrompt {
                                                             schedule_id: run_id.clone(),
                                                             extra_prompt: None,
+                                                            session_id: this.facade.selected_session(),
                                                         })
                                                     {
                                                         this.show_toast(localize_error_message(&err.to_string()), cx);

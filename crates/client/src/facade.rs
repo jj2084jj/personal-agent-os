@@ -809,10 +809,12 @@ pub enum AppIntent {
     RunOfficeScheduleNow {
         schedule_id: String,
     },
-    /// Owner only: runs an AI Office employee with an optional additional user prompt.
+    /// Owner only: runs an AI Office employee with an optional additional user prompt
+    /// inside `session_id` (or creates a dedicated session when `None`).
     RunOfficeScheduleWithPrompt {
         schedule_id: String,
         extra_prompt: Option<String>,
+        session_id: Option<SessionId>,
     },
     /// Generates an evaluation-backed procedure improvement proposal for an AI Employee.
     ProposeEmployeeImprovement {
@@ -2144,12 +2146,13 @@ impl<T: CommandTransport> AppFacade<T> {
             }
             AppIntent::RunOfficeScheduleNow { schedule_id } => {
                 self.require_office_manage()?;
-                let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id, extra_prompt: None })?;
+                let id =
+                    self.send_cmd(Command::RunOfficeScheduleNow { schedule_id, extra_prompt: None, session_id: None })?;
                 Ok(DispatchAck::CommandSent(id))
             }
-            AppIntent::RunOfficeScheduleWithPrompt { schedule_id, extra_prompt } => {
+            AppIntent::RunOfficeScheduleWithPrompt { schedule_id, extra_prompt, session_id } => {
                 self.require_office_manage()?;
-                let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id, extra_prompt })?;
+                let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id, extra_prompt, session_id })?;
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::ProposeEmployeeImprovement { schedule_id } => {
