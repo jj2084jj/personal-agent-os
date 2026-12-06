@@ -1,22 +1,20 @@
 <p align="center">
-  <img src="docs/screenshots/logo.svg" alt="Personal Agent OS" width="96" />
+  <img src="docs/screenshots/logo.svg" alt="Personal Agent OS" width="88" />
 </p>
 
 <h1 align="center">Personal Agent OS (PAO)</h1>
 
 <p align="center">
-  <strong>Control Claude Code on your Mac from Desktop &amp; iPhone — with event-sourced state, mandatory approvals, OS sandboxing, and Noise IK E2E encryption.</strong>
+  <strong>Control Claude Code, Antigravity (<code>agy</code>), and Codex CLI on your Mac from Desktop &amp; iPhone — with event-sourced state, OS sandboxing, Noise IK E2E encryption, AI Office, and guarded browser automation.</strong>
 </p>
 
 <p align="center">
   <a href="#screenshots">screenshots</a> ·
-  <a href="#system-architecture">architecture</a> ·
-  <a href="#core-execution-flows">flows</a> ·
+  <a href="#architecture">architecture</a> ·
+  <a href="#security--policy-model">security</a> ·
   <a href="#project-structure">structure</a> ·
-  <a href="#prerequisites--installation">install</a> ·
-  <a href="#running-the-system">quick start</a> ·
-  <a href="#security-model">security</a> ·
-  <a href="#design-documentation">docs</a>
+  <a href="#quick-start">quick start</a> ·
+  <a href="#testing--documentation">docs</a>
 </p>
 
 <p align="center">
@@ -31,53 +29,16 @@
 ---
 
 <p align="center">
-  <img src="docs/screenshots/desktop-chat-approval.png" alt="Personal Agent OS Desktop UI with Live High-Risk Approval Card" width="74%" />
-  <img src="docs/screenshots/mobile-chat.png" alt="Personal Agent OS Mobile Responsive UI" width="24%" />
+  <img src="docs/screenshots/desktop-chat-approval.png" alt="Personal Agent OS Desktop UI with Live High-Risk Approval Gate" width="74%" />
+  <img src="docs/screenshots/mobile-chat.png" alt="Personal Agent OS Mobile Responsive UI with Live Approval Card" width="24%" />
 </p>
 
-**the security-first Rust runtime your Claude Code lives on.**
-
-- **every tool call goes through you** — Claude Code runs with `--setting-sources "" --strict-mcp-config --permission-prompt-tool stdio` and explicit `permissions.ask` rules. every write, shell command, or login must pass the Host Policy Engine and a canonical SHA-256 `action_hash` approval. [approval flow →](#1-message-streaming--tool-approval)
-- **detach and switch networks freely** — the Mac Host owns all state in an append-only SQLite WAL event log (`~/.pao/events.db`). close the desktop app or move from Wi-Fi to cellular on iPhone; reconnecting replays missed events by `seq` and deduplicates offline commands by `cmd_id`. [state machine →](#3-task-lifecycle-state-machine)
-- **control from iPhone, zero plaintext on the relay** — remote devices pair via 5-minute one-time invites and communicate through `apps/relay` using `Noise_IK_25519_ChaChaPoly_BLAKE2s`. the relay only sees opaque frames, and stolen phones are blocked from owner-only actions. [remote pairing →](#2-end-to-end-encrypted-remote-pairing--relay)
-- **sandboxed even after approval** — approved Bash commands still execute inside macOS Seatbelt with workspace-confined writes and `denyRead` over `~/.ssh`, Keychain, `~/.aws`, `~/.gnupg`, `~/.claude`, and `~/.pao`. [security model →](#security-model)
-- **zero-exposure browser logins & native vault** — AI never writes JavaScript and never sees secrets. fixed `ego-browser` templates verify `location.origin` before injecting passwords decrypted from `vault.enc` (`XChaCha20-Poly1305`, key in macOS Keychain), with `handOff`/`resume` for 2FA and CAPTCHAs. [browser & vault →](#5-zero-exposure-browser-login--dag-workflows)
-- **multi-agent DAG workflows & locked skills** — run parallel steps in isolated `git worktree` branches with budget caps and timeouts, and constrain agent tool surfaces with SHA-256-locked `skill.toml` policies. [project structure →](#project-structure)
-- **native Rust + GPUI, no Electron** — one shared GPUI interface powers both macOS Desktop and iOS, backed by a UI-independent Tokio sync engine (`crates/client`). [quick start →](#running-the-system)
-
----
-
-## Table of Contents
-
-- [Core Design Principles](#core-design-principles)
-- [Screenshots](#screenshots)
-- [System Architecture](#system-architecture)
-- [Core Execution Flows](#core-execution-flows)
-  - [1. Message Streaming & Tool Approval](#1-message-streaming--tool-approval)
-  - [2. End-to-End Encrypted Remote Pairing & Relay](#2-end-to-end-encrypted-remote-pairing--relay)
-  - [3. Task Lifecycle State Machine](#3-task-lifecycle-state-machine)
-  - [4. Policy Evaluation Pipeline](#4-policy-evaluation-pipeline)
-  - [5. Zero-Exposure Browser Login & DAG Workflows](#5-zero-exposure-browser-login--dag-workflows)
-- [Project Structure](#project-structure)
-- [Prerequisites & Installation](#prerequisites--installation)
-- [Running the System](#running-the-system)
-  - [Local Mode (Mac Host + Desktop UI)](#local-mode-mac-host--desktop-ui)
-  - [Remote Access via E2E Relay](#remote-access-via-e2e-relay)
-  - [iPhone / iOS App](#iphone--ios-app)
-  - [CLI Reference (Accounts, Skills, Stats, Pairing)](#cli-reference-accounts-skills-stats-pairing)
-- [Environment Variables](#environment-variables)
-- [Security Model](#security-model)
-- [Testing & Verification](#testing--verification)
-- [Design Documentation](#design-documentation)
-
----
-
-## Core Design Principles
-
-1. **The Host is the single source of truth.** All task states, approvals, sessions, and workflows live in the Mac Host daemon's append-only SQLite event log (`~/.pao/events.db`). Desktop and iOS clients are reactive views synced via monotonic `seq` cursors.
-2. **AI output is untrusted input.** Tool calls, multi-step workflow DAGs, browser actions, and web page contents are treated as untrusted proposals and validated by the Host Policy Engine.
-3. **Task lifecycle is decoupled from client connectivity.** If your Mac client closes or your iPhone switches between Wi-Fi and cellular, tasks keep running or pause at `WaitingForApproval`. Reconnecting replays missed events without gaps or duplicates.
-4. **Fail closed when uncertain.** Approval timeouts (default 10 min), Host crashes, or agent process exits never auto-retry external side effects; in-flight work transitions to `Expired` or `Interrupted` until explicitly resumed by the user.
+- **Multi-Runtime & `Auto` Routing (`ADR-028`, `ADR-029`):** Orchestrate Claude Code, Antigravity (`agy`), Codex CLI, and Direct API profiles under one Host daemon, with in-session switching, quota probing, and automatic external HTTP MCP injection (`~/.pao/mcp_servers.json`).
+- **Fail-Closed Policy & 1-Time `action_hash` Approval (`ORCH-20`, `D-030`):** Unconditionally blocks `PAO_HOME`, `~/.ssh`, Keychains, browser cookies, and shell/autostart tampering while enforcing SHA-256 `action_hash` confirmation for external publishing (`blog_publish`), `sudo`, `rm -rf`, destructive `git`, `brew`, and unsafe `pkg_install`.
+- **Offline-Resilient SQLite Host (`events.db` & `memory.db`):** The Mac Host owns all task state in append-only SQLite WAL logs. Close the Desktop UI or roam between Wi-Fi and cellular on iPhone; reconnects replay missed events by `seq` and deduplicate commands by `cmd_id`.
+- **Zero-Knowledge Noise IK Relay & Scoped Device Grants (`ADR-018`, `ADR-019`, `ORCH-15`, `ORCH-19`):** Remote clients pair via 5-minute single-use invites (`pao-host pair`), connect over `Noise_IK_25519_ChaChaPoly_BLAKE2s`, and receive ephemeral per-connection tokens gated by explicit `office_access` and opt-in `local_cli_control`.
+- **Guarded Browser Automation, Live View & File Uploads (`ADR-005`, `ADR-032`):** Fixed `ego-browser` templates handle navigation, origin-verified `browser_login` (`vault.enc`), workspace-confined `browser_upload_file` (`setInputFiles` / `filechooser` with zero OS dialogs), and 3–5 FPS view-only Browser Live View.
+- **AI Office, Employees & Native GPUI + Streaming Media Upload (`ADR-025`, `ADR-027`, `ADR-031`):** Manage room task boards, Cron AI employees, and isolated `git worktree` DAG workflows from one `AppFacade`-decoupled GPUI UI (macOS + iOS UIKit `UITextView` / `PHPickerViewController`) with 64 KiB streaming uploads authorized via `Query::MediaUploadGrant`.
 
 ---
 
@@ -86,192 +47,112 @@
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/desktop-chat-approval.png" alt="Chat & Live Tool Approval" /><br/>
-      <sub><b>Desktop Chat &amp; Live Approval Gate</b> — Markdown rendering, tool logs, Approval Inbox badge, and High-risk <code>Bash</code> approval controls</sub>
+      <img src="docs/screenshots/desktop-ai-office.png" alt="AI Office Rooms, Pinned Employees and Pending Review Banner" /><br/>
+      <sub><b>AI Office</b> — Room boards, pixel desk avatars, pinned Cron employees, and review alerts</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/screenshots/desktop-artifacts.png" alt="Workspace Artifact Viewer" /><br/>
-      <sub><b>Workspace-Confined Artifact Viewer</b> — Inspect files and browser screenshots generated inside the session workspace (symlink-checked)</sub>
+      <img src="docs/screenshots/desktop-browser-view-live.png" alt="Live View-Only Browser Stream" /><br/>
+      <sub><b>Browser Live View</b> — 3–5 FPS view-only stream without saving frames or sending them to LLMs</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/desktop-admin-workflows.png" alt="DAG Workflow Monitor" /><br/>
-      <sub><b>Admin: Multi-Agent DAG Workflows</b> — Real-time step status across isolated <code>git worktree</code> parallel tasks</sub>
+      <img src="docs/screenshots/desktop-artifacts.png" alt="Workspace-Confined Artifact Viewer" /><br/>
+      <sub><b>Workspace Artifacts</b> — Preview files and browser screenshots generated in the active session workspace</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/screenshots/desktop-admin-stats.png" alt="Host Telemetry & Cost Stats" /><br/>
-      <sub><b>Admin: Telemetry &amp; Audit Stats</b> — Task success rate, tool executions, human approvals, policy denials, and API cost</sub>
+      <img src="docs/screenshots/desktop-admin-stats.png" alt="Owner Console Telemetry and Cost Stats" /><br/>
+      <sub><b>Owner Console: Telemetry &amp; Stats</b> — Task success rate, tool runs, human approvals, denials, and cost</sub>
     </td>
   </tr>
 </table>
 
+<details>
+  <summary>More views: DAG Workflows Monitor &amp; Mobile Browser Live View</summary>
+  <br/>
+  <table>
+    <tr>
+      <td align="center" width="70%">
+        <img src="docs/screenshots/desktop-admin-workflows.png" alt="Multi-Agent DAG Workflows" /><br/>
+        <sub><b>Admin: DAG Workflows</b> — Real-time step status across isolated <code>git worktree</code> parallel tasks</sub>
+      </td>
+      <td align="center" width="30%">
+        <img src="docs/screenshots/mobile-browser-view-live.png" alt="Mobile Responsive Browser Live View" /><br/>
+        <sub><b>Mobile Live View</b> — Responsive view-only stream on iPhone</sub>
+      </td>
+    </tr>
+  </table>
+</details>
+
 ---
 
-## System Architecture
+## Architecture
 
-All state mutations are serialized through a single Tokio `mpsc` Engine Actor inside `apps/host`. Remote clients connect through an untrusted `apps/relay` server using `Noise_IK_25519_ChaChaPoly_BLAKE2s` end-to-end encryption; `bridge.rs` terminates Noise on the Host and forwards plaintext to the local WebSocket gateway under a restricted **Device** role.
+All state transitions run through a single Tokio `mpsc` Engine Actor in `apps/host`. Desktop and iPhone clients sync `AppFacade` projections (`crates/client`) over monotonic `seq` cursors and render shared GPUI views (`crates/ui` + `DesignTokens`). Remote traffic passes through an untrusted `apps/relay` over `Noise_IK_25519_ChaChaPoly_BLAKE2s`; `bridge.rs` terminates Noise on the Mac and mints ephemeral **Device** credentials for the local WebSocket gateway.
 
 ```mermaid
 flowchart LR
-    subgraph Clients["Clients (Shared GPUI + UI-Independent Sync)"]
+    subgraph Clients["Clients (Shared GPUI + AppFacade)"]
         Desktop["Mac Desktop (apps/desktop) — Owner Role"]
-        Mobile["iPhone App (apps/mobile) — Device Role + Keychain"]
+        Mobile["iPhone App (apps/mobile) — Device Role + UIKit & Keychain"]
     end
 
-    Relay["apps/relay — Opaque Ciphertext Relay (/host/room, /client/room)"]
+    Relay["apps/relay — Opaque Ciphertext Relay"]
 
     subgraph Host["apps/host (Mac Daemon — Trust Root)"]
-        GW["server.rs — Axum WS Gateway (Owner / Device Tokens)"]
-        Bridge["bridge.rs — Noise IK Decryption + 3s Revocation Check"]
-        Engine["engine.rs + workflow.rs — Single Actor (Policy, Approval, DAG)"]
-        Store[("crates/store — SQLite WAL (events + commands)")]
-        Vault[("crates/vault & skills — vault.enc (XChaCha20), Keychain, lockfile")]
+        GW["server.rs — WS Gateway (Owner / Ephemeral Device + MediaUploadGrant)"]
+        Bridge["bridge.rs — Noise IK + 3s Revocation Check"]
+        Engine["engine.rs + office.rs + workflow.rs — Single Actor"]
+        Store[("crates/store & memory — SQLite WAL")]
+        Vault[("crates/vault & skills — vault.enc (XChaCha20) + lockfile")]
     end
 
     subgraph Untrusted["Untrusted Execution Boundary"]
-        Claude["Claude Code CLI — stream-json (stdio) + macOS Seatbelt"]
-        MCP["pao-host mcp — Fixed JS Templates, ego-browser, Credential Broker"]
+        Runtimes["Claude Code / agy / Codex CLI — Stream I/O + Seatbelt"]
+        MCP["pao-host mcp — ego-browser, git_run, pkg_install"]
+        ExtMCP["External HTTP MCPs (~/.pao/mcp_servers.json, e.g. Clipflow)"]
     end
 
     Desktop <-->|"Direct WS + Owner Token"| GW
-    Mobile <-->|"Noise IK Ciphertext"| Relay
-    Relay <-->|"Noise IK Ciphertext"| Bridge
-    Bridge <-->|"Local WS + Device Token"| GW
-    GW <-->|"Command / Subscribe / Query"| Engine
+    Mobile <-->|"Noise IK"| Relay
+    Relay <-->|"Noise IK"| Bridge
+    Bridge <-->|"Local WS + Ephemeral Device Token"| GW
+    GW <-->|"Command / Query / Events"| Engine
     Engine <--> Store
     Engine <--> Vault
-    Engine <-->|"stdio JSON (can_use_tool)"| Claude
-    Claude <-->|"MCP JSON-RPC (stdio)"| MCP
-    MCP -.->|"Origin-checked secrets & skills"| Vault
+    Engine <-->|"control_request / stream-json"| Runtimes
+    Runtimes <-->|"MCP (stdio)"| MCP
+    Runtimes -.->|"Scoped Bearer"| ExtMCP
+    Mobile -.->|"64 KiB Stream (Ephemeral MediaImport Grant)"| ExtMCP
+    MCP -.->|"Origin-checked secrets & locked skills"| Vault
 ```
 
-**Dependency direction (enforced across the workspace):**
+**Workspace dependency direction:**
 
 ```text
-apps/*  ──►  (agents, browser, vault, store, skills, e2e, client, ui)  ──►  crates/core  ──►  crates/protocol
+apps/*  ──►  (agents, browser, vault, store, memory, skills, e2e, client, ui)  ──►  crates/core  ──►  crates/protocol
 ```
 
 ---
 
-## Core Execution Flows
+## Security & Policy Model
 
-### 1. Message Streaming & Tool Approval
-
-Claude Code runs with `--setting-sources "" --strict-mcp-config --permission-prompt-tool stdio` and explicit `permissions.ask` rules so **every** tool invocation passes through the Host Engine.
-
-```mermaid
-sequenceDiagram
-    actor User
-    participant Client as Desktop / iPhone (crates/client)
-    participant Host as Host Engine (apps/host)
-    participant DB as SQLite Event Store
-    participant Claude as Claude Code CLI (Seatbelt)
-
-    User->>Client: Send message
-    Client->>Host: Command::SendMessage (cmd_id)
-    Host->>DB: Check commands table (idempotency) & append TaskCreated
-    Host->>Claude: stdin user JSON (spawns / --resume if needed)
-    Claude-->>Host: stream_event (text_delta)
-    Host-->>Client: HostMsg::Delta (live stream, not persisted)
-
-    Claude->>Host: control_request (can_use_tool: Bash)
-    Host->>Host: pao_core::evaluate() -> Decision::Ask(Risk::High)
-    Host->>Host: action_hash = SHA256(canonical JSON)
-    Host->>DB: Append ApprovalRequested + WaitingForApproval
-    Host-->>Client: Broadcast ApprovalRequested
-
-    User->>Client: Click Approve / Approve for Session / Reject
-    Client->>Host: Command::RespondApproval (approval_id, action_hash)
-    Host->>Host: verify_approval() (hash match, TTL, single-use)
-    Host->>DB: Append ApprovalResolved + Running
-    Host->>Claude: control_response (allow / deny)
-    Claude-->>Host: tool_result + usage + TurnEnded
-    Host->>DB: Append ToolFinished + Usage + Completed
-    Host-->>Client: Broadcast Events
-```
-
-### 2. End-to-End Encrypted Remote Pairing & Relay
-
-```mermaid
-sequenceDiagram
-    participant Mac as Mac Desktop (Owner)
-    participant Host as Host Daemon + bridge.rs
-    participant Relay as apps/relay (Untrusted)
-    participant Phone as iPhone App (Device)
-
-    Host->>Relay: Connect /host/{room} (room = host_pubkey[..16])
-    Mac->>Host: Query::CreateInvite (Owner token required)
-    Host-->>Mac: Invite JSON { relay, room, host_public, 5-min one-time code }
-    Mac-->>Phone: Copy / QR Invite (Universal Clipboard)
-
-    Phone->>Phone: Generate & save Noise keypair in iOS Keychain
-    Phone->>Relay: Connect /client/{room}
-    Phone->>Relay: Noise IK Msg 1 (encrypted DeviceHello + pair_code)
-    Relay->>Host: Forward opaque binary frame [DATA | conn_id]
-    Host->>Host: host_accept() -> verify one-time code & register device key
-    Host->>Relay: Noise IK Msg 2 ("ok")
-    Relay->>Phone: Forward opaque reply -> Channel established
-
-    Phone->>Host: Encrypted ClientMsg::Hello (resume_from: last_seq)
-    Host->>Host: bridge.rs injects in-memory Device token -> local WS Gateway
-    Host-->>Phone: Encrypted Welcome + Event backlog + Live stream
-```
-
-### 3. Task Lifecycle State Machine
-
-Invalid state transitions are rejected by `crates/core::can_transition` before any event is written.
-
-```mermaid
-stateDiagram-v2
-    [*] --> Queued
-    Queued --> Planning
-    Queued --> Running
-    Planning --> Running
-
-    Running --> WaitingForApproval: Tool requires approval
-    WaitingForApproval --> Running: Approved / Denied / Expired
-    Running --> WaitingForInput
-    WaitingForInput --> Running
-    Running --> Paused
-    Paused --> Running
-    Running --> Retrying
-    Retrying --> Running
-
-    Running --> Completed
-    Running --> Failed
-    Running --> Cancelled
-    WaitingForApproval --> Cancelled
-
-    Running --> Interrupted: Host restart / Agent exit
-    WaitingForApproval --> Interrupted: Host restart (Approval Abandoned)
-    Interrupted --> Recovering
-    Recovering --> Running
-    Interrupted --> Cancelled: User starts next turn (--resume)
-
-    Completed --> [*]
-    Failed --> [*]
-    Cancelled --> [*]
-```
-
-### 4. Policy Evaluation Pipeline
-
-Every tool call goes through `crates/core::evaluate` in strict top-to-bottom priority order:
+Every tool invocation passes through `crates/core::evaluate` top-to-bottom before execution ([`docs/SECURITY.md`](docs/SECURITY.md), [`docs/POLICY.md`](docs/POLICY.md)):
 
 | Priority | Rule | Result |
 |---|---|---|
-| **1** | Input references `PAO_HOME` (`~/.pao` DB, token, vault) | **Hard Deny** |
-| **2** | Input matches sensitive fragments (`~/.ssh`, `Library/Keychains`, `security find-/dump`, `~/.aws/credentials`, `~/.gnupg`, `~/.claude/.credentials`) | **Hard Deny** |
-| **3** | An active skill is loaded via `skill_load` and tool is outside its `allowed_tools` | **Deny** *(skills only narrow permissions)* |
-| **4** | Read-only Host MCP tools (`browser_snapshot`, `browser_accounts`, `skill_list`, `skill_load`) | **Auto Allow** |
-| **5** | `Read`, `Glob`, `Grep`, `LS` strictly inside the session workspace (no `..`) | **Auto Allow** |
-| **6** | Tool previously approved for session (except `ALWAYS_ASK`: `browser_login`) | **Allow** |
-| **7** | Everything else (`Bash`/`WebFetch`/`browser_login` = High, writes/browser = Medium, reads outside workspace = Low) | **Ask User** |
+| **1** | Input accesses `PAO_HOME` DBs, tokens, or vault outside the active `device-workspaces/<id>` | **Hard Deny** |
+| **2** | Input touches `~/.ssh`, `Library/Keychains`, `security find-/dump`, `~/.aws`, `~/.gnupg`, CLI auth files, browser cookie/profile stores, `.git-credentials`, or `.netrc` | **Hard Deny** |
+| **3** | Blocked capture shells (`pbpaste`, `screencapture`) or autostart/shell-rc writes (`~/.zshrc`, `LaunchAgents`, `~/.ssh/authorized_keys`) | **Hard Deny** |
+| **4** | Active `skill_load` policy or role ceiling omits the requested tool *(skills only narrow permissions)* | **Deny** |
+| **5** | `ALWAYS_ASK` (`mcp__pao__blog_publish`), indirect publish clicks, `sudo`, `rm -rf`, `pao-host`/`pao-relay` kill, destructive `git`, `brew`, or unsafe `pkg_install` | **Ask User (`Risk::High`, 1-Time `action_hash`)** |
+| **6** | Remaining in-policy operations (bounded by macOS Seatbelt, workspace roots, and MCP path jails) | **Auto Allow** |
 
-### 5. Zero-Exposure Browser Login & DAG Workflows
-
-- **Browser Automation (`crates/browser` + `crates/vault`):** The AI never writes JavaScript. It calls typed MCP tools (`browser_goto`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_login`, `browser_handoff`, `browser_resume`). Page snapshots are wrapped in `<untrusted_page_content>` to mitigate indirect prompt injection. For `browser_login`, the Host verifies `location.origin` against `allowed_origins` inside a fixed template, injects the secret decrypted from `vault.enc`, and scrubs the secret from all stdout/stderr. When the session closes, MCP `stdin` EOF automatically closes the session's `ego-browser` task space.
-- **Multi-Agent DAG Workflows (`apps/host/src/engine/workflow.rs`):** Users or AI proposals (`mcp__pao__workflow_run`) define up to 20 steps with `depends_on`, concurrency `1..=4`, `budget_usd`, and per-step `timeout_secs`. `crates/core::validate_workflow` checks for cycles via Kahn's algorithm. Steps with `isolate: true` run in parallel inside separate `git worktree` branches (`pao/<workflow>/<step>`), while shared-workspace steps are serialized via resource locking.
+- **Owner vs. Ephemeral Device Roles (`ORCH-15`, `ORCH-19`):** Local Desktop uses `~/.pao/token` (**Owner**); remote devices receive per-connection in-memory tokens gated by `office_access` (`Off`/`ReadOnly`/`Manage`) and opt-in `local_cli_control`.
+- **OS Sandboxing (`ADR-006`):** Claude Code shell commands and `pkg_install` run under macOS Seatbelt with workspace-only writes and `denyRead` over sensitive directories.
+- **Native Encrypted Vault (`ADR-020`):** `vault.enc` uses `"PAOV1" || 24B nonce || XChaCha20-Poly1305(JSON)` with the key held solely in macOS Keychain (`dev.pao.vault`).
+- **Workspace-Confined Uploads & Ephemeral Media Grants:** `mcp__pao__browser_upload_file` checks canonical paths inside the session workspace or `/tmp/clipflow-uploads` (max 20 files, 50 MiB). Mobile uploads fetch 15-minute `MediaImport`-only tokens via `Query::MediaUploadGrant` and stream in 64 KiB chunks.
+- **E2E Relay (`ADR-018`):** `Noise_IK_25519_ChaChaPoly_BLAKE2s` with monotonic nonces prevents the relay from reading, forging, or replaying frames.
 
 ---
 
@@ -279,225 +160,130 @@ Every tool call goes through `crates/core::evaluate` in strict top-to-bottom pri
 
 ```text
 personal-agent-os/
-├── Cargo.toml                 # Workspace manifest (Rust edition 2024)
+├── Cargo.toml                 # Rust edition 2024 workspace manifest
+├── deny.toml                  # cargo-deny license, advisory & source rules
+├── project.config.json        # Project metadata & external DESIGN.md config
+├── .agents/orchestration/     # Single-source registry.json synced with crates/core
 ├── crates/
 │   ├── protocol/              # Wire types (ClientMsg, HostMsg, Command, Query, Event) + v1 fixtures
-│   ├── core/                  # Pure domain logic (no IO): state machine, policy, SHA-256 hash, DAG validation
-│   ├── store/                 # Append-only SQLite WAL event log + command idempotency table
-│   ├── agents/                # Claude Code CLI adapter (stream-json + Seatbelt sandbox) & deterministic Mock
-│   ├── client/                # UI-independent sync client: reconnect backoff, resume_from, inflight queue, State::apply
-│   ├── browser/               # ego-browser fixed JS templates, URL allowlist, Origin check, handOff/resume
-│   ├── vault/                 # Account registry (accounts.json) + XChaCha20-Poly1305 vault.enc (Keychain key)
-│   ├── skills/                # Skill registry (skill.toml policy + SKILL.md), SHA-256 lockfile, progressive disclosure
-│   ├── e2e/                   # Noise_IK_25519_ChaChaPoly_BLAKE2s encryption, 60KB chunking, replay defense
-│   └── ui/                    # Shared GPUI UI for macOS Desktop & iOS (Chat, Artifacts, Admin 6 tabs, IME input)
+│   ├── core/                  # Pure domain logic: state machine, policy, action_hash, DAG, routing
+│   ├── store/ & memory/       # SQLite WAL stores: events.db, publish_intents, AI Office, memory.db
+│   ├── agents/                # Runtime adapters (Claude, agy, Codex, Direct API, Mock) + MCP injection
+│   ├── client/                # AppFacade / AppSnapshot / AppIntent, sync engine, 64 KiB media uploader
+│   ├── browser/               # Fixed ego-browser templates (UploadFiles, Login), SSRF/origin guards, Live JPEG
+│   ├── vault/ & skills/       # Encrypted vault.enc + Keychain, SHA-256 locked skill.toml & SKILL.md
+│   ├── e2e/                   # Noise IK handshake, 60 KiB chunking, replay protection
+│   └── ui/                    # Shared GPUI UI (DesignTokens, Chat, Browser View, AI Office, UIKit bridges)
 ├── apps/
-│   ├── host/                  # Host daemon: Single Engine Actor, Axum WS gateway, MCP server, Relay bridge, CLI
-│   ├── desktop/               # macOS GPUI client (Direct WS or PAO_INVITE Relay) + offscreen snapshot feature
-│   ├── mobile/                # iOS GPUI client (Keychain invite & device key storage)
-│   └── relay/                 # Zero-knowledge ciphertext WebSocket relay server
-├── ios/                       # Xcode project wrapper for signing and deploying apps/mobile to iPhone
-├── deploy/relay/              # Production Relay deployment bundle (systemd unit, Caddyfile, Dockerfile, install.sh)
-├── skills/                    # Built-in skill definitions compiled into crates/skills
-├── scripts/                   # CI gate (check.sh) & iOS build/deploy scripts (ios-sim.sh, ios-device.sh)
-└── docs/                      # Architecture, Protocol, Security, Decisions (ADRs), Feasibility, Roadmap, Screenshots
+│   ├── host/                  # Single Engine Actor daemon, Axum WS gateway, MCP server, Noise bridge, CLI
+│   ├── desktop/               # macOS GPUI client (+ offscreen snapshot feature)
+│   ├── mobile/                # iOS GPUI client (Keychain invite & Noise identity)
+│   └── relay/                 # Untrusted ciphertext WebSocket relay
+├── ios/ & deploy/relay/       # Xcode deployment wrapper & Linux Relay systemd/Caddy/Docker bundle
+├── skills/ & scripts/         # Built-in skills, CI gate (check.sh), KB gate (kb-gate.sh), iOS deploy scripts
+└── docs/                      # Architecture, PRD, Policy, UI_SPEC, ADRs (ADR-001~032), decisions.tsv
 ```
 
 ---
 
-## Prerequisites & Installation
+## Quick Start
 
-### Requirements
+### Prerequisites & Build
 
-- **OS:** macOS (required for `pao-host`, `pao-desktop`, macOS Keychain, Seatbelt sandbox, and iOS builds; `pao-relay` can run on Linux or macOS)
-- **Rust:** Stable toolchain supporting **Rust Edition 2024** (`rustup update stable`)
-- **Claude Code CLI:** Installed and authenticated (`claude` in `$PATH`, or point `PAO_CLAUDE_BIN` to it)
-- **Optional — Browser automation:** `ego-browser` installed at `~/.local/bin/ego-browser` (or configure `PAO_EGO_BIN`)
-- **Optional — iOS builds:** Xcode + Apple Developer team + Rust iOS targets:
-  ```sh
-  rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-  ```
-- **Optional — Security CI checks:** `cargo install cargo-deny cargo-audit`
-
-### Clone & Build
+- **macOS** (for `pao-host`, `pao-desktop`, Keychain, Seatbelt, and iOS builds; `pao-relay` builds on Linux/macOS)
+- **Rust Edition 2024** (`rustup update stable`), **Agent CLI** (`claude` / `agy` / `codex`)
+- **Optional:** `ego-browser` (`~/.local/bin/ego-browser`), paired `clipflow-server` in `~/.pao/mcp_servers.json`, Xcode + `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`
 
 ```sh
 git clone https://github.com/jj2084jj/personal-agent-os.git
 cd personal-agent-os
-
-# Build Host daemon and macOS GPUI Desktop client
-cargo build --release -p pao-host -p pao-desktop
-
-# (Optional) Build the E2E Relay server
-cargo build --release -p pao-relay
+cargo build --release -p pao-host -p pao-desktop    # Add -p pao-relay for remote access
 ```
 
-> **Note on GPUI:** `apps/desktop` and `crates/ui` pin `gpui` and `gpui_platform` from `zed-industries/zed` (with `features = ["runtime_shaders", "font-kit"]`). The first build fetches and compiles GPUI from Git.
-
----
-
-## Running the System
-
-### Local Mode (Mac Host + Desktop UI)
-
-**Terminal 1 — Start the Host daemon:**
+### Local Mode & Terminal REPL
 
 ```sh
+# Terminal 1 — Start Host daemon (ws://127.0.0.1:7878/ws, data in ~/.pao/)
 ./target/release/pao-host serve
-# Listens on ws://127.0.0.1:7878/ws
-# Stores events.db and 0600 auth token in ~/.pao/
-```
 
-**Terminal 2 — Launch the GPUI Desktop client:**
-
-```sh
+# Terminal 2 — Launch GPUI Desktop UI (or terminal REPL: pao-host repl)
 ./target/release/pao-desktop
 ```
 
-Or use the lightweight terminal REPL (useful for development or headless workflows):
+### Remote E2E Relay & iPhone
 
 ```sh
-./target/release/pao-host repl
-# Inside REPL:
-#   /new [claude|mock] [workspace] [model]
-#   /approve | /approve-session | /reject
-#   /cancel | /stop
-```
-
----
-
-### Remote Access via E2E Relay
-
-To connect from another Mac or an iPhone over any network without exposing plaintext to the relay server:
-
-**1. Start the Relay server** (locally on LAN or on a cloud server behind TLS reverse proxy — see `deploy/relay/`):
-
-```sh
+# 1. Start Relay (or deploy via deploy/relay/) and point Host to it
 ./target/release/pao-relay 0.0.0.0:8787
-```
-
-**2. Start the Host daemon connected to the Relay:**
-
-```sh
 PAO_RELAY_URL=wss://relay.example.com ./target/release/pao-host serve
-```
 
-**3. Generate a one-time pairing invite (valid for 5 minutes, single-use):**
+# 2. Generate a single-use 5-minute pairing invite (or use Desktop: Admin -> Devices)
+PAO_RELAY_URL=wss://relay.example.com ./target/release/pao-host pair
 
-- From the **Mac Desktop app**: open **Admin → Devices → Add Device** and copy the invite JSON (or display the QR).
-- Or from the **CLI**:
-  ```sh
-  PAO_RELAY_URL=wss://relay.example.com ./target/release/pao-host pair
-  ```
-
-**4. Connect a remote Desktop client using the invite:**
-
-```sh
+# 3a. Remote Mac Desktop                     # 3b. Physical iPhone (or scripts/ios-sim.sh)
 PAO_INVITE='<invite-json>' ./target/release/pao-desktop
+PAO_RELAY_URL=ws://<mac-lan-ip>:8787 ./scripts/ios-device.sh <IPHONE_UDID>
 ```
 
----
+> On first iPhone launch without a baked invite, copy the invite JSON on Mac and tap **Paste to Connect** on iPhone. The invite (with one-time `code` stripped) and Noise keypair persist in iOS Keychain.
 
-### iPhone / iOS App
-
-#### Option A: iOS Simulator
-
-```sh
-# Boot an iOS Simulator first, then run:
-PAO_INVITE='<invite-json>' ./scripts/ios-sim.sh
-```
-
-#### Option B: Physical iPhone (via Xcode)
-
-1. Ensure `pao-relay` is reachable from your iPhone and `pao-host serve` is running with the same `PAO_RELAY_URL`.
-2. Sign and deploy with your device UDID:
-   ```sh
-   PAO_RELAY_URL=ws://<mac-lan-ip>:8787 ./scripts/ios-device.sh <IPHONE_UDID>
-   ```
-3. On first launch without a baked invite, copy the invite JSON on your Mac (**Admin → Devices → Add Device**) and tap **Paste to Connect** on the iPhone (Universal Clipboard). The invite and device Noise key are stored in the iPhone Keychain for automatic reconnection on subsequent launches.
-
----
-
-### CLI Reference (Accounts, Skills, Stats, Pairing)
+<details>
+  <summary>CLI Reference (Accounts, Secrets, Skills, Devices, Stats)</summary>
 
 ```sh
-# Account & Encrypted Vault management (secrets stored in ~/.pao/vault.enc, key in Keychain)
-./target/release/pao-host account add github-work \
-  --service GitHub --alias engineering --purpose "PR reviews" \
-  --origin https://github.com --username octocat
-./target/release/pao-host account import passwords.csv   # CSV or `url user pass` lines
-./target/release/pao-host account list
-./target/release/pao-host account remove github-work
+# Encrypted accounts & secrets (~/.pao/vault.enc + macOS Keychain)
+./target/release/pao-host account add github-work --service GitHub --origin https://github.com --username octocat
+./target/release/pao-host account import passwords.csv
+./target/release/pao-host account list | remove <id>
+./target/release/pao-host secret set <id>
 
 # Skill registry & isolated evaluation
-./target/release/pao-host skill list
-./target/release/pao-host skill show <id>
-./target/release/pao-host skill install /path/to/skill-dir
-./target/release/pao-host skill pin <id> [version]
-./target/release/pao-host skill enable <id> | disable <id>
-./target/release/pao-host skill eval <id> [--candidate /path/to/new-skill] [--model haiku]
+./target/release/pao-host skill list | show <id> | install <dir> | pin <id> [ver] | enable <id> | disable <id>
+./target/release/pao-host skill eval <id> [--candidate <dir>] [--model haiku]
 
 # Paired devices & telemetry
-./target/release/pao-host device list
-./target/release/pao-host device revoke <device-id>      # Disconnects active session within 3s
-./target/release/pao-host stats                          # Success rate, approvals, denials, cost
+./target/release/pao-host device list | revoke <device-id>
+./target/release/pao-host stats
 ```
 
----
+</details>
 
-## Environment Variables
+<details>
+  <summary>Environment Variables</summary>
 
 | Variable | Default | Description |
 |---|---|---|
-| `PAO_HOME` | `~/.pao` | Host data directory (`events.db`, `token`, `vault.enc`, `accounts.json`, `devices.json`, `skills.lock.json`) |
-| `PAO_ADDR` | `127.0.0.1:7878` | Host WebSocket listen address (set to Tailscale IP for private-network direct access) |
-| `PAO_CLAUDE_BIN` | `claude` | Path to the Claude Code CLI executable |
-| `PAO_EGO_BIN` | `~/.local/bin/ego-browser` | Path to the `ego-browser` executable for MCP browser tools |
-| `PAO_WORKSPACE` | `~/Desktop/work` | Default workspace path pre-filled in the Desktop UI |
-| `PAO_RELAY_URL` | *(unset)* | Relay WebSocket URL (`ws://` or `wss://`); enables `bridge.rs` for remote devices |
-| `PAO_TASK_BUDGET_USD` | *(unset)* | Per-task API cost cap in USD; stops runaway loops automatically |
-| `PAO_INVITE` | *(unset)* | Pairing invite JSON to connect `pao-desktop` or `pao-mobile` via Relay |
-| `PAO_WINDOW_SIZE` | `1100x760` | Override desktop window size (`WxH`, e.g., `390x844` to preview phone layout on Mac) |
+| `PAO_HOME` | `~/.pao` | Host data dir (`events.db`, `memory.db`, `token`, `vault.enc`, `mcp_servers.json`) |
+| `PAO_ADDR` | `127.0.0.1:7878` | Host WebSocket listen address |
+| `PAO_CLAUDE_BIN` / `PAO_AGY_BIN` / `PAO_CODEX_BIN` | `claude` / `agy` / `codex` | Override agent CLI binary paths |
+| `PAO_EGO_BIN` | `~/.local/bin/ego-browser` | Override `ego-browser` executable path |
+| `PAO_WORKSPACE` | `~/Desktop/work` | Default workspace path pre-filled in Desktop UI |
+| `PAO_RELAY_URL` | *(unset)* | Relay WebSocket URL (`ws://` or `wss://`); enables `bridge.rs` |
+| `PAO_INVITE` | *(unset)* | Pairing invite JSON for remote `pao-desktop` / `pao-mobile` |
+| `PAO_TASK_BUDGET_USD` | *(unset)* | Per-task API cost cap in USD |
+| `PAO_WINDOW_SIZE` | `1100x760` | Override Desktop window dimensions (e.g. `390x844`) |
+| `PAO_ALLOW_LOOPBACK_BROWSER` | `1` | Set `0` to restrict `ego-browser` to public URLs |
+| `PAO_MCP_BLOCK_ALWAYS_ASK` | `0` | Set `1` to block `ALWAYS_ASK` tools on hookless runtimes |
+| `CLIPFLOW_UPLOAD_URL` / `CLIPFLOW_API_TOKEN` | *(granted at runtime)* | Optional Clipflow upload overrides (never baked into binaries) |
+
+</details>
 
 ---
 
-## Security Model
-
-Personal Agent OS enforces defense-in-depth across five explicit trust boundaries (`docs/SECURITY.md`):
-
-- **Owner vs. Device Role Separation (ADR-019):** Local clients authenticate with `~/.pao/token` (**Owner**), while remote clients via `bridge.rs` receive an in-memory **Device** token. Only the Mac Owner can generate pairing invites, revoke devices, save/delete vault accounts, or install/toggle skills — preventing a stolen phone from escalating privileges.
-- **Tamper-Proof Approvals:** Every `ApprovalRequest` includes a canonical SHA-256 `action_hash` over `(approval_id, task_id, tool, input)`. `RespondApproval` must echo the exact hash before expiry and each `approval_id` is consumed at most once.
-- **OS Sandboxing (ADR-006):** Even after human approval, Claude Code Bash commands execute inside macOS Seatbelt with workspace-only writes and `denyRead` covering `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/Library/Keychains`, `~/.claude`, `~/.codex`, and `PAO_HOME`.
-- **Native Encrypted Vault (ADR-020):** `vault.enc` uses `"PAOV1" || 24-byte random nonce || XChaCha20-Poly1305(JSON)` with fixed AAD and atomic `0600` replacement. The 256-bit key lives solely in macOS Keychain (`dev.pao.vault`).
-- **End-to-End Encrypted Relay (ADR-018):** `Noise_IK_25519_ChaChaPoly_BLAKE2s` with monotonic nonces ensures the Relay cannot read, forge, replay, or reorder messages.
-
----
-
-## Testing & Verification
+## Testing & Documentation
 
 ```sh
-# Full CI gate: rustfmt, clippy (-D warnings), workspace tests, cargo-deny, cargo-audit
-./scripts/check.sh
+./scripts/check.sh                                        # rustfmt, clippy (-D warnings), workspace tests, deny, audit
+./scripts/kb-gate.sh                                      # Docs, policy, intent, and KB link integrity gate
+cargo check --target aarch64-apple-ios -p pao-mobile      # Verify iOS aarch64 cross-compilation
 
-# Live integration tests (ignored by default; uses real Claude / ego-browser / Keychain)
-cargo test -p pao-host --test claude_live -- --ignored --test-threads=1
-cargo test -p pao-host --test mcp -- --ignored --test-threads=1
-cargo test -p pao-browser -p pao-vault -- --ignored
-
-# Offscreen GPUI UI snapshot rendering (no macOS screen recording permission needed)
+# Offscreen GPUI snapshot rendering (matches screenshots above)
 cargo build --release -p pao-desktop --features snapshot
-PAO_SNAPSHOT=preview.png PAO_SNAPSHOT_VIEW=chat ./target/release/pao-desktop
+PAO_SNAPSHOT=preview.png PAO_SNAPSHOT_THEME=light PAO_SNAPSHOT_VIEW=chat ./target/release/pao-desktop
 ```
 
----
-
-## Design Documentation
-
-Detailed architecture notes, wire contracts, threat matrices, and Architecture Decision Records (ADR-001 through ADR-023) live in `docs/`:
-
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Single Engine Actor, domain state machine, agent mapping, and trust boundaries
-- [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — WebSocket wire protocol, version negotiation, replay cursors, and idempotency
-- [`docs/SECURITY.md`](docs/SECURITY.md) — Threat model (T1–T22), Seatbelt sandbox, Credential Broker, and explicit non-guarantees
-- [`docs/DECISIONS.md`](docs/DECISIONS.md) — Architecture Decision Records (ADR-001 to ADR-023)
-- [`docs/FEASIBILITY.md`](docs/FEASIBILITY.md) — Live protocol measurements and spike findings
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Phase-by-phase implementation status and acceptance criteria
+- [`docs/README.md`](docs/README.md) — Canonical document & product-spec index
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) & [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — Engine Actor internals & WebSocket v1 wire contract
+- [`docs/SECURITY.md`](docs/SECURITY.md) & [`docs/DECISIONS.md`](docs/DECISIONS.md) — Threat model, Seatbelt boundaries & ADRs (`ADR-001`–`ADR-032`)
+- [`docs/PRD.md`](docs/PRD.md), [`docs/POLICY.md`](docs/POLICY.md), [`docs/UI_SPEC.md`](docs/UI_SPEC.md), & [`docs/policy/README.md`](docs/policy/README.md) — Product specs & policies
+- [`docs/ORCHESTRATION.md`](docs/ORCHESTRATION.md), [`docs/MODEL_SWITCHING_ARCHITECTURE.md`](docs/MODEL_SWITCHING_ARCHITECTURE.md), & [`docs/ROADMAP.md`](docs/ROADMAP.md) — Multi-agent orchestration, provider switching & roadmap
