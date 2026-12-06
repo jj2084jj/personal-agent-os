@@ -9,16 +9,11 @@ impl Engine {
             let raw = path.to_string_lossy();
             path.is_file() || pao_agents::probe::binary_exists_in_path(&raw)
         };
+        if has_bin(&self.cfg.agy_bin) {
+            return AgentKind::Agy;
+        }
         if has_bin(&self.cfg.claude_bin) {
             return AgentKind::Claude;
-        }
-        if has_bin(&self.cfg.agy_bin)
-            && self
-                .providers
-                .get("agy-cli")
-                .is_some_and(|p| p.enabled && matches!(p.rollout_stage, pao_agents::RolloutStage::Full))
-        {
-            return AgentKind::Agy;
         }
         if has_bin(&self.cfg.codex_bin)
             && self
@@ -28,7 +23,7 @@ impl Engine {
         {
             return AgentKind::Codex;
         }
-        AgentKind::Claude
+        AgentKind::Agy
     }
 
     pub(in crate::engine) fn trigger_employee_subtask_run(
@@ -45,16 +40,20 @@ impl Engine {
         }
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
 
-        // Reuse the user's current chat session when provided and eligible, so the user can
-        // keep chatting in the same conversation instead of spawning a separate session.
+        // Reuse the user's current chat session when provided and eligible, so the user keeps
+        // their exact conversation, agent, and selected model without spawning a separate session.
         let reuse_sid = target_session_id.filter(|&sid| {
             self.sessions.get(&sid).is_some_and(|s| !s.closed && s.current_task.is_none())
                 && self.has_access(&scope, sid)
-                && !self.employee_runs.contains_key(&sid)
         });
         let emp_sid = if let Some(sid) = reuse_sid {
+            self.employee_runs.remove(&sid);
             sid
         } else {
+            let inherited = target_session_id
+                .filter(|&sid| self.has_access(&scope, sid))
+                .and_then(|sid| self.sessions.get(&sid))
+                .map(|s| (s.agent, s.model.clone()));
             let workspace = match self.resolve_schedule_workspace(&schedule.id) {
                 Ok(ws) => ws,
                 Err(outcome) => {
@@ -70,7 +69,10 @@ impl Engine {
                     return Err(outcome);
                 }
             };
-            let agent = self.select_employee_agent();
+            let (agent, model) = match inherited {
+                Some((a, m)) => (a, m),
+                None => (self.select_employee_agent(), None),
+            };
             let sid = Uuid::now_v7();
             self.record_owner(sid, scope);
             self.emit(
@@ -78,7 +80,7 @@ impl Engine {
                 None,
                 EventBody::SessionCreated {
                     agent,
-                    model: None,
+                    model,
                     workspace,
                     parent_session_id: None,
                     hidden_from_sidebar: false,

@@ -617,13 +617,14 @@ impl Engine {
             None => schedule.prompt.clone(),
         };
         let effective_prompt = enrich_prompt_with_team_guideline(&room_name, &base_prompt);
+        let default_agent = self.select_employee_agent();
         let steps = self.build_office_workflow_steps(
             &schedule.name,
             &effective_prompt,
             schedule.representative_skill.as_deref(),
             &schedule.room_id,
             None,
-            AgentKind::Claude,
+            default_agent,
         );
         let spec = WorkflowSpec {
             name: schedule.name.clone(),
@@ -632,8 +633,8 @@ impl Engine {
             max_parallel: 1,
             budget_usd: self.cfg.task_budget_usd.or(Some(2.0)),
             model: None,
-            agent: AgentKind::Claude,
-            parent_session_id: None,
+            agent: default_agent,
+            parent_session_id: target_session_id,
             batch_approved: false,
             office_room_id: Some(schedule.room_id.clone()),
             office_task_id: None,
