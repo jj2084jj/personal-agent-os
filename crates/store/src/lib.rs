@@ -8,8 +8,10 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod office;
+mod office_eval;
 
 pub use office::{BlogDraftInput, BlogDraftRecord, OFFICE_FEED_MAX_ITEMS, OfficeScheduleInput, WorkflowTaskUpsert};
+pub use office_eval::{EmployeeProposalInput, EmployeeRunInput, ImpossibleEntryInput, compute_employee_eval_summary};
 pub use rusqlite::Error;
 pub type Result<T> = rusqlite::Result<T>;
 
@@ -485,6 +487,7 @@ impl Store {
                 ON blog_drafts (author_id, updated_at DESC);",
         )?;
         office::ensure_office_schedules_columns(&conn)?;
+        office_eval::ensure_office_eval_tables(&conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
     }

@@ -243,6 +243,7 @@ pub(crate) fn collect_subtask_wires(rows: &[SubtaskDraftRow], cx: &App) -> Vec<E
                 depends_on: row.depends_on.clone(),
                 input_contract: row.input_contract.clone(),
                 output_contract: row.output_contract.clone(),
+                verification_check: None,
             })
         })
         .collect()
@@ -308,6 +309,7 @@ pub struct ChatApp {
     open_select: Option<&'static str>,
     /// Small tools button popover for saved prompt/skill favorites above the composer.
     show_favorites_tray: bool,
+    selected_employee_target: Option<(String, String)>,
     /// Whether incoming streaming events should auto-scroll to the bottom (`UX-05`).
     auto_follow_bottom: bool,
     /// Throttle guard for reverse history pagination (`UX-05`).
@@ -1161,6 +1163,7 @@ impl ChatApp {
             was_compact: initial_compact,
             open_select: None,
             show_favorites_tray: false,
+            selected_employee_target: None,
             auto_follow_bottom: true,
             last_loaded_total: None,
             expanded_approvals: HashSet::new(),
@@ -2357,6 +2360,20 @@ impl ChatApp {
     }
 
     fn send_prompt_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some((schedule_id, emp_name)) = self.selected_employee_target.take() {
+            self.show_favorites_tray = false;
+            self.open_select = None;
+            let extra = (!text.trim().is_empty()).then(|| text.trim().to_string());
+            if let Err(err) =
+                self.facade.dispatch(AppIntent::RunOfficeScheduleWithPrompt { schedule_id, extra_prompt: extra })
+            {
+                self.show_toast(localize_error_message(&err.to_string()), cx);
+            } else {
+                self.show_toast(format!("'{emp_name}' 직원이 작업을 시작했습니다"), cx);
+            }
+            cx.notify();
+            return;
+        }
         if text.trim().is_empty() {
             return;
         }
@@ -5244,7 +5261,7 @@ impl ChatApp {
                     .cursor_pointer()
                     .hover(|s| s.border_color(t.border_focus).bg(t.surface_strong))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.show_favorites_tray = false;
                         if is_running && let Some(sid) = active_sid {
                             let _ = this.facade.dispatch(AppIntent::SelectSession(sid));
@@ -5253,13 +5270,15 @@ impl ChatApp {
                             cx.notify();
                             return;
                         }
-                        if let Err(err) =
-                            this.facade.dispatch(AppIntent::RunOfficeScheduleNow { schedule_id: emp_id.clone() })
-                        {
-                            this.show_toast(localize_error_message(&err.to_string()), cx);
-                        } else {
-                            this.show_toast(format!("'{emp_name}' 직원이 순차 작업을 시작했습니다"), cx);
+                        this.selected_employee_target = Some((emp_id.clone(), emp_name.clone()));
+                        if this.view != View::Chat {
+                            this.view = View::Chat;
+                            let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                         }
+                        #[cfg(not(target_os = "ios"))]
+                        window.focus(&this.composer.read(cx).focus_handle(cx), cx);
+                        let _ = window;
+                        this.show_toast(format!("'{emp_name}' 직원 선택됨 — 추가 지시사항 입력 후 전송하세요"), cx);
                         cx.notify();
                     }))
                     .child(
@@ -5808,6 +5827,88 @@ impl ChatApp {
                                                 })),
                                         )
                                 })),
+                        )
+                    })
+                    .when_some(self.selected_employee_target.clone(), |bar, (target_id, target_name)| {
+                        let run_id = target_id.clone();
+                        let run_name = target_name.clone();
+                        bar.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(RADIUS_INPUT_MD))
+                                .border_1()
+                                .border_color(t.border_focus)
+                                .bg(t.surface_strong)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_accent)
+                                        .truncate()
+                                        .child(format!("대상 직원: {target_name} · 추가 프롬프트 입력 후 전송")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id("run-selected-emp-now")
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(RADIUS_PILL))
+                                                .border_1()
+                                                .border_color(t.border_focus)
+                                                .bg(t.surface_elevated)
+                                                .text_xs()
+                                                .text_color(t.text_primary)
+                                                .cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_employee_target = None;
+                                                    if let Err(err) =
+                                                        this.facade.dispatch(AppIntent::RunOfficeScheduleWithPrompt {
+                                                            schedule_id: run_id.clone(),
+                                                            extra_prompt: None,
+                                                        })
+                                                    {
+                                                        this.show_toast(localize_error_message(&err.to_string()), cx);
+                                                    } else {
+                                                        this.show_toast(
+                                                            format!("'{run_name}' 직원이 작업을 시작했습니다"),
+                                                            cx,
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("바로 실행"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("clear-selected-emp")
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(RADIUS_PILL))
+                                                .text_xs()
+                                                .text_color(t.text_muted)
+                                                .cursor_pointer()
+                                                .hover(|s| s.text_color(t.text_danger))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.selected_employee_target = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("해제"),
+                                        ),
+                                ),
                         )
                     })
                     .child(composer_input_slot)

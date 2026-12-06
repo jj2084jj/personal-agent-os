@@ -253,7 +253,14 @@ async fn dispatch_command(
             | Command::DeleteOfficeSubtask { .. }
             | Command::SaveOfficeSchedule { .. }
             | Command::DeleteOfficeSchedule { .. }
-            | Command::RunOfficeScheduleNow { .. }),
+            | Command::RunOfficeScheduleNow { .. }
+            | Command::ProposeEmployeeImprovement { .. }
+            | Command::ApplyEmployeeImprovement { .. }
+            | Command::RollbackEmployeeRevision { .. }
+            | Command::DismissEmployeeImprovement { .. }
+            | Command::RecordImpossibleEntry { .. }
+            | Command::RerunImpossibleEntry { .. }
+            | Command::RetireExperimentalEmployee { .. }),
         ) => {
             if !device_office_access(&gateway.data_dir, role).can_manage() {
                 return Outcome::Err {

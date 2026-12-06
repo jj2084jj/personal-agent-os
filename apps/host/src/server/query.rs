@@ -315,6 +315,40 @@ pub(super) async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScop
             }
         }
         Query::MediaUploadGrant => request_media_upload_grant(ctx).await,
+        Query::OfficeEmployeeEval { schedule_id } => {
+            if !device_office_access(&ctx.data_dir, role).can_read() {
+                err("AI Office permission required".into())
+            } else {
+                match pao_store::Store::open(&ctx.data_dir.join("events.db")) {
+                    Ok(store) => match store.get_office_schedule(&schedule_id) {
+                        Ok(Some(sched)) => {
+                            let summary = store
+                                .employee_eval_summary(&schedule_id, sched.kill_date, sched.target_success_rate_pct)
+                                .unwrap_or_default();
+                            let recent_runs = store.list_employee_runs(&schedule_id, 20).unwrap_or_default();
+                            let proposals = store.list_employee_proposals(&schedule_id, 10).unwrap_or_default();
+                            QueryResult::OfficeEmployeeEval { summary, recent_runs, proposals }
+                        }
+                        Ok(None) => err(format!("office schedule not found: {schedule_id}")),
+                        Err(e) => err(e.to_string()),
+                    },
+                    Err(e) => err(e.to_string()),
+                }
+            }
+        }
+        Query::ListImpossibleEntries => {
+            if !device_office_access(&ctx.data_dir, role).can_read() {
+                err("AI Office permission required".into())
+            } else {
+                match pao_store::Store::open(&ctx.data_dir.join("events.db")) {
+                    Ok(store) => match store.list_impossible_entries() {
+                        Ok(entries) => QueryResult::ImpossibleEntries { entries },
+                        Err(e) => err(e.to_string()),
+                    },
+                    Err(e) => err(e.to_string()),
+                }
+            }
+        }
     }
 }
 

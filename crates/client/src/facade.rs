@@ -809,6 +809,32 @@ pub enum AppIntent {
     RunOfficeScheduleNow {
         schedule_id: String,
     },
+    /// Owner only: runs an AI Office employee with an optional additional user prompt.
+    RunOfficeScheduleWithPrompt {
+        schedule_id: String,
+        extra_prompt: Option<String>,
+    },
+    /// Generates an evaluation-backed procedure improvement proposal for an AI Employee.
+    ProposeEmployeeImprovement {
+        schedule_id: String,
+    },
+    /// Applies a pending improvement proposal to an AI Employee.
+    ApplyEmployeeImprovement {
+        proposal_id: String,
+    },
+    /// Rolls back an applied improvement revision to its previous snapshot.
+    RollbackEmployeeRevision {
+        proposal_id: String,
+    },
+    /// Dismisses a pending improvement proposal.
+    DismissEmployeeImprovement {
+        proposal_id: String,
+    },
+    /// Retires an experimental employee that missed its Kill Date threshold.
+    RetireExperimentalEmployee {
+        schedule_id: String,
+        reason: String,
+    },
     /// Compresses a chat session into a sequential employee subtask draft (`UX-11`).
     RequestEmployeeDraftFromChat {
         session_id: SessionId,
@@ -2118,7 +2144,37 @@ impl<T: CommandTransport> AppFacade<T> {
             }
             AppIntent::RunOfficeScheduleNow { schedule_id } => {
                 self.require_office_manage()?;
-                let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id })?;
+                let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id, extra_prompt: None })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::RunOfficeScheduleWithPrompt { schedule_id, extra_prompt } => {
+                self.require_office_manage()?;
+                let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id, extra_prompt })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::ProposeEmployeeImprovement { schedule_id } => {
+                self.require_office_manage()?;
+                let id = self.send_cmd(Command::ProposeEmployeeImprovement { schedule_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::ApplyEmployeeImprovement { proposal_id } => {
+                self.require_office_manage()?;
+                let id = self.send_cmd(Command::ApplyEmployeeImprovement { proposal_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::RollbackEmployeeRevision { proposal_id } => {
+                self.require_office_manage()?;
+                let id = self.send_cmd(Command::RollbackEmployeeRevision { proposal_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::DismissEmployeeImprovement { proposal_id } => {
+                self.require_office_manage()?;
+                let id = self.send_cmd(Command::DismissEmployeeImprovement { proposal_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::RetireExperimentalEmployee { schedule_id, reason } => {
+                self.require_office_manage()?;
+                let id = self.send_cmd(Command::RetireExperimentalEmployee { schedule_id, reason })?;
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::RequestEmployeeDraftFromChat { session_id } => {

@@ -2597,7 +2597,37 @@ impl ChatApp {
                     )
                     .child(format!("다음 실행: {}", format_schedule_time(sched.next_run_at)))
                     .child(format!("최근 실행: {}", format_schedule_time(sched.last_run_at)))
-                    .when_some(sched.last_status.clone(), |row, st| row.child(format!("최근 결과: {st}"))),
+                    .when_some(sched.last_status.clone(), |row, st| row.child(format!("최근 결과: {st}")))
+                    .when(sched.is_running, |row| {
+                        let step_label = sched.active_step_title.as_deref().unwrap_or("실행 중");
+                        row.child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_accent)
+                                .child(format!("작업 중: {step_label}")),
+                        )
+                    })
+                    .when_some(sched.eval_summary.clone(), |row, sum| {
+                        let flag = if sum.kill_date_overdue {
+                            " · Kill Date 만료"
+                        } else if sum.needs_improvement {
+                            " · 개선 권장"
+                        } else {
+                            ""
+                        };
+                        row.child(
+                            div()
+                                .text_color(if sum.kill_date_overdue || sum.needs_improvement {
+                                    t.text_danger
+                                } else {
+                                    t.text_secondary
+                                })
+                                .child(format!(
+                                    "성공률 {}% · Revert {}% ({}회){}",
+                                    sum.success_rate_pct, sum.revert_rate_pct, sum.total_runs, flag
+                                )),
+                        )
+                    }),
             )
             .when(can_manage, |col| {
                 col.child(
@@ -2680,6 +2710,24 @@ impl ChatApp {
                                 );
                             },
                         ))
+                        .child({
+                            let sched_eval_id = sched.id.clone();
+                            self.office_icon_btn(
+                                compact,
+                                format!("office-sched-improve-{}", sched.id),
+                                LucideIcon::Sliders,
+                                "개선안",
+                                false,
+                                cx,
+                                move |this, _, cx| {
+                                    this.dispatch_office_intent(
+                                        AppIntent::ProposeEmployeeImprovement { schedule_id: sched_eval_id.clone() },
+                                        Some("직원 실행 이력 기반 절차 개선안을 생성했습니다"),
+                                        cx,
+                                    );
+                                },
+                            )
+                        })
                         .child(self.office_icon_btn(
                             compact,
                             format!("office-sched-edit-{}", sched.id),

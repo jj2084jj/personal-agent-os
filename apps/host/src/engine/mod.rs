@@ -1047,7 +1047,14 @@ impl Engine {
             | Command::DeleteOfficeSubtask { .. }
             | Command::SaveOfficeSchedule { .. }
             | Command::DeleteOfficeSchedule { .. }
-            | Command::RunOfficeScheduleNow { .. }) => self.handle_office_command(cmd, scope),
+            | Command::RunOfficeScheduleNow { .. }
+            | Command::ProposeEmployeeImprovement { .. }
+            | Command::ApplyEmployeeImprovement { .. }
+            | Command::RollbackEmployeeRevision { .. }
+            | Command::DismissEmployeeImprovement { .. }
+            | Command::RecordImpossibleEntry { .. }
+            | Command::RerunImpossibleEntry { .. }
+            | Command::RetireExperimentalEmployee { .. }) => self.handle_office_command(cmd, scope),
         }
     }
 

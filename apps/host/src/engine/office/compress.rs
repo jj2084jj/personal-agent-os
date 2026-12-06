@@ -234,6 +234,7 @@ fn parse_employee_draft_json(raw: &str, used_ai: bool) -> Option<QueryResult> {
             depends_on: if idx == 0 { vec![] } else { vec![format!("step-{idx}")] },
             input_contract: item.input_contract,
             output_contract: item.output_contract,
+            verification_check: None,
         });
     }
     if subtasks.is_empty() {
@@ -306,6 +307,7 @@ fn compress_conversation_locally(turns: &[(String, String)]) -> QueryResult {
                 depends_on: if idx == 0 { vec![] } else { vec![format!("step-{idx}")] },
                 input_contract: None,
                 output_contract: None,
+                verification_check: None,
             }
         })
         .collect();

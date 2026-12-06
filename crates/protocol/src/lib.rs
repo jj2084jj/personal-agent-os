@@ -123,6 +123,12 @@ pub enum Query {
     ListLocalWorkspaces,
     /// Requests a short-lived, Upload-only (`media:import`) grant for streaming media to Clipflow.
     MediaUploadGrant,
+    /// Reads evaluation metrics, recent runs, and improvement proposals for an AI Employee.
+    OfficeEmployeeEval {
+        schedule_id: String,
+    },
+    /// Lists recorded capability frontier (`IMPOSSIBLE.md`) entries.
+    ListImpossibleEntries,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,22 +142,67 @@ pub struct LocalWorkspaceEntry {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum QueryResult {
-    Devices { devices: Vec<DeviceInfo> },
-    Invite { json: String },
+    Devices {
+        devices: Vec<DeviceInfo>,
+    },
+    Invite {
+        json: String,
+    },
     Done,
-    Skills { skills: Vec<SkillInfo> },
-    Accounts { accounts: Vec<AccountInfo> },
-    Stats { stats: StatsInfo },
-    Artifact { artifact: ArtifactContent },
-    PromptFavorites { favorites: Vec<PromptFavoriteWire> },
-    Providers { providers: Vec<ProviderStatusWire> },
-    RoutingPreferences { preferences: RoutingPreferencesWire },
-    UncertainPublishes { publishes: Vec<UncertainPublishWire> },
-    OfficeState { snapshot: OfficeSnapshotWire },
-    EmployeeDraft { suggested_name: String, summary_prompt: String, subtasks: Vec<EmployeeSubtaskWire>, used_ai: bool },
-    LocalWorkspaces { recent: Vec<LocalWorkspaceEntry>, presets: Vec<LocalWorkspaceEntry>, home_dir: String },
-    MediaUploadGrant { upload_url: String, bearer_token: String, expires_in_secs: u64 },
-    Error { message: String },
+    Skills {
+        skills: Vec<SkillInfo>,
+    },
+    Accounts {
+        accounts: Vec<AccountInfo>,
+    },
+    Stats {
+        stats: StatsInfo,
+    },
+    Artifact {
+        artifact: ArtifactContent,
+    },
+    PromptFavorites {
+        favorites: Vec<PromptFavoriteWire>,
+    },
+    Providers {
+        providers: Vec<ProviderStatusWire>,
+    },
+    RoutingPreferences {
+        preferences: RoutingPreferencesWire,
+    },
+    UncertainPublishes {
+        publishes: Vec<UncertainPublishWire>,
+    },
+    OfficeState {
+        snapshot: OfficeSnapshotWire,
+    },
+    EmployeeDraft {
+        suggested_name: String,
+        summary_prompt: String,
+        subtasks: Vec<EmployeeSubtaskWire>,
+        used_ai: bool,
+    },
+    LocalWorkspaces {
+        recent: Vec<LocalWorkspaceEntry>,
+        presets: Vec<LocalWorkspaceEntry>,
+        home_dir: String,
+    },
+    MediaUploadGrant {
+        upload_url: String,
+        bearer_token: String,
+        expires_in_secs: u64,
+    },
+    OfficeEmployeeEval {
+        summary: EmployeeEvalSummaryWire,
+        recent_runs: Vec<EmployeeRunRecordWire>,
+        proposals: Vec<EmployeeImprovementProposalWire>,
+    },
+    ImpossibleEntries {
+        entries: Vec<ImpossibleEntryWire>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,6 +450,87 @@ pub struct EmployeeSubtaskWire {
     pub input_contract: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_contract: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_check: Option<String>,
+}
+
+/// Aggregated evaluation & Validated Production metrics for an AI Employee.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct EmployeeEvalSummaryWire {
+    pub total_runs: u32,
+    pub completed_runs: u32,
+    pub failed_runs: u32,
+    pub success_rate_pct: u8,
+    pub avg_cost_micros: u64,
+    pub avg_latency_ms: i64,
+    pub consecutive_failures: u32,
+    /// Slop meter: share of runs or applied proposals rejected / rolled back (0..=100).
+    #[serde(default)]
+    pub revert_rate_pct: u8,
+    /// Mean time from review/proposal evidence to human decision in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_decision_latency_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kill_date_overdue: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_improvement: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmployeeRunRecordWire {
+    pub id: String,
+    pub schedule_id: String,
+    pub status: String,
+    pub steps_completed: u32,
+    pub steps_total: u32,
+    pub tool_calls: u32,
+    pub tool_errors: u32,
+    pub approvals_asked: u32,
+    pub approvals_rejected: u32,
+    pub policy_denials: u32,
+    pub cost_micros: u64,
+    pub latency_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_latency_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reverted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_summary: Option<String>,
+    pub finished_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmployeeImprovementProposalWire {
+    pub id: String,
+    pub schedule_id: String,
+    pub diagnosis: String,
+    pub proposed_prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_subtasks: Vec<EmployeeSubtaskWire>,
+    pub previous_prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_subtasks: Vec<EmployeeSubtaskWire>,
+    /// `"pending"` | `"applied"` | `"rolled_back"` | `"dismissed"`.
+    pub status: String,
+    pub used_ai: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImpossibleEntryWire {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
+    pub title: String,
+    pub prompt: String,
+    pub model_or_runtime: String,
+    pub failed_check: String,
+    /// `"vague_goal"` | `"missing_check"` | `"model_limit"` | `"env_constraint"`.
+    pub root_cause: String,
+    /// `"open"` | `"solved"`.
+    pub status: String,
+    pub attempts: u32,
+    pub last_tried_at: DateTime<Utc>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -434,6 +566,14 @@ pub struct OfficeScheduleWire {
     pub active_session_id: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_step_title: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub experimental: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_date: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_success_rate_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_summary: Option<EmployeeEvalSummaryWire>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -688,6 +828,38 @@ pub enum Command {
     },
     RunOfficeScheduleNow {
         schedule_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra_prompt: Option<String>,
+    },
+    ProposeEmployeeImprovement {
+        schedule_id: String,
+    },
+    ApplyEmployeeImprovement {
+        proposal_id: String,
+    },
+    RollbackEmployeeRevision {
+        proposal_id: String,
+    },
+    DismissEmployeeImprovement {
+        proposal_id: String,
+    },
+    RecordImpossibleEntry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule_id: Option<String>,
+        title: String,
+        prompt: String,
+        model_or_runtime: String,
+        failed_check: String,
+        root_cause: String,
+    },
+    RerunImpossibleEntry {
+        entry_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    RetireExperimentalEmployee {
+        schedule_id: String,
+        reason: String,
     },
 }
 

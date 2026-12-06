@@ -482,6 +482,7 @@ fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
                 depends_on: vec![],
                 input_contract: None,
                 output_contract: Some("keywords".into()),
+                verification_check: None,
             }],
             favorite: true,
             is_running: false,
@@ -489,6 +490,10 @@ fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
             total_steps: 1,
             active_session_id: None,
             active_step_title: None,
+            experimental: false,
+            kill_date: None,
+            target_success_rate_pct: None,
+            eval_summary: None,
         }],
         total_pending_review: 1,
     };
@@ -559,7 +564,24 @@ fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
             favorite: Some(true),
         },
         Command::DeleteOfficeSchedule { schedule_id: "sched-1".into() },
-        Command::RunOfficeScheduleNow { schedule_id: "sched-1".into() },
+        Command::RunOfficeScheduleNow {
+            schedule_id: "sched-1".into(),
+            extra_prompt: Some("오늘 핵심 이슈 포함".into()),
+        },
+        Command::ProposeEmployeeImprovement { schedule_id: "sched-1".into() },
+        Command::ApplyEmployeeImprovement { proposal_id: "prop-1".into() },
+        Command::RollbackEmployeeRevision { proposal_id: "prop-1".into() },
+        Command::DismissEmployeeImprovement { proposal_id: "prop-1".into() },
+        Command::RecordImpossibleEntry {
+            schedule_id: Some("sched-1".into()),
+            title: "캡차 통과".into(),
+            prompt: "로그인 후 캡차 해결".into(),
+            model_or_runtime: "claude-cli".into(),
+            failed_check: "captcha gate".into(),
+            root_cause: "env_constraint".into(),
+        },
+        Command::RerunImpossibleEntry { entry_id: "IMP-1".into(), model: Some("claude-sonnet-4-6".into()) },
+        Command::RetireExperimentalEmployee { schedule_id: "sched-1".into(), reason: "kill date reached".into() },
     ];
     for cmd in cmds {
         let v = serde_json::to_value(&cmd).unwrap();

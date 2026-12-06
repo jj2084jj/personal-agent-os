@@ -3,6 +3,7 @@
 
 mod compress;
 mod employee_run;
+mod eval;
 
 pub(super) use employee_run::EmployeeRun;
 
@@ -214,15 +215,53 @@ impl Engine {
     pub(super) fn office_snapshot(&mut self) -> pao_store::Result<OfficeSnapshotWire> {
         self.ensure_office_rooms_seeded()?;
         let mut snapshot = self.store.office_snapshot(&self.office_bubbles)?;
+        let mut active_room_bubbles: HashMap<String, String> = HashMap::new();
         for (&sid, run) in &self.employee_runs {
             if let Some(sched) = snapshot.schedules.iter_mut().find(|s| s.id == run.schedule_id) {
                 let total = run.steps.len() as u32;
                 let completed = (run.current_step.min(run.steps.len())) as u32;
+                let step_title = run.steps.get(run.current_step).map(|s| s.title.clone());
                 sched.is_running = true;
                 sched.total_steps = total;
                 sched.completed_steps = completed;
                 sched.active_session_id = Some(sid);
-                sched.active_step_title = run.steps.get(run.current_step).map(|s| s.title.clone());
+                sched.active_step_title = step_title.clone();
+                let bubble = match step_title {
+                    Some(t) => format!("{}: {t} ({}/{total})", run.employee_name, (completed + 1).min(total.max(1))),
+                    None => format!("{}: 작업 중", run.employee_name),
+                };
+                active_room_bubbles.entry(run.room_id.clone()).or_insert(bubble);
+            }
+        }
+        // Also project active workflow-backed employee runs onto both the employee card and its room.
+        for wf in self.workflows.values().filter(|w| !w.finished) {
+            if let Some(ref sched_id) = wf.scheduled_by
+                && let Some(sched) = snapshot.schedules.iter_mut().find(|s| &s.id == sched_id)
+            {
+                let total = wf.spec.steps.len() as u32;
+                let active_title = wf.spec.steps.first().map(|s| s.id.clone());
+                sched.is_running = true;
+                sched.total_steps = total.max(1);
+                sched.active_session_id = wf.spec.parent_session_id;
+                sched.active_step_title = active_title.clone();
+                let bubble = match active_title {
+                    Some(t) => format!("{}: {t} 작업 중", sched.name),
+                    None => format!("{}: 작업 중", sched.name),
+                };
+                active_room_bubbles.entry(sched.room_id.clone()).or_insert(bubble);
+            }
+        }
+        for room in &mut snapshot.rooms {
+            if let Some(bubble) = active_room_bubbles.get(&room.id) {
+                if room.status == OfficeRoomStatus::Idle {
+                    room.status = OfficeRoomStatus::Working;
+                }
+                if room.status_bubble.trim().is_empty() {
+                    room.status_bubble = truncate_bubble(bubble);
+                }
+                if room.active_task_count == 0 {
+                    room.active_task_count = 1;
+                }
             }
         }
         Ok(snapshot)
@@ -485,7 +524,7 @@ impl Engine {
                 self.emit_office_state().map_err(office_store_err)?;
                 Ok(Outcome::Ok { session_id: None, task_id: None })
             }
-            Command::RunOfficeScheduleNow { schedule_id } => {
+            Command::RunOfficeScheduleNow { schedule_id, extra_prompt } => {
                 let Some(sched) = self.store.get_office_schedule(&schedule_id).map_err(office_store_err)? else {
                     return Err(err(ErrorCode::NotFound, format!("office schedule not found: {schedule_id}")));
                 };
@@ -505,15 +544,22 @@ impl Engine {
                         "another scheduled AI Office workflow is already running",
                     ));
                 }
-                let _ = self.store.append_office_feed(
-                    &sched.room_id,
-                    "",
-                    actor,
-                    &format!("직원/정기 작업 즉시 실행: {}", sched.name),
-                    "info",
-                );
-                self.trigger_office_schedule(sched)
+                let cleaned_extra =
+                    extra_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                let feed_msg = match cleaned_extra.as_deref() {
+                    Some(extra) => format!("직원/정기 작업 즉시 실행: {} — {}", sched.name, truncate_bubble(extra)),
+                    None => format!("직원/정기 작업 즉시 실행: {}", sched.name),
+                };
+                let _ = self.store.append_office_feed(&sched.room_id, "", actor, &feed_msg, "info");
+                self.trigger_office_schedule(sched, cleaned_extra)
             }
+            cmd @ (Command::ProposeEmployeeImprovement { .. }
+            | Command::ApplyEmployeeImprovement { .. }
+            | Command::RollbackEmployeeRevision { .. }
+            | Command::DismissEmployeeImprovement { .. }
+            | Command::RecordImpossibleEntry { .. }
+            | Command::RerunImpossibleEntry { .. }
+            | Command::RetireExperimentalEmployee { .. }) => self.handle_employee_eval_command(cmd, actor),
             _ => unreachable!("non-office command routed to handle_office_command"),
         }
     }
@@ -529,17 +575,21 @@ impl Engine {
             if self.is_schedule_running(&sched.id) {
                 continue;
             }
-            if let Err(outcome) = self.trigger_office_schedule(sched.clone()) {
+            if let Err(outcome) = self.trigger_office_schedule(sched.clone(), None) {
                 tracing::warn!(schedule_id = %sched.id, ?outcome, "due office schedule failed to launch");
             }
         }
         Ok(())
     }
 
-    pub(super) fn trigger_office_schedule(&mut self, schedule: OfficeScheduleWire) -> Res {
+    pub(super) fn trigger_office_schedule(
+        &mut self,
+        schedule: OfficeScheduleWire,
+        extra_prompt: Option<String>,
+    ) -> Res {
         self.ensure_office_rooms_seeded().map_err(office_store_err)?;
         if !schedule.subtasks.is_empty() {
-            return self.trigger_employee_subtask_run(schedule);
+            return self.trigger_employee_subtask_run(schedule, extra_prompt);
         }
         let workspace = match self.resolve_schedule_workspace(&schedule.id) {
             Ok(ws) => ws,
@@ -559,7 +609,11 @@ impl Engine {
         };
         let room_name =
             self.store.get_office_room(&schedule.room_id).ok().flatten().map(|r| r.name).unwrap_or_default();
-        let effective_prompt = enrich_prompt_with_team_guideline(&room_name, &schedule.prompt);
+        let base_prompt = match extra_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(extra) => format!("{}\n\n[사용자 추가 지시사항]\n{extra}", schedule.prompt),
+            None => schedule.prompt.clone(),
+        };
+        let effective_prompt = enrich_prompt_with_team_guideline(&room_name, &base_prompt);
         let steps = self.build_office_workflow_steps(
             &schedule.name,
             &effective_prompt,

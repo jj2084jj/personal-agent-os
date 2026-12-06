@@ -22,7 +22,8 @@ const MAX_OFFICE_ROOM_SKILLS: usize = 32;
 const MAX_EMPLOYEE_SUBTASKS: usize = 24;
 
 const SCHEDULE_COLUMNS: &str = "id, room_id, name, prompt, representative_skill, cron_expr, enabled, \
-    last_run_at, next_run_at, last_status, last_task_id, avatar_key, subtasks_json, favorite";
+    last_run_at, next_run_at, last_status, last_task_id, avatar_key, subtasks_json, favorite, \
+    experimental, kill_date, target_success_rate_pct";
 
 const DEFAULT_ROOMS: &[(&str, &str, &str, &str)] = &[
     ("dev-room", "개발", "AI회사에 개발 직무를 담당한다.", "dev"),
@@ -237,6 +238,9 @@ pub(crate) fn ensure_office_schedules_columns(conn: &Connection) -> Result<()> {
         ("avatar_key", "ALTER TABLE office_schedules ADD COLUMN avatar_key TEXT NOT NULL DEFAULT ''"),
         ("subtasks_json", "ALTER TABLE office_schedules ADD COLUMN subtasks_json TEXT NOT NULL DEFAULT '[]'"),
         ("favorite", "ALTER TABLE office_schedules ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0"),
+        ("experimental", "ALTER TABLE office_schedules ADD COLUMN experimental INTEGER NOT NULL DEFAULT 0"),
+        ("kill_date", "ALTER TABLE office_schedules ADD COLUMN kill_date TEXT"),
+        ("target_success_rate_pct", "ALTER TABLE office_schedules ADD COLUMN target_success_rate_pct INTEGER"),
     ] {
         if !existing.contains(col) {
             conn.execute_batch(ddl)?;
@@ -283,6 +287,8 @@ fn sanitize_employee_subtasks(subtasks: &[EmployeeSubtaskWire]) -> Result<Vec<Em
             step.input_contract.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let output_contract =
             step.output_contract.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let verification_check =
+            step.verification_check.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         out.push(EmployeeSubtaskWire {
             id,
             title: eff_title,
@@ -291,6 +297,7 @@ fn sanitize_employee_subtasks(subtasks: &[EmployeeSubtaskWire]) -> Result<Vec<Em
             depends_on,
             input_contract,
             output_contract,
+            verification_check,
         });
     }
     Ok(out)
@@ -303,6 +310,9 @@ fn row_to_schedule(r: &Row<'_>) -> Result<OfficeScheduleWire> {
     let subtasks = parse_employee_subtasks(r.get(12)?, 12)?;
     let total_steps = subtasks.len() as u32;
     let favorite = r.get::<_, i64>(13)? != 0;
+    let experimental = r.get::<_, i64>(14)? != 0;
+    let kill_date = r.get::<_, Option<String>>(15)?.map(|s| parse_utc(s, 15)).transpose()?;
+    let target_success_rate_pct = r.get::<_, Option<i64>>(16)?.map(|v| v.clamp(0, 100) as u8);
     Ok(OfficeScheduleWire {
         id: r.get(0)?,
         room_id: r.get(1)?,
@@ -323,6 +333,10 @@ fn row_to_schedule(r: &Row<'_>) -> Result<OfficeScheduleWire> {
         total_steps,
         active_session_id: None,
         active_step_title: None,
+        experimental,
+        kill_date,
+        target_success_rate_pct,
+        eval_summary: None,
     })
 }
 
@@ -1328,11 +1342,18 @@ impl Store {
             stmt.query_map([OFFICE_FEED_MAX_ITEMS as i64], row_to_feed_item)?.collect::<Result<Vec<_>>>()?
         };
 
-        let schedules = {
+        let mut schedules = {
             let sql = format!("SELECT {SCHEDULE_COLUMNS} FROM office_schedules ORDER BY created_at ASC, id ASC");
             let mut stmt = self.conn.prepare(&sql)?;
             stmt.query_map([], row_to_schedule)?.collect::<Result<Vec<_>>>()?
         };
+        for sched in &mut schedules {
+            if let Ok(summary) = self.employee_eval_summary(&sched.id, sched.kill_date, sched.target_success_rate_pct)
+                && (summary.total_runs > 0 || summary.kill_date_overdue)
+            {
+                sched.eval_summary = Some(summary);
+            }
+        }
 
         Ok(OfficeSnapshotWire { rooms, tasks, feed, schedules, total_pending_review })
     }
@@ -2078,6 +2099,7 @@ mod tests {
                         depends_on: vec![],
                         input_contract: Some("branch".into()),
                         output_contract: Some("test-report".into()),
+                        verification_check: None,
                     }],
                     favorite: Some(true),
                 },

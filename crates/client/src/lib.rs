@@ -556,7 +556,9 @@ impl State {
                     QueryResult::Done
                     | QueryResult::EmployeeDraft { .. }
                     | QueryResult::LocalWorkspaces { .. }
-                    | QueryResult::MediaUploadGrant { .. } => {}
+                    | QueryResult::MediaUploadGrant { .. }
+                    | QueryResult::OfficeEmployeeEval { .. }
+                    | QueryResult::ImpossibleEntries { .. } => {}
                     QueryResult::Error { message } => {
                         self.admin.error = Some(message.clone());
                         self.providers_loading = false;

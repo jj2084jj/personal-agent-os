@@ -172,8 +172,55 @@ async fn main() -> anyhow::Result<()> {
         }
         "skill" => skill(&args[1..], &dir)?,
         "stats" => {
-            let events = pao_store::Store::open(&dir.join("events.db"))?.events_after(0)?;
-            print!("{}", pao_host::stats::compute(&events));
+            let store = pao_store::Store::open(&dir.join("events.db"))?;
+            if args.iter().any(|a| a == "--employees") {
+                let snap = store.office_snapshot(&std::collections::HashMap::new())?;
+                if snap.schedules.is_empty() {
+                    println!("no AI Office employees registered");
+                } else {
+                    for s in snap.schedules {
+                        let sum = s.eval_summary.unwrap_or_default();
+                        let cost = sum.avg_cost_micros as f64 / 1_000_000.0;
+                        let dec = sum
+                            .mean_decision_latency_ms
+                            .map(|m| format!("{:.1}s", m as f64 / 1000.0))
+                            .unwrap_or_else(|| "-".into());
+                        let flag = if sum.kill_date_overdue {
+                            " [KILL_DATE_OVERDUE]"
+                        } else if sum.needs_improvement {
+                            " [NEEDS_IMPROVEMENT]"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            "{:<20} runs={:<3} ok={}% revert={}% avg_cost=${:.4} dec_lat={}{}",
+                            s.name, sum.total_runs, sum.success_rate_pct, sum.revert_rate_pct, cost, dec, flag
+                        );
+                    }
+                }
+            } else {
+                let events = store.events_after(0)?;
+                print!("{}", pao_host::stats::compute(&events));
+            }
+        }
+        "impossible" => {
+            let store = pao_store::Store::open(&dir.join("events.db"))?;
+            match args.get(1).map(String::as_str) {
+                Some("export") => print!("{}", store.render_impossible_markdown()?),
+                _ => {
+                    let entries = store.list_impossible_entries()?;
+                    if entries.is_empty() {
+                        println!("no impossible frontier entries recorded");
+                    } else {
+                        for e in entries {
+                            println!(
+                                "{}\t[{}]\t{}\t({} · attempts={})\tcheck={}",
+                                e.id, e.status, e.title, e.model_or_runtime, e.attempts, e.failed_check
+                            );
+                        }
+                    }
+                }
+            }
         }
         _ => println!("{USAGE}"),
     }

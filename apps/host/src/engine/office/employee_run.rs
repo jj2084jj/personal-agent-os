@@ -31,7 +31,16 @@ impl Engine {
         AgentKind::Claude
     }
 
-    pub(in crate::engine) fn trigger_employee_subtask_run(&mut self, schedule: OfficeScheduleWire) -> Res {
+    pub(in crate::engine) fn trigger_employee_subtask_run(
+        &mut self,
+        mut schedule: OfficeScheduleWire,
+        extra_prompt: Option<String>,
+    ) -> Res {
+        if let Some(extra) = extra_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(first) = schedule.subtasks.first_mut()
+        {
+            first.prompt = format!("{}\n\n[사용자 추가 지시사항]\n{extra}", first.prompt);
+        }
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
         let workspace = match self.resolve_schedule_workspace(&schedule.id) {
             Ok(ws) => ws,
@@ -155,6 +164,11 @@ impl Engine {
             step.title,
             step_idx + 1,
         );
+        if let Some(check) = step.verification_check.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            wire_prompt.push_str(&format!(
+                "\n\n[완료 검증 기준 (DoD)]\n{check}\n반드시 위 검증 기준을 통과했는지 확인한 뒤 완료 보고하세요."
+            ));
+        }
         if step_idx > 0
             && let Some(prev) = prev_context.filter(|p| !p.trim().is_empty())
         {
@@ -305,6 +319,14 @@ impl Engine {
                 }
             }
             StepOutcome::Finished(run) => {
+                self.record_employee_run_from_session(
+                    session_id,
+                    &run.schedule_id,
+                    "completed",
+                    run.steps.len() as u32,
+                    run.steps.len() as u32,
+                    None,
+                );
                 let _ = self.store.update_office_task_status(&run.office_task_id, OfficeTaskStatus::Done, None);
                 let _ = self.store.mark_office_schedule_ran(
                     &run.schedule_id,
@@ -379,6 +401,14 @@ impl Engine {
         let Some(run) = self.employee_runs.remove(&session_id) else {
             return Ok(());
         };
+        self.record_employee_run_from_session(
+            session_id,
+            &run.schedule_id,
+            "failed",
+            run.current_step as u32,
+            run.steps.len() as u32,
+            Some(truncate_bubble(reason)),
+        );
         let _ = self.store.update_office_task_status(&run.office_task_id, OfficeTaskStatus::OnHold, Some(reason));
         let _ = self.store.mark_office_schedule_ran(&run.schedule_id, now_utc(), "failed", Some(&run.office_task_id));
         if !self.room_has_other_active_work(&run.room_id, Some(session_id)) {
