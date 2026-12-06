@@ -708,13 +708,17 @@ impl Engine {
                 let workspace = match scope {
                     OwnershipScope::Owner => workspace,
                     OwnershipScope::Device { device_id, .. } => {
+                        let is_device_ws = device_id_from_workspace(&workspace, &self.cfg.data_dir).is_some()
+                            || workspace.to_string_lossy().contains("pao-office-schedules");
                         if crate::devices::local_cli_control(&self.cfg.data_dir, device_id)
+                            && !is_device_ws
                             && !workspace.as_os_str().is_empty()
                             && workspace != Path::new(".")
                         {
                             resolve_local_cli_workspace(&self.cfg.data_dir, &workspace)?
                         } else {
-                            resolve_device_workspace(&self.cfg.data_dir, device_id, &workspace, true)?
+                            let req_ws = if is_device_ws { Path::new("") } else { workspace.as_path() };
+                            resolve_device_workspace(&self.cfg.data_dir, device_id, req_ws, true)?
                         }
                     }
                 };
@@ -726,13 +730,17 @@ impl Engine {
             }
             Command::RunWorkflow { mut workflow } => {
                 if let OwnershipScope::Device { device_id, .. } = scope {
+                    let is_device_ws = device_id_from_workspace(&workflow.workspace, &self.cfg.data_dir).is_some()
+                        || workflow.workspace.to_string_lossy().contains("pao-office-schedules");
                     workflow.workspace = if crate::devices::local_cli_control(&self.cfg.data_dir, device_id)
+                        && !is_device_ws
                         && !workflow.workspace.as_os_str().is_empty()
                         && workflow.workspace != Path::new(".")
                     {
                         resolve_local_cli_workspace(&self.cfg.data_dir, &workflow.workspace)?
                     } else {
-                        resolve_device_workspace(&self.cfg.data_dir, device_id, &workflow.workspace, true)?
+                        let req_ws = if is_device_ws { Path::new("") } else { workflow.workspace.as_path() };
+                        resolve_device_workspace(&self.cfg.data_dir, device_id, req_ws, true)?
                     };
                 }
                 self.start_workflow_for(workflow, scope.clone())
