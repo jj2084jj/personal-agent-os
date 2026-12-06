@@ -551,7 +551,7 @@ impl Engine {
                     None => format!("직원/정기 작업 즉시 실행: {}", sched.name),
                 };
                 let _ = self.store.append_office_feed(&sched.room_id, "", actor, &feed_msg, "info");
-                self.trigger_office_schedule(sched, cleaned_extra)
+                self.trigger_office_schedule(sched, cleaned_extra, scope.clone())
             }
             cmd @ (Command::ProposeEmployeeImprovement { .. }
             | Command::ApplyEmployeeImprovement { .. }
@@ -575,7 +575,7 @@ impl Engine {
             if self.is_schedule_running(&sched.id) {
                 continue;
             }
-            if let Err(outcome) = self.trigger_office_schedule(sched.clone(), None) {
+            if let Err(outcome) = self.trigger_office_schedule(sched.clone(), None, OwnershipScope::Owner) {
                 tracing::warn!(schedule_id = %sched.id, ?outcome, "due office schedule failed to launch");
             }
         }
@@ -586,10 +586,11 @@ impl Engine {
         &mut self,
         schedule: OfficeScheduleWire,
         extra_prompt: Option<String>,
+        scope: OwnershipScope,
     ) -> Res {
         self.ensure_office_rooms_seeded().map_err(office_store_err)?;
         if !schedule.subtasks.is_empty() {
-            return self.trigger_employee_subtask_run(schedule, extra_prompt);
+            return self.trigger_employee_subtask_run(schedule, extra_prompt, scope);
         }
         let workspace = match self.resolve_schedule_workspace(&schedule.id) {
             Ok(ws) => ws,
@@ -636,7 +637,7 @@ impl Engine {
             office_task_id: None,
         };
 
-        match self.start_workflow_with_schedule(spec, OwnershipScope::Owner, Some(schedule.id.clone())) {
+        match self.start_workflow_with_schedule(spec, scope, Some(schedule.id.clone())) {
             Ok(outcome) => {
                 let wf_id = match &outcome {
                     Outcome::Ok { session_id: Some(id), .. } => Some(*id),

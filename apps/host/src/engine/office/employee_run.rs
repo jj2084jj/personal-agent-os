@@ -35,6 +35,7 @@ impl Engine {
         &mut self,
         mut schedule: OfficeScheduleWire,
         extra_prompt: Option<String>,
+        scope: OwnershipScope,
     ) -> Res {
         if let Some(extra) = extra_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())
             && let Some(first) = schedule.subtasks.first_mut()
@@ -60,7 +61,7 @@ impl Engine {
 
         let agent = self.select_employee_agent();
         let emp_sid = Uuid::now_v7();
-        self.record_owner(emp_sid, OwnershipScope::Owner);
+        self.record_owner(emp_sid, scope);
         self.emit(
             emp_sid,
             None,
