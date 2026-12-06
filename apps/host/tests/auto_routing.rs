@@ -8,7 +8,6 @@ use pao_host::engine::{Config, PROVIDER_APPROVALS_FILE, ROUTING_PREFS_FILE, load
 use pao_host::stats::{ProviderUsageTotals, compute_provider_usage};
 use pao_protocol::*;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 fn tmp(prefix: &str) -> PathBuf {
     common::tmp(prefix)
@@ -330,22 +329,37 @@ async fn complex_auto_request_proposes_plan_and_waits_for_owner_confirmation() {
     };
 
     h.send(sid, "새로운 알림 모듈을 설계하고 구현 후 테스트까지 진행해줘").await;
+    let plan_route = h.wait(|b| matches!(b, EventBody::RouteAssigned { .. })).await;
+    let EventBody::RouteAssigned { attribution: plan_attr } = plan_route.body else { unreachable!() };
+    assert_eq!(plan_attr.tier, "reasoning");
+    assert_eq!(plan_attr.model, "mock-reasoning");
+
     let proposed = h.wait(|b| matches!(b, EventBody::WorkflowPlanProposed { .. })).await;
     let EventBody::WorkflowPlanProposed { plan_id, steps, requires_confirmation, .. } = proposed.body else {
         unreachable!()
     };
     assert!(requires_confirmation, "complex_plan_confirm defaults to true");
-    assert!(steps.len() >= 3, "expected multi-step plan: {steps:?}");
-    assert!(steps.iter().any(|s| s.tier == "fast"));
-    assert!(steps.iter().any(|s| s.tier == "reasoning"));
-    assert!(steps.iter().any(|s| s.tier == "coding"));
+    assert_eq!(steps.len(), 1, "single-parent /plan uses one parent execution step: {steps:?}");
+    assert_eq!(steps[0].id, "parent-run");
+    assert_eq!(steps[0].tier, "coding");
+    assert_eq!(steps[0].model, "mock-coding");
     h.state(TaskState::Completed).await;
 
-    // Workflow MUST NOT start before Owner confirmation.
+    // Single-parent /plan mode MUST NOT spawn child workflow sessions.
     assert!(
         !h.events().iter().any(|e| matches!(e.body, EventBody::WorkflowStarted { .. })),
-        "workflow must not start before confirmation"
+        "single-parent /plan mode must not spawn child workflows"
     );
+
+    // Owner can answer clarifying questions directly inside the parent chat before approving.
+    h.send(sid, "1. 푸시 알림 위주로 구현하고 2. 단위 테스트도 추가해줘").await;
+    let followup_route = h.wait(|b| matches!(b, EventBody::RouteAssigned { .. })).await;
+    let EventBody::RouteAssigned { attribution: follow_attr } = followup_route.body else { unreachable!() };
+    assert_eq!(follow_attr.tier, "reasoning");
+    let followup_msg = h.wait(|b| matches!(b, EventBody::AgentMessage { .. })).await;
+    let EventBody::AgentMessage { text: follow_text } = followup_msg.body else { unreachable!() };
+    assert!(follow_text.contains("푸시 알림 위주"), "follow-up reply must reach parent session: {follow_text}");
+    h.state(TaskState::Completed).await;
 
     // Mismatched session_id must be rejected without consuming the pending plan.
     let bad = h
@@ -354,33 +368,111 @@ async fn complex_auto_request_proposes_plan_and_waits_for_owner_confirmation() {
     assert!(matches!(bad, Outcome::Err { code: ErrorCode::NotFound, .. }), "{bad:?}");
     assert!(!h.events().iter().any(|e| matches!(e.body, EventBody::WorkflowStarted { .. })));
 
-    // Approving with the owning session starts and completes the multi-step workflow.
-    let Outcome::Ok { session_id: Some(wf_id), .. } =
+    // Approving runs execution inside the SAME parent session (`sid`), without spawning child sessions.
+    let Outcome::Ok { session_id: Some(exec_sid), .. } =
         h.cmd(Command::RespondWorkflowPlan { session_id: sid, plan_id: plan_id.clone(), approve: true }).await
     else {
-        panic!("approving workflow plan must return workflow id");
+        panic!("approving plan must succeed");
     };
+    assert_eq!(exec_sid, sid, "approved /plan execution must stay in the parent session");
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let HostMsg::Event(ev) = h.live.recv().await.unwrap() else { continue };
-            if ev.session_id == wf_id && matches!(ev.body, EventBody::WorkflowFinished { ok: true, .. }) {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("approved auto workflow did not finish");
+    let exec_route = h.wait(|b| matches!(b, EventBody::RouteAssigned { .. })).await;
+    let EventBody::RouteAssigned { attribution: exec_attr } = exec_route.body else { unreachable!() };
+    assert_eq!(exec_attr.tier, "coding");
+    assert_eq!(exec_attr.model, "mock-coding");
+    h.wait(|b| matches!(b, EventBody::AgentMessage { .. })).await;
+    h.state(TaskState::Completed).await;
 
     let evs = h.events();
     assert!(evs.iter().any(|e| {
         e.session_id == sid
             && matches!(&e.body, EventBody::WorkflowPlanResolved { plan_id: pid, approved: true } if pid == &plan_id)
     }));
-    assert!(evs.iter().any(|e| e.session_id == wf_id && matches!(e.body, EventBody::WorkflowStarted { .. })));
-    let step_routes =
-        evs.iter().filter(|e| e.session_id != sid && matches!(e.body, EventBody::RouteAssigned { .. })).count();
-    assert!(step_routes >= steps.len(), "expected per-step RouteAssigned events, got {step_routes}");
+    assert!(
+        !evs.iter().any(|e| matches!(e.body, EventBody::WorkflowStarted { .. })),
+        "single-parent /plan mode must never start child workflows"
+    );
+    let session_count = evs.iter().filter(|e| matches!(e.body, EventBody::SessionCreated { .. })).count();
+    assert_eq!(session_count, 1, "expected only 1 parent session, got {session_count}");
+}
+
+#[tokio::test]
+async fn explicit_plan_command_supports_natural_approval_and_dev_prompt_avoids_office_hijack() {
+    let dir = tmp("pao-explicit-plan");
+    let cfg = Config::new(dir.join("data"));
+    let mut h = boot_with(dir, cfg).await;
+
+    // 1. Manual session uses `/plan ...`, accepts natural-language approval, and returns to normal mode afterward.
+    let Outcome::Ok { session_id: Some(manual_sid), .. } = h
+        .cmd(Command::CreateSession {
+            agent: AgentKind::Mock,
+            model: Some("mock-default".into()),
+            workspace: h.ws.clone(),
+        })
+        .await
+    else {
+        panic!("manual session creation must succeed");
+    };
+
+    h.send(manual_sid, "/plan 로그인 버그 원인을 분석하고 고쳐줘").await;
+    let proposed = h.wait(|b| matches!(b, EventBody::WorkflowPlanProposed { .. })).await;
+    let EventBody::WorkflowPlanProposed { plan_id, steps, .. } = proposed.body else { unreachable!() };
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].tier, "manual");
+    h.state(TaskState::Completed).await;
+
+    h.send(manual_sid, "진행해줘").await;
+    let exec_msg = h.wait(|b| matches!(b, EventBody::AgentMessage { .. })).await;
+    let EventBody::AgentMessage { text: exec_text } = exec_msg.body else { unreachable!() };
+    assert!(exec_text.contains("실행 시작"), "natural approval must run execution turn: {exec_text}");
+    h.state(TaskState::Completed).await;
+
+    // After execution begins, subsequent turns are normal manual turns (no `/plan` prompt wrapper).
+    h.send(manual_sid, "고마워").await;
+    let normal_msg = h.wait(|b| matches!(b, EventBody::AgentMessage { .. })).await;
+    let EventBody::AgentMessage { text: normal_text } = normal_msg.body else { unreachable!() };
+    assert!(!normal_text.contains("PAO /plan"), "plan mode must clear after approval: {normal_text}");
+    h.state(TaskState::Completed).await;
+
+    // 2. When `complex_plan_confirm` is disabled, a coding prompt containing "개발" must NOT be
+    // hijacked into the default `개발` AI Office room workflow and runs directly on the parent session.
+    let Outcome::Ok { .. } = h
+        .cmd(Command::UpdateRoutingPreferences {
+            preferences: RoutingPreferencesWire { complex_plan_confirm: false, ..RoutingPreferencesWire::default() },
+        })
+        .await
+    else {
+        panic!("updating routing preferences must succeed");
+    };
+
+    let Outcome::Ok { session_id: Some(auto_sid), .. } = h
+        .cmd(Command::CreateSession {
+            agent: AgentKind::Mock,
+            model: Some(AUTO_MODEL_ID.into()),
+            workspace: h.ws.clone(),
+        })
+        .await
+    else {
+        panic!("auto session creation must succeed");
+    };
+
+    h.send(auto_sid, "새로운 알림 모듈을 설계하고 개발 후 테스트까지 진행해줘").await;
+    let direct_route = h.wait(|b| matches!(b, EventBody::RouteAssigned { .. })).await;
+    let EventBody::RouteAssigned { attribution } = direct_route.body else { unreachable!() };
+    assert_eq!(attribution.tier, "coding");
+    assert_eq!(attribution.model, "mock-coding");
+    h.wait(|b| matches!(b, EventBody::AgentMessage { .. })).await;
+    h.state(TaskState::Completed).await;
+
+    let evs = h.events();
+    assert!(evs.iter().any(|e| {
+        e.session_id == manual_sid
+            && matches!(&e.body, EventBody::WorkflowPlanResolved { plan_id: pid, approved: true } if pid == &plan_id)
+    }));
+    assert!(
+        !evs.iter().any(|e| matches!(e.body, EventBody::WorkflowStarted { .. })),
+        "neither /plan nor non-office '개발' prompt may trigger child workflows"
+    );
 }
 
 #[test]

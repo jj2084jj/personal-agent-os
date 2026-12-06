@@ -3,6 +3,7 @@
 //! and kept free of UI types so a SwiftUI fallback could reuse it (ADR-007).
 
 pub mod facade;
+pub mod media_upload;
 
 pub use pao_vault::{pao_home, zeroize_bytes, zeroize_string};
 
@@ -47,6 +48,7 @@ pub enum Target {
 /// host answers; the host deduplicates by `cmd_id`, so a resend never runs twice.
 pub struct Connection {
     tx: UnboundedSender<Outgoing>,
+    rt: tokio::runtime::Handle,
 }
 
 enum Outgoing {
@@ -64,7 +66,11 @@ impl Connection {
         let (tx, cmd_rx) = unbounded_channel();
         let (ev_tx, ev_rx) = unbounded_channel();
         rt.spawn(run(target, cmd_rx, ev_tx));
-        (Self { tx }, ev_rx)
+        (Self { tx, rt: rt.clone() }, ev_rx)
+    }
+
+    pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.rt.clone()
     }
 
     pub fn send(&self, cmd: Command) -> CommandId {
@@ -446,6 +452,7 @@ pub struct State {
     pub connected: bool,
     pub is_owner: bool,
     pub office_access: OfficeAccessLevel,
+    pub local_cli_control: bool,
     pub status: String,
     pub last_error: Option<String>,
     pub sessions: Vec<Session>,
@@ -464,6 +471,7 @@ impl Default for State {
             connected: false,
             is_owner: true,
             office_access: OfficeAccessLevel::Off,
+            local_cli_control: false,
             status: String::new(),
             last_error: None,
             sessions: Vec::new(),
@@ -502,9 +510,10 @@ impl State {
                 self.status = format!("reconnecting… ({why})");
                 self.providers_loading = false;
             }
-            ClientEvent::Host(HostMsg::Welcome { is_owner, office_access, .. }) => {
+            ClientEvent::Host(HostMsg::Welcome { is_owner, office_access, local_cli_control, .. }) => {
                 self.is_owner = *is_owner;
                 self.office_access = if *is_owner { OfficeAccessLevel::Manage } else { *office_access };
+                self.local_cli_control = if *is_owner { true } else { *local_cli_control };
                 if !self.is_owner && !self.office_access.can_read() {
                     self.office = OfficeSnapshotWire::default();
                     self.audit.retain(|ev| !matches!(ev.body, EventBody::OfficeStateUpdated { .. }));
@@ -544,7 +553,10 @@ impl State {
                             self.office = snapshot.clone();
                         }
                     }
-                    QueryResult::Done => {}
+                    QueryResult::Done
+                    | QueryResult::EmployeeDraft { .. }
+                    | QueryResult::LocalWorkspaces { .. }
+                    | QueryResult::MediaUploadGrant { .. } => {}
                     QueryResult::Error { message } => {
                         self.admin.error = Some(message.clone());
                         self.providers_loading = false;
@@ -576,6 +588,10 @@ impl State {
                     self.office = OfficeSnapshotWire::default();
                     self.audit.retain(|ev| !matches!(ev.body, EventBody::OfficeStateUpdated { .. }));
                 }
+                return;
+            }
+            EventBody::DeviceLocalCliControlChanged { enabled, .. } => {
+                self.local_cli_control = if self.is_owner { true } else { *enabled };
                 return;
             }
             EventBody::WorkflowStarted { spec, parent_session_id, batch_approved, office_room_id, office_task_id } => {
@@ -913,6 +929,7 @@ mod tests {
             risk: Risk::High,
             action_hash: "h".into(),
             expires_at: 0,
+            warning: None,
         };
         for e in [
             ev(
@@ -1365,6 +1382,7 @@ mod artifact_tests {
             latest_seq: 10,
             is_owner: false,
             office_access: OfficeAccessLevel::Off,
+            local_cli_control: false,
         }));
         assert!(!st.is_owner);
         assert_eq!(st.office_access, OfficeAccessLevel::Off);
@@ -1527,6 +1545,7 @@ mod artifact_tests {
             latest_seq: 11,
             is_owner: true,
             office_access: OfficeAccessLevel::Off,
+            local_cli_control: false,
         }));
         assert!(st.is_owner);
         assert_eq!(st.office_access, OfficeAccessLevel::Manage);

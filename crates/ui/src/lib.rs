@@ -8,6 +8,8 @@ pub mod input;
 pub mod markdown;
 pub mod motion;
 pub mod native_ios_input;
+pub mod native_ios_picker;
+pub mod native_notifications;
 mod office;
 pub mod tokens;
 
@@ -22,8 +24,9 @@ use icons::{LucideIcon, lucide_icon};
 use input::{EscapePressed, Submitted, TextInput, selectable_text, selectable_text_fit};
 use pao_client::facade::{
     ActiveSessionVm, AdminResource, AppFacade, AppIntent, AppSection, AppSnapshot, AppearanceMode,
-    DEFAULT_CHAT_PAGE_SIZE, DispatchAck, FacadeError, MediaViewState, MediaViewVm, SessionMode, SessionSummaryVm,
-    UnifiedWorkflowCardVm, agent_display_label, agent_short_label, auto_assign_session_mode, is_always_ask_tool,
+    DEFAULT_CHAT_PAGE_SIZE, DispatchAck, FacadeError, InAppAlertVm, MediaViewState, MediaViewVm, SessionMode,
+    SessionNotificationBadge, SessionSummaryVm, UnifiedWorkflowCardVm, agent_display_label, agent_short_label,
+    auto_assign_session_mode,
 };
 use pao_client::{ClientEvent, Connection, Item, TurnMetrics};
 use pao_protocol::*;
@@ -47,12 +50,6 @@ const IS_REMOTE_IOS: bool = true;
 const IS_REMOTE_IOS: bool = false;
 
 actions!(pao_ui, [StopGeneration, OpenSettings, NewSession, FocusSearch, ToggleAside]);
-
-const UI_AGENTS: &[(AgentKind, &str, &str)] = &[
-    (AgentKind::Claude, "Claude Code", "Claude"),
-    (AgentKind::Agy, "Antigravity (agy)", "agy"),
-    (AgentKind::Codex, "Codex CLI", "Codex"),
-];
 
 const AUTO_MODEL_OPTION_LABEL: &str = "Auto · 작업별 자동 배정";
 
@@ -182,6 +179,106 @@ impl AccountForm {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct SubtaskDraftRow {
+    pub id: String,
+    pub title: Entity<TextInput>,
+    pub prompt: Entity<TextInput>,
+    pub prompt_scroll: ScrollHandle,
+    pub assignee_employee_id: Option<String>,
+    pub depends_on: Vec<String>,
+    pub input_contract: Option<String>,
+    pub output_contract: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubtaskEditorTarget {
+    HireModal,
+    OfficeSchedule,
+}
+
+pub(crate) fn default_employee_avatar_key() -> String {
+    avatars::EMPLOYEE_AVATAR_PRESETS.first().map(|(k, _)| (*k).to_string()).unwrap_or_else(|| "emp-writer".into())
+}
+
+pub(crate) fn new_subtask_row(
+    wire: Option<&EmployeeSubtaskWire>,
+    idx: usize,
+    cx: &mut Context<ChatApp>,
+) -> SubtaskDraftRow {
+    let id =
+        wire.map(|w| w.id.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("step-{}", idx + 1));
+    let initial_title = wire.map(|w| w.title.as_str()).unwrap_or("");
+    let initial_prompt = wire.map(|w| w.prompt.as_str()).unwrap_or("");
+    let title = cx.new(|cx| TextInput::new(cx, "하위 작업 제목 (예: 자료 수집 및 정리)", initial_title).single_line());
+    let prompt = cx.new(|cx| TextInput::new(cx, "이 단계에서 직원이 수행할 지시 내용", initial_prompt));
+    SubtaskDraftRow {
+        id,
+        title,
+        prompt,
+        prompt_scroll: ScrollHandle::new(),
+        assignee_employee_id: wire.and_then(|w| w.assignee_employee_id.clone()),
+        depends_on: wire.map(|w| w.depends_on.clone()).unwrap_or_default(),
+        input_contract: wire.and_then(|w| w.input_contract.clone()),
+        output_contract: wire.and_then(|w| w.output_contract.clone()),
+    }
+}
+
+pub(crate) fn collect_subtask_wires(rows: &[SubtaskDraftRow], cx: &App) -> Vec<EmployeeSubtaskWire> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(i, row)| {
+            let raw_title = row.title.read(cx).text().trim().to_string();
+            let raw_prompt = row.prompt.read(cx).text().trim().to_string();
+            if raw_title.is_empty() && raw_prompt.is_empty() {
+                return None;
+            }
+            let title = if raw_title.is_empty() { format!("단계 {}", i + 1) } else { raw_title };
+            let prompt = if raw_prompt.is_empty() { title.clone() } else { raw_prompt };
+            Some(EmployeeSubtaskWire {
+                id: if row.id.trim().is_empty() { format!("step-{}", i + 1) } else { row.id.clone() },
+                title,
+                prompt,
+                assignee_employee_id: row.assignee_employee_id.clone(),
+                depends_on: row.depends_on.clone(),
+                input_contract: row.input_contract.clone(),
+                output_contract: row.output_contract.clone(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn render_progress_gauge(done: u32, total: u32, t: &DesignTokens) -> AnyElement {
+    let safe_total = total.max(1);
+    let pct = (done as f32 / safe_total as f32).clamp(0.0, 1.0);
+    let fill_color = if done >= safe_total { t.status_ok } else { t.text_accent };
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(56.))
+                .h(px(6.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(t.surface_strong)
+                .child(div().h_full().w(relative(pct)).rounded_full().bg(fill_color)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_secondary)
+                .child(format!("{done}/{safe_total}")),
+        )
+        .into_any_element()
+}
+
 pub struct ChatApp {
     facade: AppFacade<Connection>,
     connector: Option<Connector>,
@@ -198,6 +295,8 @@ pub struct ChatApp {
     draft_model: Option<String>,
     scroll: ScrollHandle,
     composer_scroll: ScrollHandle,
+    fav_body_scroll: ScrollHandle,
+    hire_manual_scroll: ScrollHandle,
     theme: DesignTokens,
     /// Phone layout: model picker collapses into a compact header pill until tapped.
     show_model_picker: bool,
@@ -239,10 +338,10 @@ pub struct ChatApp {
     favorite_skills: HashSet<String>,
     /// Custom model input for the active session & composer model menu.
     model_input: Entity<TextInput>,
-    /// Custom model input for personal default settings (`UX-A03` single mount).
-    draft_model_input: Entity<TextInput>,
-    /// Dedicated custom model input for the top "새 세션 만들기" card (`UX-A03` single mount).
-    new_session_model_input: Entity<TextInput>,
+    /// Whether the inline local folder picker inside `aside_nav` is expanded.
+    show_workspace_picker: bool,
+    /// Explicitly selected platform tab inside `composer-model-menu`, if overridden from active session.
+    model_menu_profile_id: Option<String>,
     /// Skill path input for installing new skills.
     skill_path_input: Entity<TextInput>,
     /// Last user prompt dispatched in the active session for quick retry (`UX-A06`).
@@ -254,6 +353,21 @@ pub struct ChatApp {
     connection_gen: u64,
     /// Local editor/form inputs for `AI 사무실` (`crates/ui/src/office.rs`).
     office_ui: office::OfficeUiState,
+    /// "채팅에서 바로 직원 고용" 모달 상태
+    show_hire_modal: bool,
+    hire_name_input: Entity<TextInput>,
+    hire_manual_input: Entity<TextInput>,
+    hire_cron_input: Entity<TextInput>,
+    hire_room_id: Option<String>,
+    hire_scheduled: bool,
+    hire_favorite: bool,
+    hire_avatar_key: String,
+    hire_subtasks: Vec<SubtaskDraftRow>,
+    hire_draft_applied: bool,
+    hire_error: Option<String>,
+    /// Files attached to the next chat message (images, videos, documents).
+    attached_files: Vec<PathBuf>,
+    pending_uploads: usize,
 }
 
 fn image_format(p: &Path) -> Option<ImageFormat> {
@@ -268,6 +382,40 @@ fn image_format(p: &Path) -> Option<ImageFormat> {
 
 fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+}
+
+fn strip_uuid_prefix(s: &str) -> &str {
+    // Matches canonical UUID (`8-4-4-4-12` hex + `-` = 36 chars) followed by `_`.
+    if let Some((head, tail)) = s.split_once('_')
+        && head.len() == 36
+    {
+        let parts: Vec<&str> = head.split('-').collect();
+        if parts.len() == 5
+            && [8usize, 4, 4, 4, 12].iter().enumerate().all(|(idx, &expected)| {
+                parts[idx].len() == expected && parts[idx].bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            && !tail.is_empty()
+        {
+            return tail;
+        }
+    }
+    s
+}
+
+/// Strips server `upl_<32hex>_` and iOS picker `<uuid>_` temp prefixes for readable chip/toast labels.
+pub(crate) fn display_attachment_name(p: &Path) -> String {
+    let raw = file_name(p);
+    let mut s = raw.as_str();
+    if let Some(rest) = s.strip_prefix("upl_")
+        && let Some((hex_id, tail)) = rest.split_once('_')
+        && hex_id.len() == 32
+        && hex_id.bytes().all(|b| b.is_ascii_hexdigit())
+        && !tail.is_empty()
+    {
+        s = tail;
+    }
+    s = strip_uuid_prefix(s);
+    if s.is_empty() { raw } else { s.to_string() }
 }
 
 fn session_display_name(s: &SessionSummaryVm) -> String {
@@ -470,13 +618,63 @@ fn model_display_label(model: Option<&str>) -> String {
 }
 
 fn provider_agent_kind(p: &ProviderStatusWire) -> AgentKind {
-    if p.id == "agy-cli" || p.provider == "antigravity" {
+    if p.id == "agy-cli" || p.provider == "antigravity" || p.provider == "google" || p.id.starts_with("google") {
         AgentKind::Agy
-    } else if p.id == "codex-cli" || p.provider == "openai" {
+    } else if p.id == "codex-cli" || p.provider == "openai" || p.id.starts_with("openai") || p.id.starts_with("codex") {
         AgentKind::Codex
     } else {
         AgentKind::Claude
     }
+}
+
+/// Returns `true` when `model_id` belongs to `agent` (or is empty / `Auto`).
+fn model_matches_agent(agent: AgentKind, model_id: &str) -> bool {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() || is_auto_model(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match agent {
+        AgentKind::Claude | AgentKind::Mock => {
+            lower.contains("claude") || matches!(lower.as_str(), "sonnet" | "opus" | "haiku")
+        }
+        AgentKind::Agy => lower.contains("gemini") || lower.contains("agy"),
+        AgentKind::Codex => {
+            lower.contains("gpt")
+                || lower.contains("codex")
+                || lower.starts_with("o1")
+                || lower.starts_with("o3")
+                || lower.starts_with("o4")
+        }
+    }
+}
+
+/// Drops stale or cross-platform model IDs so chat badges and pickers never display an unrelated runtime's model.
+fn sanitized_model_for_chat<'a>(
+    raw_model: Option<&'a str>,
+    provider: Option<&ProviderStatusWire>,
+    agent: AgentKind,
+) -> Option<&'a str> {
+    let trimmed = raw_model?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_auto_model(trimmed) {
+        return raw_model;
+    }
+    if let Some(p) = provider {
+        let p_agent = provider_agent_kind(p);
+        if !model_matches_agent(p_agent, trimmed) {
+            return None;
+        }
+        if !p.models.is_empty()
+            && !p.models.iter().any(|pm| pm.model_id == trimmed && model_matches_agent(p_agent, &pm.model_id))
+        {
+            return None;
+        }
+        return raw_model;
+    }
+    model_matches_agent(agent, trimmed).then_some(trimmed)
 }
 
 fn provider_display_name(p: &ProviderStatusWire) -> &str {
@@ -490,6 +688,7 @@ fn selectable_providers(providers: &[ProviderStatusWire]) -> Vec<&ProviderStatus
 
 /// Builds the model options for a connected platform, always prepending the per-platform `Auto` entry (`ORCH-07`).
 fn provider_model_options(provider: &ProviderStatusWire) -> Vec<ProviderModelWire> {
+    let agent = provider_agent_kind(provider);
     let mut out = Vec::with_capacity(provider.models.len() + 2);
     out.push(ProviderModelWire {
         model_id: AUTO_MODEL_ID.to_string(),
@@ -497,23 +696,26 @@ fn provider_model_options(provider: &ProviderStatusWire) -> Vec<ProviderModelWir
         verification: "verified".to_string(),
         failure_reason: None,
     });
-    if provider.models.is_empty() {
+    let matching_models: Vec<ProviderModelWire> = provider
+        .models
+        .iter()
+        .filter(|m| !is_auto_model(&m.model_id) && model_matches_agent(agent, &m.model_id))
+        .cloned()
+        .collect();
+    if matching_models.is_empty() {
+        let fallback_id = if model_matches_agent(agent, &provider.default_model) {
+            provider.default_model.clone()
+        } else {
+            String::new()
+        };
         out.push(ProviderModelWire {
-            model_id: provider.default_model.clone(),
-            label: if provider.default_model.is_empty() {
-                "기본".to_string()
-            } else {
-                provider.default_model.clone()
-            },
+            model_id: fallback_id.clone(),
+            label: if fallback_id.is_empty() { "기본".to_string() } else { fallback_id },
             verification: "candidate".to_string(),
             failure_reason: None,
         });
     } else {
-        for m in &provider.models {
-            if !is_auto_model(&m.model_id) {
-                out.push(m.clone());
-            }
-        }
+        out.extend(matching_models);
     }
     out
 }
@@ -659,10 +861,34 @@ fn reorder_fallback_priority(priority: &[String], profile_id: &str, move_up: boo
     next
 }
 
-/// Security UX invariant: credential login, handoff resume, and final blog publish
-/// must always be approved one action at a time (never via ApproveForSession).
-fn allows_session_approval(tool: &str) -> bool {
-    !is_always_ask_tool(tool)
+/// Controls whether the iOS native UIKit `UITextView` composer overlay should be visible.
+/// Must return `false` whenever any navigation drawer, dropdown, favorites tray, or modal
+/// (`show_hire_modal`, `renaming_session`, `account_form`) is active over the chat screen.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_show_native_composer(
+    in_chat_view: bool,
+    aside_open: bool,
+    select_open: bool,
+    favorites_tray_open: bool,
+    hire_modal_open: bool,
+    renaming_session: bool,
+    account_form_open: bool,
+    has_transport: bool,
+) -> bool {
+    in_chat_view
+        && !aside_open
+        && !select_open
+        && !favorites_tray_open
+        && !hire_modal_open
+        && !renaming_session
+        && !account_form_open
+        && has_transport
+}
+
+/// Security UX invariant: credential login, handoff resume, final blog publish,
+/// and high-risk CLI/package/git actions (`ORCH-20`) must always be approved one time.
+fn allows_session_approval(req: &ApprovalRequest) -> bool {
+    pao_client::facade::allows_session_approval(req)
 }
 
 /// Translates technical tool names and inputs into clear Korean action labels and
@@ -675,6 +901,28 @@ fn friendly_approval_title(req: &ApprovalRequest) -> (String, String) {
         "Bash" => {
             let cmd = field("command").map(|s| truncate_chars(s, 180)).unwrap_or_else(fallback_summary);
             ("터미널 명령 실행".into(), cmd)
+        }
+        "mcp__pao__git_run" => {
+            let action = field("action").unwrap_or("git");
+            let args = req
+                .input
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            let target = if args.is_empty() { format!("git {action}") } else { format!("git {action} {args}") };
+            ("Git 작업 실행 (Host 중계)".into(), truncate_chars(&target, 180))
+        }
+        "mcp__pao__pkg_install" => {
+            let mgr = field("manager").unwrap_or("pkg");
+            let pkgs = req
+                .input
+                .get("packages")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            let target = if pkgs.is_empty() { mgr.to_string() } else { format!("{mgr}: {pkgs}") };
+            ("패키지 설치 (Host 샌드박스)".into(), truncate_chars(&target, 180))
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
             let path = field("file_path")
@@ -788,6 +1036,19 @@ fn item_image(item: &Item) -> Option<PathBuf> {
 }
 
 impl ChatApp {
+    pub(crate) fn should_show_native_composer(&self) -> bool {
+        compute_show_native_composer(
+            self.view == View::Chat,
+            self.aside_open,
+            self.open_select.is_some(),
+            self.show_favorites_tray,
+            self.show_hire_modal,
+            self.renaming_session.is_some(),
+            self.account_form.is_some(),
+            self.facade.has_transport(),
+        )
+    }
+
     fn new(
         conn: Option<(Connection, UnboundedReceiver<ClientEvent>)>,
         connector: Option<Connector>,
@@ -814,12 +1075,11 @@ impl ChatApp {
         let model_input = cx.new(|cx| {
             TextInput::new(cx, "직접 모델 ID 입력 (예: claude-sonnet-4-5, gemini-2.5-pro, o3)", "").single_line()
         });
-        let draft_model_input =
-            cx.new(|cx| TextInput::new(cx, "직접 모델 ID 입력 (비우면 선택 프리셋/기본값)", "").single_line());
-        let new_session_model_input =
-            cx.new(|cx| TextInput::new(cx, "새 세션 커스텀 모델 ID (선택)", "").single_line());
         let skill_path_input =
             cx.new(|cx| TextInput::new(cx, "스킬 폴더 경로 (예: /path/to/my-skill)", "").single_line());
+        let hire_name_input = cx.new(|cx| TextInput::new(cx, "직원 이름 (예: 블로그 초안 작가)", "").single_line());
+        let hire_manual_input = cx.new(|cx| TextInput::new(cx, "직원 업무 매뉴얼(지침·선호 톤·주의사항)", ""));
+        let hire_cron_input = cx.new(|cx| TextInput::new(cx, "Cron 표현식 (예: 0 9 * * *)", "0 9 * * *").single_line());
         let office_ui = office::OfficeUiState::new(window, cx);
 
         cx.subscribe_in(&composer, window, |this, _, _: &Submitted, window, cx| this.send_message(window, cx)).detach();
@@ -828,12 +1088,22 @@ impl ChatApp {
         cx.subscribe_in(&rename_input, window, |this, _, _: &Submitted, _, cx| this.commit_rename_session(cx)).detach();
         cx.subscribe_in(&model_input, window, |this, _, _: &Submitted, _, cx| this.apply_custom_session_model(cx))
             .detach();
-        cx.subscribe_in(&draft_model_input, window, |this, _, _: &Submitted, _, cx| this.apply_custom_draft_model(cx))
-            .detach();
-        cx.subscribe_in(&new_session_model_input, window, |this, _, _: &Submitted, _, cx| this.create_session(cx))
-            .detach();
+        cx.subscribe_in(&fav_label_input, window, |this, _, _: &Submitted, window, cx| {
+            window.focus(&this.fav_body_input.read(cx).focus_handle(cx), cx);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe_in(&fav_body_input, window, |this, _, _: &Submitted, window, cx| {
             this.add_favorite_from_settings(window, cx)
+        })
+        .detach();
+        cx.subscribe_in(&hire_name_input, window, |this, _, _: &Submitted, window, cx| {
+            window.focus(&this.hire_manual_input.read(cx).focus_handle(cx), cx);
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe_in(&hire_manual_input, window, |this, _, _: &Submitted, window, cx| {
+            this.submit_hire_employee(window, cx);
         })
         .detach();
         cx.subscribe_in(&skill_path_input, window, |this, _, _: &Submitted, _, cx| {
@@ -854,6 +1124,8 @@ impl ChatApp {
         .detach();
         // Keep the caret in view while the input grows past its max height.
         cx.observe(&composer, |this, _, _| this.composer_scroll.scroll_to_bottom()).detach();
+        cx.observe(&fav_body_input, |this, _, _| this.fav_body_scroll.scroll_to_bottom()).detach();
+        cx.observe(&hire_manual_input, |this, _, _| this.hire_manual_scroll.scroll_to_bottom()).detach();
         cx.observe_window_appearance(window, |this, window, cx| {
             let mode = this.facade.user_preferences().appearance;
             this.theme = DesignTokens::resolve(mode, window.appearance());
@@ -881,6 +1153,8 @@ impl ChatApp {
             draft_model: None,
             scroll: ScrollHandle::new(),
             composer_scroll: ScrollHandle::new(),
+            fav_body_scroll: ScrollHandle::new(),
+            hire_manual_scroll: ScrollHandle::new(),
             theme: DesignTokens::for_window_appearance(window.appearance()),
             show_model_picker: false,
             aside_open: !initial_compact,
@@ -906,15 +1180,30 @@ impl ChatApp {
             onboarding_error: None,
             favorite_skills: HashSet::new(),
             model_input,
-            draft_model_input,
-            new_session_model_input,
+            show_workspace_picker: false,
+            model_menu_profile_id: None,
             skill_path_input,
             last_sent_prompt: None,
             toast: None,
             toast_seq: 0,
             connection_gen: 0,
             office_ui,
+            show_hire_modal: false,
+            hire_name_input,
+            hire_manual_input,
+            hire_cron_input,
+            hire_room_id: None,
+            hire_scheduled: false,
+            hire_favorite: true,
+            hire_avatar_key: default_employee_avatar_key(),
+            hire_subtasks: Vec::new(),
+            hire_draft_applied: false,
+            hire_error: None,
+            attached_files: Vec::new(),
+            pending_uploads: 0,
         };
+        native_notifications::request_permission_once();
+        native_ios_picker::cleanup_stale_temp_files();
         if let Some((conn, events)) = conn {
             this.attach(conn, events, cx);
         }
@@ -925,6 +1214,24 @@ impl ChatApp {
         cx.spawn(async move |this, cx| {
             while focus_rx.recv().await.is_some() {
                 if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let (pick_tx, mut pick_rx) = tokio::sync::mpsc::unbounded_channel::<Result<PathBuf, String>>();
+        native_ios_picker::set_on_picked(move |res| {
+            let _ = pick_tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some(res) = pick_rx.recv().await {
+                let keep = this
+                    .update(cx, |app, cx| match res {
+                        Ok(local_path) => app.upload_and_attach_remote_file(local_path, cx),
+                        Err(msg) => app.show_toast(msg, cx),
+                    })
+                    .is_ok();
+                if !keep {
                     break;
                 }
             }
@@ -1003,6 +1310,9 @@ impl ChatApp {
             }
         }
         self.facade.on_event(&ev);
+        for os_note in self.facade.take_pending_os_notifications() {
+            native_notifications::send_local_notification(&os_note.title, &os_note.body);
+        }
         let offset = self.scroll.offset();
         let max_offset = self.scroll.max_offset();
         if max_offset.y > px(0.) && (max_offset.y + offset.y) > px(24.) {
@@ -1166,6 +1476,9 @@ impl ChatApp {
         let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Accounts));
         let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Providers));
         let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::RoutingPreferences));
+        if self.facade.local_cli_control() {
+            let _ = self.facade.dispatch(AppIntent::LoadLocalWorkspaces);
+        }
         cx.notify();
     }
 
@@ -1202,15 +1515,8 @@ impl ChatApp {
 
     fn resolve_draft_session_config(&self, cx: &Context<Self>) -> (AgentKind, Option<String>, Option<String>, PathBuf) {
         let workspace = PathBuf::from(self.workspace.read(cx).text().trim());
-        let typed_new = self.new_session_model_input.read(cx).text().trim().to_string();
-        let typed_draft = self.draft_model_input.read(cx).text().trim().to_string();
-        let model = if !typed_new.is_empty() {
-            Some(typed_new)
-        } else if !typed_draft.is_empty() {
-            Some(typed_draft)
-        } else {
-            self.draft_model.clone().or_else(|| self.facade.user_preferences().default_model.clone())
-        };
+        let raw_model = self.draft_model.clone().or_else(|| self.facade.user_preferences().default_model.clone());
+        let model = sanitized_model_for_chat(raw_model.as_deref(), None, self.draft_agent).map(str::to_string);
         (self.draft_agent, self.draft_profile_id.clone(), model, workspace)
     }
 
@@ -1243,20 +1549,6 @@ impl ChatApp {
         self.show_toast(format!("모델 설정: {label}"), cx);
     }
 
-    fn apply_custom_draft_model(&mut self, cx: &mut Context<Self>) {
-        let text = self.draft_model_input.read(cx).text().trim().to_string();
-        let model = (!text.is_empty()).then_some(text);
-        let label = model_display_label(model.as_deref());
-        self.draft_model = model.clone();
-        let mut prefs = self.facade.user_preferences().clone();
-        prefs.default_model = model.clone();
-        let _ = self.facade.dispatch(AppIntent::UpdateUserPreferences(prefs));
-        if self.facade.active_session().is_some_and(|s| s.agent == self.draft_agent) {
-            let _ = self.facade.dispatch(AppIntent::SetModel { model });
-        }
-        self.show_toast(format!("기본 모델 설정: {label}"), cx);
-    }
-
     fn stop_active_generation(&mut self, cx: &mut Context<Self>) {
         if self.facade.dispatch(AppIntent::CancelActiveTask).is_ok() {
             self.show_toast("응답 생성을 중지했습니다", cx);
@@ -1274,6 +1566,13 @@ impl ChatApp {
     }
 
     fn handle_escape(&mut self, cx: &mut Context<Self>) {
+        if self.show_hire_modal {
+            self.show_hire_modal = false;
+            self.hire_error = None;
+            self.hire_draft_applied = false;
+            let _ = self.facade.dispatch(AppIntent::ClearEmployeeDraft);
+            return cx.notify();
+        }
         if self.pending_confirm.take().is_some() {
             return cx.notify();
         }
@@ -1306,6 +1605,670 @@ impl ChatApp {
         let opt = (!title.is_empty()).then_some(title);
         let _ = self.facade.dispatch(AppIntent::RenameSession { session_id: sid, title: opt });
         self.show_toast("세션 이름이 변경되었습니다", cx);
+    }
+
+    fn subtask_rows_mut(&mut self, target: SubtaskEditorTarget) -> &mut Vec<SubtaskDraftRow> {
+        match target {
+            SubtaskEditorTarget::HireModal => &mut self.hire_subtasks,
+            SubtaskEditorTarget::OfficeSchedule => &mut self.office_ui.schedule_subtasks,
+        }
+    }
+
+    pub(crate) fn avatar_picker(
+        &self,
+        target: SubtaskEditorTarget,
+        selected_key: &str,
+        id_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_secondary)
+                    .child("직원 캐릭터 (아이콘 아바타)"),
+            )
+            .child(div().flex().flex_wrap().gap_1p5().children(avatars::EMPLOYEE_AVATAR_PRESETS.iter().map(
+                |&(key, label)| {
+                    let active = selected_key == key;
+                    let key_owned = key.to_string();
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-{key}")))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(RADIUS_INPUT_MD))
+                        .border_1()
+                        .border_color(if active { t.border_focus } else { t.border_subtle })
+                        .bg(if active { t.surface_strong } else { t.surface_panel })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.surface_strong))
+                        .child(avatars::pixel_employee_avatar(key, false, false, 28.0, &t))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                .text_color(if active { t.text_accent } else { t.text_primary })
+                                .child(label),
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match target {
+                                SubtaskEditorTarget::HireModal => this.hire_avatar_key = key_owned.clone(),
+                                SubtaskEditorTarget::OfficeSchedule => {
+                                    this.office_ui.schedule_avatar_key = key_owned.clone();
+                                }
+                            }
+                            cx.notify();
+                        }))
+                },
+            )))
+            .into_any_element()
+    }
+
+    pub(crate) fn subtask_list_editor(
+        &self,
+        target: SubtaskEditorTarget,
+        rows: &[SubtaskDraftRow],
+        id_prefix: &'static str,
+        compact: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let total = rows.len();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .child(format!("순차 하위 작업 목록 ({total}단계)")),
+                    )
+                    .child(self.btn_secondary(
+                        compact,
+                        SharedString::from(format!("{id_prefix}-add-step")),
+                        "단계 추가",
+                        cx,
+                        move |this, window, cx| {
+                            let next_idx = this.subtask_rows_mut(target).len();
+                            let new_row = new_subtask_row(None, next_idx, cx);
+                            let focus = new_row.title.read(cx).focus_handle(cx);
+                            this.subtask_rows_mut(target).push(new_row);
+                            window.focus(&focus, cx);
+                            cx.notify();
+                        },
+                    )),
+            )
+            .when(rows.is_empty(), |col| {
+                col.child(
+                    div()
+                        .p_2p5()
+                        .rounded(px(RADIUS_INPUT_MD))
+                        .border_1()
+                        .border_color(t.border_subtle)
+                        .bg(t.surface_panel)
+                        .text_xs()
+                        .text_color(t.text_muted)
+                        .child("등록된 하위 작업이 없습니다. '단계 추가'로 순차 작업(1 -> 2 -> ...)을 추가하세요."),
+                )
+            })
+            .children(rows.iter().enumerate().map(|(idx, row)| {
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-row-{idx}")))
+                    .w_full()
+                    .min_w_0()
+                    .p_2p5()
+                    .rounded(px(RADIUS_INPUT_MD))
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .bg(t.surface_panel)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(t.surface_strong)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_accent)
+                                            .child(format!("{}단계", idx + 1)),
+                                    )
+                                    .when_some(row.assignee_employee_id.clone(), |d, emp_id| {
+                                        d.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(RADIUS_PILL))
+                                                .bg(t.surface_canvas)
+                                                .text_xs()
+                                                .text_color(t.text_muted)
+                                                .child(format!("담당: {emp_id}")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(idx > 0, |actions| {
+                                        actions.child(self.btn_secondary(
+                                            compact,
+                                            SharedString::from(format!("{id_prefix}-up-{idx}")),
+                                            "위로",
+                                            cx,
+                                            move |this, _, cx| {
+                                                let list = this.subtask_rows_mut(target);
+                                                if idx > 0 && idx < list.len() {
+                                                    list.swap(idx, idx - 1);
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                    })
+                                    .when(idx + 1 < total, |actions| {
+                                        actions.child(self.btn_secondary(
+                                            compact,
+                                            SharedString::from(format!("{id_prefix}-down-{idx}")),
+                                            "아래로",
+                                            cx,
+                                            move |this, _, cx| {
+                                                let list = this.subtask_rows_mut(target);
+                                                if idx + 1 < list.len() {
+                                                    list.swap(idx, idx + 1);
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                    })
+                                    .child(self.btn_secondary(
+                                        compact,
+                                        SharedString::from(format!("{id_prefix}-del-{idx}")),
+                                        "삭제",
+                                        cx,
+                                        move |this, _, cx| {
+                                            let list = this.subtask_rows_mut(target);
+                                            if idx < list.len() {
+                                                list.remove(idx);
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(self.field(&row.title, window, cx))
+                    .child(self.multiline_field(
+                        SharedString::from(format!("{id_prefix}-prompt-{idx}")),
+                        &row.prompt,
+                        &row.prompt_scroll,
+                        px(110.),
+                        window,
+                        cx,
+                    ))
+            }))
+            .into_any_element()
+    }
+
+    fn sync_employee_draft_into_hire_modal(&mut self, snap: &AppSnapshot, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_hire_modal || self.hire_draft_applied {
+            return;
+        }
+        let Some(draft) = snap.employee_draft.as_ref() else {
+            return;
+        };
+        if draft.loading {
+            return;
+        }
+        let suggested_name = draft.suggested_name.clone();
+        let summary_prompt = draft.summary_prompt.clone();
+        self.hire_name_input.update(cx, |inp, cx| inp.set_text(&suggested_name, window, cx));
+        self.hire_manual_input.update(cx, |inp, cx| inp.set_text(&summary_prompt, window, cx));
+        let mut rows: Vec<SubtaskDraftRow> =
+            draft.subtasks.iter().enumerate().map(|(i, s)| new_subtask_row(Some(s), i, cx)).collect();
+        if rows.is_empty() && !summary_prompt.trim().is_empty() {
+            let fallback = EmployeeSubtaskWire {
+                id: "step-1".into(),
+                title: if suggested_name.trim().is_empty() {
+                    "대화 기반 업무 수행".into()
+                } else {
+                    suggested_name.clone()
+                },
+                prompt: summary_prompt,
+                ..Default::default()
+            };
+            rows.push(new_subtask_row(Some(&fallback), 0, cx));
+        }
+        self.hire_subtasks = rows;
+        if draft.error.is_some() {
+            self.hire_error = draft.error.clone();
+        }
+        self.hire_draft_applied = true;
+    }
+
+    fn open_hire_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let snap = self.facade.snapshot();
+        let Some(active) = snap.active_session.as_ref() else {
+            self.show_toast("먼저 대화를 선택해 주세요", cx);
+            return;
+        };
+        let suggested_fallback = active.summary.title.as_deref().unwrap_or("새 AI 직원").to_string();
+        self.hire_name_input.update(cx, |inp, cx| inp.set_text(&suggested_fallback, window, cx));
+        self.hire_manual_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+        self.hire_cron_input.update(cx, |inp, cx| inp.set_text("0 9 * * *", window, cx));
+        if self.hire_room_id.as_deref().is_none_or(|rid| !snap.office.rooms.iter().any(|r| r.id == rid)) {
+            self.hire_room_id = snap.office.rooms.first().map(|r| r.id.clone());
+        }
+        self.hire_scheduled = false;
+        self.hire_favorite = true;
+        self.hire_avatar_key = default_employee_avatar_key();
+        self.hire_subtasks.clear();
+        self.hire_draft_applied = false;
+        self.hire_error = None;
+        self.show_hire_modal = true;
+        self.open_select = None;
+        self.show_favorites_tray = false;
+        native_ios_input::hide();
+        if snap.office.rooms.is_empty() && self.facade.can_read_office() {
+            let _ = self.facade.dispatch(AppIntent::RefreshOffice);
+        }
+        if let Err(err) =
+            self.facade.dispatch(AppIntent::RequestEmployeeDraftFromChat { session_id: active.summary.id })
+        {
+            self.hire_error = Some(localize_error_message(&err.to_string()));
+        }
+        window.focus(&self.hire_name_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn submit_hire_employee(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let snap = self.facade.snapshot();
+        let room_id =
+            self.hire_room_id.clone().or_else(|| snap.office.rooms.first().map(|r| r.id.clone())).unwrap_or_default();
+        let room_name = snap.office.rooms.iter().find(|r| r.id == room_id).map(|r| r.name.clone()).unwrap_or_default();
+        let employee_name = self.hire_name_input.read(cx).text().to_string();
+        let mut manual_prompt = self.hire_manual_input.read(cx).text().to_string();
+        let subtasks = collect_subtask_wires(&self.hire_subtasks, cx);
+        if manual_prompt.trim().is_empty() && !subtasks.is_empty() {
+            manual_prompt = subtasks
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("{}. {}", i + 1, s.title))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        let cron_expr = self.hire_cron_input.read(cx).text().to_string();
+        let run_on_schedule = self.hire_scheduled;
+        let favorite = self.hire_favorite;
+        let avatar_key = Some(self.hire_avatar_key.clone());
+
+        match self.facade.dispatch(AppIntent::HireEmployeeFromChat {
+            room_id,
+            room_name: room_name.clone(),
+            employee_name: employee_name.clone(),
+            manual_prompt,
+            cron_expr,
+            run_on_schedule,
+            favorite,
+            avatar_key,
+            subtasks,
+        }) {
+            Ok(_) => {
+                let _ = self.facade.dispatch(AppIntent::ClearEmployeeDraft);
+                self.show_hire_modal = false;
+                self.hire_draft_applied = false;
+                self.hire_subtasks.clear();
+                self.hire_error = None;
+                self.hire_name_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+                self.hire_manual_input.update(cx, |inp, cx| inp.set_text("", window, cx));
+                let target_team = if room_name.is_empty() { "AI 사무실".to_string() } else { room_name };
+                let fav_note = if favorite { " (채팅 즐겨찾기 즉시 호출 등록)" } else { "" };
+                self.show_toast(
+                    format!("'{}' 직원을 {}에 고용했습니다{fav_note}", employee_name.trim(), target_team),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.hire_error = Some(localize_error_message(&err.to_string()));
+                cx.notify();
+            }
+        }
+    }
+
+    fn hire_employee_modal(
+        &self,
+        compact: bool,
+        snap: &AppSnapshot,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let current_room_id = self.hire_room_id.as_deref().or_else(|| snap.office.rooms.first().map(|r| r.id.as_str()));
+        let cron_presets = [("매일 오전 9시", "0 9 * * *"), ("매주 월 오전 9시", "0 9 * * 1"), ("매시간", "0 * * * *")];
+        let current_cron = self.hire_cron_input.read(cx).text().trim().to_string();
+        let is_compressing = snap.employee_draft.as_ref().is_some_and(|d| d.loading);
+
+        deferred(
+            div()
+                .id("hire-employee-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(hsla(0., 0., 0., 0.45))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("hire-employee-modal")
+                        .w_full()
+                        .max_w(px(620.))
+                        .max_h(relative(0.9))
+                        .overflow_y_scroll()
+                        .p_4()
+                        .rounded(px(RADIUS_CARD_XL))
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .bg(t.surface_elevated)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(avatars::pixel_employee_avatar(
+                                            &self.hire_avatar_key,
+                                            false,
+                                            false,
+                                            30.0,
+                                            &t,
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.text_primary)
+                                                .child("현재 대화를 압축해 AI 직원 고용"),
+                                        ),
+                                )
+                                .child(self.btn_secondary(
+                                    compact,
+                                    "hire-modal-close",
+                                    "닫기",
+                                    cx,
+                                    |this, _, cx| {
+                                        this.show_hire_modal = false;
+                                        this.hire_error = None;
+                                        this.hire_draft_applied = false;
+                                        let _ = this.facade.dispatch(AppIntent::ClearEmployeeDraft);
+                                        cx.notify();
+                                    },
+                                )),
+                        )
+                        .child(
+                            div().text_xs().text_color(t.text_secondary).child(if is_compressing {
+                                "현재 대화를 압축해 순차 하위 작업(1 -> 2 -> ...)을 생성하고 있습니다..."
+                            } else {
+                                "현재 대화의 핵심 요구사항·톤·수정사항을 순차 하위 작업 리스트로 정리했습니다. 단계 편집 후 직원을 저장하세요."
+                            }),
+                        )
+                        .when(is_compressing, |col| {
+                            col.child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(RADIUS_INPUT_MD))
+                                    .border_1()
+                                    .border_color(t.border_focus)
+                                    .bg(t.surface_panel)
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(t.text_accent)
+                                    .child(lucide_icon(LucideIcon::Activity, 14.0, t.text_accent))
+                                    .child("대화 내용을 순차 하위 작업으로 압축 중..."),
+                            )
+                        })
+                        .child(self.avatar_picker(SubtaskEditorTarget::HireModal, &self.hire_avatar_key, "hire-avatar", cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_secondary)
+                                        .child("소속 팀 (AI 사무실 방)"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .when(snap.office.rooms.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.text_muted)
+                                                    .child("등록된 팀 방이 없습니다."),
+                                            )
+                                        })
+                                        .children(snap.office.rooms.iter().map(|room| {
+                                            let active = current_room_id == Some(room.id.as_str());
+                                            let rid = room.id.clone();
+                                            self.chip(
+                                                compact,
+                                                format!("hire-room-{}", room.id),
+                                                &room.name,
+                                                active,
+                                                cx,
+                                                move |this, _, cx| {
+                                                    this.hire_room_id = Some(rid.clone());
+                                                    cx.notify();
+                                                },
+                                            )
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_secondary)
+                                        .child("직원 이름"),
+                                )
+                                .child(self.field(&self.hire_name_input, window, cx)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_secondary)
+                                        .child("실행 방식"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .child(self.chip(
+                                            compact,
+                                            "hire-mode-ondemand",
+                                            "수시 호출용",
+                                            !self.hire_scheduled,
+                                            cx,
+                                            |this, _, cx| {
+                                                this.hire_scheduled = false;
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(self.chip(
+                                            compact,
+                                            "hire-mode-scheduled",
+                                            "정기 스케줄용",
+                                            self.hire_scheduled,
+                                            cx,
+                                            |this, _, cx| {
+                                                this.hire_scheduled = true;
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(self.chip(
+                                            compact,
+                                            "hire-favorite-toggle",
+                                            if self.hire_favorite {
+                                                "자주 쓰는 직원 (채팅 즉시 호출)"
+                                            } else {
+                                                "자주 쓰는 직원 해제"
+                                            },
+                                            self.hire_favorite,
+                                            cx,
+                                            |this, _, cx| {
+                                                this.hire_favorite = !this.hire_favorite;
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                                .when(self.hire_scheduled, |col| {
+                                    col.child(div().flex().flex_wrap().gap_1p5().children(cron_presets.into_iter().map(
+                                        |(label, expr)| {
+                                            let active = current_cron == expr;
+                                            let expr_owned = expr.to_string();
+                                            self.chip(
+                                                compact,
+                                                format!("hire-cron-{label}"),
+                                                label,
+                                                active,
+                                                cx,
+                                                move |this, window, cx| {
+                                                    this.hire_cron_input
+                                                        .update(cx, |inp, cx| inp.set_text(&expr_owned, window, cx));
+                                                    cx.notify();
+                                                },
+                                            )
+                                        },
+                                    )))
+                                    .child(self.field(&self.hire_cron_input, window, cx))
+                                }),
+                        )
+                        .child(self.subtask_list_editor(
+                            SubtaskEditorTarget::HireModal,
+                            &self.hire_subtasks,
+                            "hire-subtasks",
+                            compact,
+                            window,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_secondary)
+                                        .child("공통 요약 지침 (전체 매뉴얼)"),
+                                )
+                                .child(self.multiline_field(
+                                    "hire-manual-scroll",
+                                    &self.hire_manual_input,
+                                    &self.hire_manual_scroll,
+                                    px(110.),
+                                    window,
+                                    cx,
+                                )),
+                        )
+                        .when_some(self.hire_error.clone(), |d, err| {
+                            d.child(div().text_xs().text_color(t.text_danger).child(err))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .child(self.btn_secondary(
+                                    compact,
+                                    "hire-modal-cancel",
+                                    "취소",
+                                    cx,
+                                    |this, _, cx| {
+                                        this.show_hire_modal = false;
+                                        this.hire_error = None;
+                                        this.hire_draft_applied = false;
+                                        let _ = this.facade.dispatch(AppIntent::ClearEmployeeDraft);
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(self.btn_primary(
+                                    compact,
+                                    "hire-modal-submit",
+                                    "직원 저장",
+                                    cx,
+                                    |this, window, cx| this.submit_hire_employee(window, cx),
+                                )),
+                        ),
+                ),
+        )
+        .with_priority(35)
+        .into_any_element()
     }
 
     fn save_composer_as_favorite(&mut self, cx: &mut Context<Self>) {
@@ -1445,12 +2408,88 @@ impl ChatApp {
         cx.notify();
     }
 
+    fn upload_and_attach_remote_file(&mut self, local_path: PathBuf, cx: &mut Context<Self>) {
+        let target_session = self.facade.selected_session();
+        let display_name = display_attachment_name(&local_path);
+        self.pending_uploads += 1;
+        self.show_toast(format!("업로드 중: {display_name}..."), cx);
+        let rx = self.facade.start_media_upload(local_path, true);
+        cx.spawn(async move |this, cx| {
+            let res = match rx.await {
+                Ok(r) => r,
+                Err(_) => Err("업로드 작업이 예기치 않게 중단되었습니다".into()),
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.pending_uploads = app.pending_uploads.saturating_sub(1);
+                match res {
+                    Ok(uploaded) => {
+                        if app.facade.selected_session() == target_session {
+                            let remote = PathBuf::from(uploaded.file_path);
+                            if !app.attached_files.contains(&remote) {
+                                app.attached_files.push(remote);
+                            }
+                            app.show_toast(format!("업로드 완료: {display_name}"), cx);
+                        } else {
+                            app.show_toast(
+                                format!("업로드 완료됨 ({display_name}) — 세션이 전환되어 자동 첨부되지 않았습니다"),
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        app.show_toast(format!("업로드 실패: {err}"), cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn pick_attachments(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "ios")]
+        {
+            native_ios_input::blur();
+            if !native_ios_picker::present_media_picker() {
+                self.show_toast("사진·동영상 선택창을 열지 못했습니다", cx);
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("첨부할 이미지·영상 선택".into()),
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(Some(paths))) = rx.await {
+                    let _ = this.update(cx, |app, cx| {
+                        let mut added = 0usize;
+                        for path in paths {
+                            if !app.attached_files.contains(&path) {
+                                app.attached_files.push(path);
+                                added += 1;
+                            }
+                        }
+                        if added > 0 {
+                            app.show_toast(format!("파일 {added}개 첨부됨"), cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "ios")]
         let draft = native_ios_input::get_text();
         #[cfg(not(target_os = "ios"))]
         let draft = self.composer.read(cx).text().to_string();
-        if draft.trim().is_empty() {
+        if draft.trim().is_empty() && self.attached_files.is_empty() {
             return;
         }
         if self.facade.selected_session().is_none() {
@@ -1463,13 +2502,45 @@ impl ChatApp {
                 return;
             }
         }
+        if self.pending_uploads > 0 {
+            self.show_toast("파일 업로드가 완료된 뒤 전송해 주세요", cx);
+            return;
+        }
+        let mut sanitized_attachments = Vec::with_capacity(self.attached_files.len());
+        for p in &self.attached_files {
+            match pao_client::media_upload::sanitize_attachment_path(p) {
+                Ok(safe) => sanitized_attachments.push(safe),
+                Err(e) => {
+                    self.show_toast(format!("첨부 파일 경로 오류: {e}"), cx);
+                    return;
+                }
+            }
+        }
         #[cfg(target_os = "ios")]
-        let text = {
+        let raw_text = {
             let _ = window;
             native_ios_input::take_text()
         };
         #[cfg(not(target_os = "ios"))]
-        let text = self.composer.update(cx, |c, cx| c.take(window, cx));
+        let raw_text = self.composer.update(cx, |c, cx| c.take(window, cx));
+        self.attached_files.clear();
+        let text = if sanitized_attachments.is_empty() {
+            raw_text
+        } else {
+            let mut header = String::from("[첨부 파일]\n");
+            for safe_path in &sanitized_attachments {
+                header.push_str("- ");
+                header.push_str(safe_path);
+                header.push('\n');
+            }
+            if raw_text.trim().is_empty() {
+                header.push_str("\n위 첨부 파일을 확인하고 처리해 주세요.");
+            } else {
+                header.push('\n');
+                header.push_str(&raw_text);
+            }
+            header
+        };
         self.send_prompt_text(text, cx);
     }
 
@@ -2056,6 +3127,105 @@ impl ChatApp {
             })
     }
 
+    fn in_app_alert_banner(&self, compact: bool, alert: &InAppAlertVm, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let accent = match alert.kind {
+            SessionAlertKind::NeedsInput | SessionAlertKind::NeedsApproval => t.status_warn,
+            SessionAlertKind::Completed => t.status_ok,
+            SessionAlertKind::Failed => t.status_danger,
+        };
+        let sid = alert.session_id;
+        let dismiss_id = alert.id.clone();
+        let jump_dismiss_id = alert.id.clone();
+        div()
+            .id(SharedString::from(format!("in-app-alert-{}", alert.id)))
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .when(compact, |d| d.px_3().py_2())
+            .when(!compact, |d| d.px_4().py_2())
+            .border_b_1()
+            .border_color(accent)
+            .bg(t.surface_elevated)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_none().child(lucide_icon(LucideIcon::Activity, 14.0, accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(accent)
+                                    .child(alert.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(alert.message.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(self.btn_primary(
+                        compact,
+                        SharedString::from(format!("alert-open-{}", alert.id)),
+                        "열기",
+                        cx,
+                        move |this, _, cx| {
+                            let _ = this.facade.dispatch(AppIntent::SelectSession(sid));
+                            let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                            let _ = this.facade.dispatch(AppIntent::DismissAlertBanner { id: jump_dismiss_id.clone() });
+                            this.view = View::Chat;
+                            this.auto_follow_bottom = true;
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.btn_secondary(
+                        compact,
+                        SharedString::from(format!("alert-dismiss-{}", alert.id)),
+                        "닫기",
+                        cx,
+                        move |this, _, cx| {
+                            let _ = this.facade.dispatch(AppIntent::DismissAlertBanner { id: dismiss_id.clone() });
+                            cx.notify();
+                        },
+                    )),
+            )
+            .into_any_element()
+    }
+
     fn toast_banner(&self, msg: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let seq = self.toast_seq;
@@ -2105,19 +3275,61 @@ impl ChatApp {
             .child("기기·계정·스킬 추가 및 변경은 Mac 호스트에서만 가능합니다")
     }
 
-    fn field(&self, input: &Entity<TextInput>) -> impl IntoElement {
+    pub(crate) fn field(&self, input: &Entity<TextInput>, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let sel_bg = t.selection_bg();
+        input.update(cx, |inp, _| inp.set_theme_colors(t.accent_primary, sel_bg));
+        let focused = input.read(cx).is_focused(window);
         div()
+            .w_full()
+            .min_w_0()
             .px_3()
             .py_1()
             .rounded(px(RADIUS_INPUT_MD))
-            .border_1()
-            .border_color(t.border_strong)
+            .when(focused, |d| d.border_2().border_color(t.border_focus))
+            .when(!focused, |d| d.border_1().border_color(t.border_strong))
             .bg(t.surface_canvas)
             .text_sm()
             .text_color(t.text_primary)
             .overflow_hidden()
             .child(input.clone())
+    }
+
+    pub(crate) fn multiline_field(
+        &self,
+        id: impl Into<SharedString>,
+        input: &Entity<TextInput>,
+        scroll: &ScrollHandle,
+        max_h: gpui::Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let sel_bg = t.selection_bg();
+        input.update(cx, |inp, _| inp.set_theme_colors(t.accent_primary, sel_bg));
+        let focused = input.read(cx).is_focused(window);
+        div()
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .py_2()
+            .rounded(px(RADIUS_INPUT_MD))
+            .when(focused, |d| d.border_2().border_color(t.border_focus))
+            .when(!focused, |d| d.border_1().border_color(t.border_strong))
+            .bg(t.surface_canvas)
+            .text_sm()
+            .text_color(t.text_primary)
+            .child(
+                div()
+                    .id(id.into())
+                    .w_full()
+                    .min_w_0()
+                    .min_h(px(56.))
+                    .max_h(max_h)
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .child(input.clone()),
+            )
     }
 
     // ------------------------------------------------------------ navigation & sidebar
@@ -2582,7 +3794,8 @@ impl ChatApp {
                 let aid = req.approval_id;
                 let hash_prefix: String = req.action_hash.chars().take(12).collect();
                 let ttl_hint = resolution.is_none().then(|| approval_ttl_hint(req.expires_at)).flatten();
-                let session_allowed = allows_session_approval(&req.tool);
+                let session_allowed = allows_session_approval(req);
+                let warning_text = req.warning.clone();
 
                 let card = div()
                     .w_full()
@@ -2609,6 +3822,26 @@ impl ChatApp {
                                 d.child(div().text_xs().text_color(t.text_muted).child(hint))
                             }),
                     )
+                    .when_some(warning_text, |d, warn| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(RADIUS_INPUT_MD))
+                                .border_1()
+                                .border_color(t.status_warn)
+                                .bg(t.surface_panel)
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(t.text_primary)
+                                .child(lucide_icon(LucideIcon::ShieldCheck, 13.0, t.status_warn))
+                                .child(warn),
+                        )
+                    })
                     .child(
                         div()
                             .w_full()
@@ -3100,10 +4333,23 @@ impl ChatApp {
             .when(compact && !keyboard_open, |d| d.child(self.nav_pills(compact, "top-nav", inbox_badge, cx)))
             .when_some(session_id.filter(|_| in_session_view && !(compact && keyboard_open)), |d, sid| {
                 let session_agent = session.map(|s| s.summary.agent).unwrap_or(self.draft_agent);
-                let session_model = session.and_then(|s| s.summary.model.as_deref());
+                let loaded_providers_header = self.facade.admin_panel().providers.as_ref().map(|list| list.to_vec());
+                let active_pid_header = session.and_then(|s| s.summary.profile_id.as_deref());
+                let active_provider_header = loaded_providers_header.as_deref().and_then(|list| {
+                    active_pid_header
+                        .and_then(|pid| list.iter().find(|p| p.id == pid))
+                        .or_else(|| list.iter().find(|p| provider_agent_kind(p) == session_agent))
+                });
+                let session_model = sanitized_model_for_chat(
+                    session.and_then(|s| s.summary.model.as_deref()),
+                    active_provider_header,
+                    session_agent,
+                );
                 let model_pill = format!(
                     "{} · {} {}",
-                    agent_short_label(session_agent),
+                    active_provider_header
+                        .map(provider_display_name)
+                        .unwrap_or_else(|| agent_short_label(session_agent)),
                     model_display_label(session_model),
                     if self.show_model_picker { "▴" } else { "▾" }
                 );
@@ -3143,6 +4389,16 @@ impl ChatApp {
                                     }
                                     cx.notify();
                                 },
+                            ))
+                        })
+                        .when(self.facade.can_manage_office(), |row| {
+                            row.child(self.chip(
+                                compact,
+                                "open-hire-modal",
+                                "직원으로 고용",
+                                self.show_hire_modal,
+                                cx,
+                                |this, window, cx| this.open_hire_modal(window, cx),
                             ))
                         })
                         .child(div().flex_1().min_w_0())
@@ -3190,26 +4446,39 @@ impl ChatApp {
                                 .to_string()
                             });
                             type ProviderModelChoice = (String, AgentKind, String, String);
-                            let mut options: Vec<(String, bool, ProviderModelChoice)> = Vec::new();
-                            for p in connected_list {
-                                let pname = provider_display_name(p).to_string();
-                                let agent = provider_agent_kind(p);
-                                for m in provider_model_options(p) {
-                                    if m.verification == "failed" {
-                                        continue;
-                                    }
-                                    let is_selected = current_pid == p.id
-                                        && ((is_auto_model(&m.model_id) && session_model.is_some_and(is_auto_model))
-                                            || session_model == Some(m.model_id.as_str()));
-                                    let label = format!("{pname} · {}", m.label);
-                                    options.push((label, is_selected, (p.id.clone(), agent, m.model_id, m.label)));
-                                }
-                            }
+                            let active_provider = connected_list
+                                .iter()
+                                .copied()
+                                .find(|p| p.id == current_pid)
+                                .or_else(|| {
+                                    connected_list.iter().copied().find(|p| provider_agent_kind(p) == session_agent)
+                                })
+                                .or_else(|| connected_list.first().copied());
+                            let (dropdown_title, options): (String, Vec<(String, bool, ProviderModelChoice)>) =
+                                if let Some(p) = active_provider {
+                                    let pname = provider_display_name(p).to_string();
+                                    let agent = provider_agent_kind(p);
+                                    let opts = provider_model_options(p)
+                                        .into_iter()
+                                        .filter(|m| m.verification != "failed")
+                                        .map(|m| {
+                                            let is_selected = current_pid == p.id
+                                                && ((is_auto_model(&m.model_id)
+                                                    && session_model.is_some_and(is_auto_model))
+                                                    || session_model == Some(m.model_id.as_str()));
+                                            let label = format!("{pname} · {}", m.label);
+                                            (label, is_selected, (p.id.clone(), agent, m.model_id, m.label))
+                                        })
+                                        .collect();
+                                    (format!("{pname} · 모델"), opts)
+                                } else {
+                                    ("연결 AI · 모델".to_string(), Vec::new())
+                                };
                             let cur_pid_for_cb = current_pid.clone();
                             self.select_dropdown(
                                 compact,
                                 "header-model",
-                                "연결 AI · 모델",
+                                &dropdown_title,
                                 &model_display_label(session_model),
                                 options,
                                 cx,
@@ -3852,34 +5121,195 @@ impl ChatApp {
                 }
                 .to_string()
             });
-        let active_model = match active_session {
+        let loaded_providers: Option<Vec<ProviderStatusWire>> =
+            self.facade.admin_panel().providers.as_ref().map(|list| list.to_vec());
+        let active_provider_wire = loaded_providers.as_deref().and_then(|list| {
+            list.iter()
+                .find(|p| p.id == active_profile_id)
+                .or_else(|| list.iter().find(|p| provider_agent_kind(p) == active_agent))
+        });
+        let raw_active_model = match active_session {
             Some(s) => s.model.as_deref(),
             None => self.draft_model.as_deref().or_else(|| self.facade.user_preferences().default_model.as_deref()),
         };
+        let active_model = sanitized_model_for_chat(raw_active_model, active_provider_wire, active_agent);
         let active_model_label = model_display_label(active_model);
-        let loaded_providers: Option<Vec<ProviderStatusWire>> =
-            self.facade.admin_panel().providers.as_ref().map(|list| list.to_vec());
-        let active_provider_short = loaded_providers
-            .as_deref()
-            .and_then(|list| list.iter().find(|p| p.id == active_profile_id))
+        let active_provider_short = active_provider_wire
             .map(|p| provider_display_name(p).to_string())
             .unwrap_or_else(|| agent_short_label(active_agent).to_string());
         let selector_badge_label = format!("{active_provider_short} · {active_model_label}");
 
-        // Favorite prompts & skills bar (`POL-UI-03`: click inserts into composer without auto-sending).
-        let mut fav_chips: Vec<AnyElement> = self
+        // Favorite employees launch sequential subtask runs immediately (`ORCH-18`);
+        // Prompt & skill favorites insert into the composer (`POL-UI-03`).
+        let needs_input_sessions: HashSet<SessionId> = self
             .facade
-            .prompt_favorites()
+            .snapshot()
+            .sessions
             .into_iter()
-            .map(|fav| {
-                let body = fav.body.clone();
-                let id = format!("fav-chip-{}", fav.id);
+            .filter(|s| s.notification == Some(SessionNotificationBadge::NeedsInput) || s.pending_approvals > 0)
+            .map(|s| s.id)
+            .collect();
+        let mut emp_chips: Vec<AnyElement> = Vec::new();
+        let mut active_employee_bars: Vec<AnyElement> = Vec::new();
+        for emp in &self.facade.office().schedules {
+            let needs_input = emp.active_session_id.is_some_and(|sid| needs_input_sessions.contains(&sid));
+            if emp.is_running {
+                let emp_name = emp.name.clone();
+                let step_label = emp.active_step_title.clone().unwrap_or_else(|| "순차 작업 진행 중".into());
+                let active_sid = emp.active_session_id;
+                let done = emp.completed_steps;
+                let total = emp.total_steps.max(1);
+                active_employee_bars.push(
+                    div()
+                        .id(SharedString::from(format!("running-emp-bar-{}", emp.id)))
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(RADIUS_INPUT_MD))
+                        .border_1()
+                        .border_color(if needs_input { t.status_warn } else { t.border_focus })
+                        .bg(t.surface_elevated)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(active_sid.is_some(), |el| el.cursor_pointer().hover(|s| s.bg(t.surface_strong)))
+                        .child(avatars::pixel_employee_avatar(&emp.avatar_key, true, needs_input, 26.0, &t))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div().flex().items_center().justify_between().gap_2().child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if needs_input { t.status_warn } else { t.text_primary })
+                                            .truncate()
+                                            .child(if needs_input {
+                                                format!("{emp_name} (확인 필요) · {step_label}")
+                                            } else {
+                                                format!("{emp_name} 작업 중 · {step_label}")
+                                            }),
+                                    ),
+                                )
+                                .child(render_progress_gauge(done, total, &t)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(sid) = active_sid {
+                                let _ = this.facade.dispatch(AppIntent::SelectSession(sid));
+                                let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                                this.view = View::Chat;
+                                this.auto_follow_bottom = true;
+                                cx.notify();
+                            }
+                        }))
+                        .into_any_element(),
+                );
+            }
+            if !emp.favorite {
+                continue;
+            }
+            let emp_id = emp.id.clone();
+            let emp_name = emp.name.clone();
+            let active_sid = emp.active_session_id;
+            let is_running = emp.is_running;
+            let done = emp.completed_steps;
+            let total = emp.total_steps.max(emp.subtasks.len() as u32).max(1);
+            let avatar_key = emp.avatar_key.clone();
+            let sub_label = if is_running {
+                format!("작업 중 ({done}/{total})")
+            } else if !emp.subtasks.is_empty() {
+                format!("{}단계 실행", emp.subtasks.len())
+            } else {
+                "즉시 실행".to_string()
+            };
+            emp_chips.push(
+                div()
+                    .id(SharedString::from(format!("fav-emp-{}", emp.id)))
+                    .min_w(px(148.))
+                    .max_w(px(230.))
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(RADIUS_INPUT_MD))
+                    .border_1()
+                    .border_color(if is_running { t.border_focus } else { t.border_subtle })
+                    .bg(if is_running { t.surface_strong } else { t.surface_panel })
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_focus).bg(t.surface_strong))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_favorites_tray = false;
+                        if is_running && let Some(sid) = active_sid {
+                            let _ = this.facade.dispatch(AppIntent::SelectSession(sid));
+                            let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                            this.view = View::Chat;
+                            cx.notify();
+                            return;
+                        }
+                        if let Err(err) =
+                            this.facade.dispatch(AppIntent::RunOfficeScheduleNow { schedule_id: emp_id.clone() })
+                        {
+                            this.show_toast(localize_error_message(&err.to_string()), cx);
+                        } else {
+                            this.show_toast(format!("'{emp_name}' 직원이 순차 작업을 시작했습니다"), cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(avatars::pixel_employee_avatar(&avatar_key, is_running, needs_input, 24.0, &t))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .truncate()
+                                            .child(emp.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if is_running { t.text_accent } else { t.text_muted })
+                                            .truncate()
+                                            .child(sub_label),
+                                    ),
+                            ),
+                    )
+                    .when(is_running, |card| card.child(render_progress_gauge(done, total, &t)))
+                    .into_any_element(),
+            );
+        }
+
+        let mut fav_chips: Vec<AnyElement> = Vec::new();
+        for fav in self.facade.prompt_favorites() {
+            if fav.label.starts_with("[직원:") {
+                continue;
+            }
+            let body = fav.body.clone();
+            let id = format!("fav-chip-{}", fav.id);
+            fav_chips.push(
                 self.chip(compact, id, &fav.label, false, cx, move |this, window, cx| {
                     this.insert_into_composer(&body, window, cx);
                 })
-                .into_any_element()
-            })
-            .collect();
+                .into_any_element(),
+            );
+        }
 
         for s in self.facade.admin_panel().skills.iter().flatten().filter(|s| self.favorite_skills.contains(&s.id)) {
             let cmd = format!("/{} ", s.id);
@@ -3911,7 +5341,7 @@ impl ChatApp {
                     .left_0()
                     .right_0()
                     .mb_2()
-                    .max_h(px(150.))
+                    .max_h(px(210.))
                     .overflow_y_scroll()
                     .p_2()
                     .rounded(px(14.))
@@ -3920,12 +5350,28 @@ impl ChatApp {
                     .bg(t.surface_elevated)
                     .shadow_lg()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
+                    .flex_col()
+                    .gap_2()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .children(fav_chips)
+                    .when(!emp_chips.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_accent)
+                                        .child("자주 쓰는 직원 호출"),
+                                )
+                                .child(div().flex().flex_wrap().items_center().gap_1().children(emp_chips)),
+                        )
+                    })
+                    .child(div().flex().flex_wrap().items_center().gap_1().children(fav_chips))
                     .with_spring("anim-favorites-tray", motion::spring_popover(), |el, v| {
                         let op = v.clamp(0.0, 1.0);
                         el.opacity(op).mb(px(8.0 - 6.0 * (1.0 - op)))
@@ -3935,7 +5381,6 @@ impl ChatApp {
         });
         let composer_model_open = self.open_select == Some("composer-model");
         let model_menu = composer_model_open.then(|| {
-            let selected_agent = self.draft_agent;
             let provider_groups: Vec<AnyElement> = if let Some(all_providers) = &loaded_providers {
                 let connected_providers = selectable_providers(all_providers);
                 if connected_providers.is_empty() {
@@ -3952,119 +5397,60 @@ impl ChatApp {
                             .into_any_element(),
                     ]
                 } else {
-                    connected_providers
-                        .into_iter()
-                        .enumerate()
-                        .map(|(p_idx, p)| {
-                            let display_name = provider_display_name(p).to_string();
-                            let header_text = format!("{display_name} · {}", p.billing);
-                            let mapped_agent = provider_agent_kind(p);
-                            let models = provider_model_options(p);
+                    let selected_pid = self.model_menu_profile_id.as_deref().unwrap_or(&active_profile_id);
+                    let selected_provider = connected_providers
+                        .iter()
+                        .copied()
+                        .find(|p| p.id == selected_pid)
+                        .or_else(|| {
+                            connected_providers.iter().copied().find(|p| provider_agent_kind(p) == active_agent)
+                        })
+                        .unwrap_or(connected_providers[0]);
+                    let mut out: Vec<AnyElement> = Vec::new();
+                    if connected_providers.len() > 1 {
+                        let tab_chips: Vec<AnyElement> = connected_providers
+                            .iter()
+                            .enumerate()
+                            .map(|(p_idx, p)| {
+                                let pid = p.id.clone();
+                                let active_tab = p.id == selected_provider.id;
+                                self.chip(
+                                    compact,
+                                    format!("composer-platform-tab-{p_idx}"),
+                                    provider_display_name(p),
+                                    active_tab,
+                                    cx,
+                                    move |this, _, cx| {
+                                        this.model_menu_profile_id = Some(pid.clone());
+                                        cx.notify();
+                                    },
+                                )
+                                .into_any_element()
+                            })
+                            .collect();
+                        out.push(
                             div()
                                 .flex_shrink_0()
                                 .w_full()
                                 .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .pt_1()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.text_muted)
-                                        .child(header_text),
-                                )
-                                .children(models.into_iter().enumerate().map(|(m_idx, m)| {
-                                    let is_failed = m.verification == "failed";
-                                    let row_label = if is_failed {
-                                        format!("{} (검증 실패)", m.label)
-                                    } else {
-                                        m.label.clone()
-                                    };
-                                    let is_selected = active_profile_id == p.id
-                                        && ((is_auto_model(&m.model_id) && active_model.is_some_and(is_auto_model))
-                                            || active_model == Some(m.model_id.as_str()));
-                                    let profile_id = p.id.clone();
-                                    let profile_name = display_name.clone();
-                                    let model_id = m.model_id.clone();
-                                    let model_label = m.label.clone();
-                                    let failure_reason = m.failure_reason.clone();
-                                    let current_profile_id = active_profile_id.clone();
-                                    self.select_option(
-                                        compact,
-                                        format!("composer-provider-{p_idx}-{m_idx}"),
-                                        &row_label,
-                                        is_selected,
-                                        cx,
-                                        move |this, window, cx| {
-                                            if is_failed {
-                                                this.show_toast(
-                                                    format!(
-                                                        "{model_label} 모델 검증 실패: {}",
-                                                        failure_reason.as_deref().unwrap_or("실패 상태")
-                                                    ),
-                                                    cx,
-                                                );
-                                                return;
-                                            }
-                                            let opt_model = (!model_id.is_empty()).then_some(model_id.clone());
-                                            let badge_label = if is_auto_model(&model_id) {
-                                                "Auto".to_string()
-                                            } else {
-                                                model_label.clone()
-                                            };
-                                            this.draft_agent = mapped_agent;
-                                            this.draft_profile_id = Some(profile_id.clone());
-                                            this.draft_model = opt_model.clone();
-                                            let mut prefs = this.facade.user_preferences().clone();
-                                            prefs.default_agent = mapped_agent;
-                                            prefs.default_model = opt_model.clone();
-                                            let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(prefs));
-                                            this.model_input.update(cx, |inp, cx| {
-                                                inp.set_text(opt_model.as_deref().unwrap_or(""), window, cx)
-                                            });
-                                            this.open_select = None;
-                                            if selected_sid.is_some() {
-                                                if current_profile_id == profile_id {
-                                                    let _ =
-                                                        this.facade.dispatch(AppIntent::SetModel { model: opt_model });
-                                                    this.show_toast(
-                                                        format!("{profile_name} · {badge_label} (다음 턴부터 적용)"),
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    let _ = this.facade.dispatch(AppIntent::SwitchProvider {
-                                                        profile_id: profile_id.clone(),
-                                                        model: opt_model,
-                                                    });
-                                                    this.show_toast(
-                                                        format!("{profile_name} · {badge_label} 전환 요청됨"),
-                                                        cx,
-                                                    );
-                                                }
-                                            } else {
-                                                this.show_toast(format!("{profile_name} · {badge_label}"), cx);
-                                            }
-                                        },
-                                    )
-                                }))
-                                .into_any_element()
-                        })
-                        .collect()
-                }
-            } else {
-                UI_AGENTS
-                    .iter()
-                    .enumerate()
-                    .map(|(a_idx, &(agent, agent_label, short))| {
-                        let presets = models_for_agent(agent);
-                        let fallback_profile_id = match agent {
-                            AgentKind::Claude | AgentKind::Mock => "claude-cli",
-                            AgentKind::Agy => "agy-cli",
-                            AgentKind::Codex => "codex-cli",
-                        };
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .pb_1p5()
+                                .mb_1()
+                                .border_b_1()
+                                .border_color(t.border_subtle)
+                                .children(tab_chips)
+                                .into_any_element(),
+                        );
+                    }
+                    let p = selected_provider;
+                    let display_name = provider_display_name(p).to_string();
+                    let header_text = format!("{display_name} · {}", p.billing);
+                    let mapped_agent = provider_agent_kind(p);
+                    let models = provider_model_options(p);
+                    out.push(
                         div()
                             .flex_shrink_0()
                             .w_full()
@@ -4079,53 +5465,140 @@ impl ChatApp {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.text_muted)
-                                    .child(agent_label),
+                                    .child(header_text),
                             )
-                            .children(presets.iter().enumerate().map(|(m_idx, &(label, val))| {
-                                let is_selected = selected_agent == agent
-                                    && (active_model == val
-                                        || (val.is_none() && active_model.is_none())
-                                        || (val.is_some_and(is_auto_model) && active_model.is_some_and(is_auto_model)));
+                            .children(models.into_iter().enumerate().map(|(m_idx, m)| {
+                                let is_failed = m.verification == "failed";
+                                let row_label =
+                                    if is_failed { format!("{} (검증 실패)", m.label) } else { m.label.clone() };
+                                let is_selected = active_profile_id == p.id
+                                    && ((is_auto_model(&m.model_id) && active_model.is_some_and(is_auto_model))
+                                        || active_model == Some(m.model_id.as_str()));
+                                let profile_id = p.id.clone();
+                                let profile_name = display_name.clone();
+                                let model_id = m.model_id.clone();
+                                let model_label = m.label.clone();
+                                let failure_reason = m.failure_reason.clone();
+                                let current_profile_id = active_profile_id.clone();
                                 self.select_option(
                                     compact,
-                                    format!("composer-model-{a_idx}-{m_idx}"),
-                                    label,
+                                    format!("composer-provider-0-{m_idx}"),
+                                    &row_label,
                                     is_selected,
                                     cx,
                                     move |this, window, cx| {
-                                        this.draft_agent = agent;
-                                        this.draft_profile_id = None;
-                                        this.draft_model = val.map(str::to_string);
+                                        if is_failed {
+                                            this.show_toast(
+                                                format!(
+                                                    "{model_label} 모델 검증 실패: {}",
+                                                    failure_reason.as_deref().unwrap_or("실패 상태")
+                                                ),
+                                                cx,
+                                            );
+                                            return;
+                                        }
+                                        let opt_model = (!model_id.is_empty()).then_some(model_id.clone());
+                                        let badge_label = if is_auto_model(&model_id) {
+                                            "Auto".to_string()
+                                        } else {
+                                            model_label.clone()
+                                        };
+                                        this.draft_agent = mapped_agent;
+                                        this.draft_profile_id = Some(profile_id.clone());
+                                        this.draft_model = opt_model.clone();
                                         let mut prefs = this.facade.user_preferences().clone();
-                                        prefs.default_agent = agent;
-                                        prefs.default_model = val.map(str::to_string);
+                                        prefs.default_agent = mapped_agent;
+                                        prefs.default_model = opt_model.clone();
                                         let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(prefs));
-                                        this.model_input
-                                            .update(cx, |inp, cx| inp.set_text(val.unwrap_or(""), window, cx));
+                                        this.model_input.update(cx, |inp, cx| {
+                                            inp.set_text(opt_model.as_deref().unwrap_or(""), window, cx)
+                                        });
                                         this.open_select = None;
-                                        let toast_label = if val.is_some_and(is_auto_model) { "Auto" } else { label };
+                                        this.model_menu_profile_id = None;
                                         if selected_sid.is_some() {
-                                            if active_agent == agent {
-                                                let _ = this
-                                                    .facade
-                                                    .dispatch(AppIntent::SetModel { model: val.map(str::to_string) });
-                                                this.show_toast(format!("{short} · {toast_label}"), cx);
+                                            if current_profile_id == profile_id {
+                                                let _ = this.facade.dispatch(AppIntent::SetModel { model: opt_model });
+                                                this.show_toast(
+                                                    format!("{profile_name} · {badge_label} (다음 턴부터 적용)"),
+                                                    cx,
+                                                );
                                             } else {
                                                 let _ = this.facade.dispatch(AppIntent::SwitchProvider {
-                                                    profile_id: fallback_profile_id.to_string(),
-                                                    model: val.map(str::to_string),
+                                                    profile_id: profile_id.clone(),
+                                                    model: opt_model,
                                                 });
-                                                this.show_toast(format!("{short} · {toast_label} 전환 요청됨"), cx);
+                                                this.show_toast(
+                                                    format!("{profile_name} · {badge_label} 전환 요청됨"),
+                                                    cx,
+                                                );
                                             }
                                         } else {
-                                            this.show_toast(format!("{short} · {toast_label}"), cx);
+                                            this.show_toast(format!("{profile_name} · {badge_label}"), cx);
                                         }
                                     },
                                 )
                             }))
-                            .into_any_element()
-                    })
-                    .collect()
+                            .into_any_element(),
+                    );
+                    out
+                }
+            } else {
+                let agent = active_agent;
+                let agent_label = agent_display_label(agent);
+                let short = agent_short_label(agent);
+                let presets = models_for_agent(agent);
+                vec![
+                    div()
+                        .flex_shrink_0()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .px_2()
+                                .pt_1()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_muted)
+                                .child(agent_label),
+                        )
+                        .children(presets.iter().enumerate().map(|(m_idx, &(label, val))| {
+                            let is_selected = active_model == val
+                                || (val.is_none() && active_model.is_none())
+                                || (val.is_some_and(is_auto_model) && active_model.is_some_and(is_auto_model));
+                            self.select_option(
+                                compact,
+                                format!("composer-model-0-{m_idx}"),
+                                label,
+                                is_selected,
+                                cx,
+                                move |this, window, cx| {
+                                    this.draft_agent = agent;
+                                    this.draft_profile_id = None;
+                                    this.draft_model = val.map(str::to_string);
+                                    let mut prefs = this.facade.user_preferences().clone();
+                                    prefs.default_agent = agent;
+                                    prefs.default_model = val.map(str::to_string);
+                                    let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(prefs));
+                                    this.model_input.update(cx, |inp, cx| inp.set_text(val.unwrap_or(""), window, cx));
+                                    this.open_select = None;
+                                    this.model_menu_profile_id = None;
+                                    let toast_label = if val.is_some_and(is_auto_model) { "Auto" } else { label };
+                                    if selected_sid.is_some() {
+                                        let _ = this
+                                            .facade
+                                            .dispatch(AppIntent::SetModel { model: val.map(str::to_string) });
+                                        this.show_toast(format!("{short} · {toast_label}"), cx);
+                                    } else {
+                                        this.show_toast(format!("{short} · {toast_label}"), cx);
+                                    }
+                                },
+                            )
+                        }))
+                        .into_any_element(),
+                ]
             };
             deferred(
                 div()
@@ -4174,9 +5647,8 @@ impl ChatApp {
                 .items_center()
                 .justify_center()
                 .gap_1p5()
-                .px_4()
-                .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
-                .when(!compact, |d| d.py_1())
+                .when(compact, |d| d.px_3().min_h(px(TOUCH_TARGET_MIN_COMPACT)).py_2())
+                .when(!compact, |d| d.px_4().py_1())
                 .rounded(px(RADIUS_PILL))
                 .border_1()
                 .border_color(t.text_danger)
@@ -4199,11 +5671,7 @@ impl ChatApp {
         };
 
         let is_dark = self.theme.is_dark;
-        let show_native_composer = self.view == View::Chat
-            && !self.aside_open
-            && self.open_select.is_none()
-            && !self.show_favorites_tray
-            && self.facade.has_transport();
+        let show_native_composer = self.should_show_native_composer();
         let composer_input_slot: AnyElement = {
             #[cfg(target_os = "ios")]
             {
@@ -4277,14 +5745,81 @@ impl ChatApp {
                     .bg(t.surface_panel)
                     .children(favorites_tray)
                     .children(model_menu)
+                    .when(!active_employee_bars.is_empty(), |col| {
+                        col.child(div().w_full().min_w_0().flex().flex_col().gap_1().children(active_employee_bars))
+                    })
+                    .when(!self.attached_files.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .id("composer-attachments")
+                                .w_full()
+                                .min_w_0()
+                                .max_h(px(if keyboard_open {
+                                    40.
+                                } else if compact {
+                                    76.
+                                } else {
+                                    104.
+                                }))
+                                .overflow_y_scroll()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .children(self.attached_files.iter().enumerate().map(|(idx, path)| {
+                                    let name = display_attachment_name(path);
+                                    let path_for_remove = path.clone();
+                                    div()
+                                        .id(SharedString::from(format!("attached-file-{idx}")))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .max_w(px(if compact { 160. } else { 240. }))
+                                        .overflow_hidden()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(RADIUS_PILL))
+                                        .border_1()
+                                        .border_color(t.border_focus)
+                                        .bg(t.surface_elevated)
+                                        .text_xs()
+                                        .text_color(t.text_primary)
+                                        .child(lucide_icon(LucideIcon::FileText, 12.0, t.text_secondary))
+                                        .child(div().flex_1().min_w_0().overflow_hidden().truncate().child(name))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("remove-attached-{idx}")))
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .min_w(px(22.))
+                                                .min_h(px(22.))
+                                                .rounded(px(RADIUS_PILL))
+                                                .text_color(t.text_muted)
+                                                .cursor_pointer()
+                                                .hover(|s| s.text_color(t.text_danger))
+                                                .child(lucide_icon(LucideIcon::X, 12.0, t.text_muted))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.attached_files.retain(|p| p != &path_for_remove);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                })),
+                        )
+                    })
                     .child(composer_input_slot)
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .when(compact, |d| d.gap_1p5())
+                            .when(!compact, |d| d.gap_2())
                             .child(
                                 div()
                                     .id("toggle-favorites-tray")
@@ -4292,7 +5827,7 @@ impl ChatApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3())
+                                    .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_2p5())
                                     .when(!compact, |d| d.px_2p5().py_1())
                                     .rounded(px(RADIUS_PILL))
                                     .border_1()
@@ -4317,17 +5852,57 @@ impl ChatApp {
                                         cx.notify();
                                     })),
                             )
-                            .child(div().flex_1().min_w_0())
+                            .child(
+                                div()
+                                    .id("attach-media-btn")
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_2p5())
+                                    .when(!compact, |d| d.px_2p5().py_1())
+                                    .rounded(px(RADIUS_PILL))
+                                    .border_1()
+                                    .border_color(if !self.attached_files.is_empty() {
+                                        t.border_focus
+                                    } else {
+                                        t.border_subtle
+                                    })
+                                    .bg(if !self.attached_files.is_empty() {
+                                        t.surface_strong
+                                    } else {
+                                        t.surface_elevated
+                                    })
+                                    .text_xs()
+                                    .text_color(if !self.attached_files.is_empty() {
+                                        t.text_accent
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_strong))
+                                    .active(|s| s.opacity(0.75))
+                                    .child(if self.attached_files.is_empty() {
+                                        "+ 첨부".to_string()
+                                    } else {
+                                        format!("+ 첨부 ({})", self.attached_files.len())
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_attachments(cx);
+                                    })),
+                            )
+                            .when(!compact, |row| row.child(div().flex_1().min_w_0()))
                             .child(
                                 div()
                                     .id("composer-model-select")
-                                    .flex_none()
-                                    .max_w(px(if compact { 160. } else { 220. }))
+                                    .when(compact, |d| d.flex_1().min_w_0())
+                                    .when(!compact, |d| d.flex_none().max_w(px(220.)))
                                     .overflow_hidden()
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_3())
+                                    .when(compact, |d| d.min_h(px(TOUCH_TARGET_MIN_COMPACT)).px_2p5())
                                     .when(!compact, |d| d.px_2p5().py_1())
                                     .rounded(px(RADIUS_PILL))
                                     .border_1()
@@ -4338,7 +5913,14 @@ impl ChatApp {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.surface_strong))
                                     .active(|s| s.opacity(0.75))
-                                    .child(div().min_w_0().truncate().child(selector_badge_label))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .truncate()
+                                            .child(selector_badge_label),
+                                    )
                                     .child(div().flex_none().child(lucide_icon(
                                         if composer_model_open {
                                             LucideIcon::ChevronUp
@@ -4354,7 +5936,13 @@ impl ChatApp {
                                             this.open_select = None;
                                         } else {
                                             this.open_select = Some("composer-model");
+                                            this.model_menu_profile_id = None;
                                             this.show_favorites_tray = false;
+                                            if this.facade.admin_panel().providers.is_none() {
+                                                let _ = this
+                                                    .facade
+                                                    .dispatch(AppIntent::RefreshAdmin(AdminResource::Providers));
+                                            }
                                         }
                                         cx.notify();
                                     })),
@@ -4729,7 +6317,8 @@ impl ChatApp {
                 let aid = req.approval_id;
                 let expanded = self.expanded_approvals.contains(&aid);
                 let ttl_hint = approval_ttl_hint(req.expires_at);
-                let always_ask = is_always_ask_tool(&req.tool);
+                let always_ask = !allows_session_approval(req);
+                let warning_text = req.warning.clone();
                 let sid = card.session_id;
                 let (r1, r2, r3) = (req.clone(), req.clone(), req.clone());
 
@@ -4774,6 +6363,26 @@ impl ChatApp {
                                 },
                             )),
                     )
+                    .when_some(warning_text, |d, warn| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(RADIUS_INPUT_MD))
+                                .border_1()
+                                .border_color(t.status_warn)
+                                .bg(t.surface_panel)
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(t.text_primary)
+                                .child(lucide_icon(LucideIcon::ShieldCheck, 14.0, t.status_warn))
+                                .child(warn),
+                        )
+                    })
                     .child(
                         div()
                             .w_full()
@@ -5087,7 +6696,7 @@ impl ChatApp {
 
     // ------------------------------------------------------------ Personal Settings Sheet
 
-    fn settings_view(&self, compact: bool, connected: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn settings_view(&self, compact: bool, connected: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let prefs = self.facade.user_preferences().clone();
         let overview = self.facade.overview();
@@ -5108,65 +6717,6 @@ impl ChatApp {
                 .border_color(t.border_strong)
                 .bg(t.surface_elevated)
         };
-
-        // 0. 새 세션 만들기 (내 설정 최상단)
-        let session_create_card = card_box()
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("새 세션 만들기 ({})", agent_display_label(self.draft_agent))),
-            )
-            .child(div().text_xs().text_color(t.text_secondary).child("워크스페이스 경로"))
-            .child(self.field(&self.workspace))
-            .child(
-                self.select_dropdown(
-                    compact,
-                    "settings-new-agent",
-                    "AI 런타임",
-                    agent_display_label(self.draft_agent),
-                    UI_AGENTS
-                        .iter()
-                        .map(|&(agent, label, _)| (label.to_string(), self.draft_agent == agent, agent))
-                        .collect(),
-                    cx,
-                    |this, agent, window, cx| {
-                        this.draft_agent = agent;
-                        this.draft_profile_id = None;
-                        this.draft_model = None;
-                        this.new_session_model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
-                        cx.notify();
-                    },
-                ),
-            )
-            .child(
-                self.select_dropdown(
-                    compact,
-                    "settings-new-model",
-                    "모델",
-                    &model_display_label(self.draft_model.as_deref()),
-                    models_for_agent(self.draft_agent)
-                        .iter()
-                        .map(|&(label, m)| (label.to_string(), self.draft_model.as_deref() == m, m))
-                        .collect(),
-                    cx,
-                    |this, m, window, cx| {
-                        this.draft_model = m.map(String::from);
-                        this.new_session_model_input.update(cx, |inp, cx| inp.set_text(m.unwrap_or(""), window, cx));
-                        cx.notify();
-                    },
-                ),
-            )
-            .child(div().text_xs().text_color(t.text_secondary).child("새 세션 커스텀 모델 ID (선택)"))
-            .child(self.field(&self.new_session_model_input))
-            .child(self.btn_primary(
-                compact,
-                "settings-create-session",
-                "+ 새 세션 만들기",
-                cx,
-                |this, _, cx| {
-                    this.create_session(cx);
-                },
-            ));
 
         // 1. 화면 · 알림
         let appearance_card = {
@@ -5210,6 +6760,19 @@ impl ChatApp {
                                 let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next));
                                 cx.notify();
                             },
+                        ))
+                        .child(self.btn_secondary(
+                            compact,
+                            "pref-test-notif",
+                            "테스트 알림 보내기",
+                            cx,
+                            |this, _, cx| {
+                                native_notifications::send_local_notification(
+                                    "PAO 테스트 알림",
+                                    "승인 및 작업 완료 알림이 정상 동작합니다.",
+                                );
+                                this.show_toast("테스트 알림 전송됨", cx);
+                            },
                         )),
                 )
                 .child(
@@ -5220,83 +6783,7 @@ impl ChatApp {
                 )
         };
 
-        // 2. 기본 실행 설정
-        let p_agent = prefs.clone();
-        let p_model = prefs.clone();
-        let execution_card = card_box()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("2. 기본 실행 설정 (런타임 · 모델)"))
-            .child(
-                div().text_xs().text_color(t.text_muted).child("작업 모드는 대화 시작 시 주제에 맞게 자동 할당됩니다."),
-            )
-            .child(
-                self.select_dropdown(
-                    compact,
-                    "pref-def-agent",
-                    "기본 AI 런타임",
-                    agent_display_label(prefs.default_agent),
-                    UI_AGENTS
-                        .iter()
-                        .map(|&(agent, label, _)| (label.to_string(), prefs.default_agent == agent, (agent, label)))
-                        .collect(),
-                    cx,
-                    move |this, (agent, label), window, cx| {
-                        let mut next = p_agent.clone();
-                        next.default_agent = agent;
-                        next.default_model = None;
-                        this.draft_agent = agent;
-                        this.draft_profile_id = None;
-                        this.draft_model = None;
-                        this.draft_model_input.update(cx, |inp, cx| inp.set_text("", window, cx));
-                        let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next));
-                        this.show_toast(format!("기본 런타임: {label}"), cx);
-                    },
-                ),
-            )
-            .child(
-                self.select_dropdown(
-                    compact,
-                    "pref-def-model",
-                    &format!("기본 모델 ({})", agent_display_label(prefs.default_agent)),
-                    &model_display_label(prefs.default_model.as_deref()),
-                    models_for_agent(prefs.default_agent)
-                        .iter()
-                        .map(|&(label, m)| (label.to_string(), prefs.default_model.as_deref() == m, (label, m)))
-                        .collect(),
-                    cx,
-                    move |this, (label, m), window, cx| {
-                        let mut next = p_model.clone();
-                        next.default_model = m.map(String::from);
-                        this.draft_model = m.map(String::from);
-                        this.draft_model_input.update(cx, |inp, cx| inp.set_text(m.unwrap_or(""), window, cx));
-                        let _ = this.facade.dispatch(AppIntent::UpdateUserPreferences(next.clone()));
-                        if this.facade.active_session().is_some_and(|s| s.agent == next.default_agent) {
-                            let _ = this.facade.dispatch(AppIntent::SetModel { model: m.map(String::from) });
-                        }
-                        this.show_toast(format!("기본 모델: {label}"), cx);
-                    },
-                ),
-            )
-            .child(div().text_xs().text_color(t.text_secondary).child("기본 커스텀 모델 ID"))
-            .child(
-                div()
-                    .flex()
-                    .when(compact, |d| d.flex_col().items_stretch())
-                    .when(!compact, |d| d.items_center())
-                    .gap_2()
-                    .min_w_0()
-                    .child(div().flex_1().min_w_0().child(self.field(&self.draft_model_input)))
-                    .child(self.btn_primary(
-                        compact,
-                        "pref-save-custom-model",
-                        if compact { "저장" } else { "커스텀 모델 저장" },
-                        cx,
-                        |this, _, cx| {
-                            this.apply_custom_draft_model(cx);
-                        },
-                    )),
-            );
-
-        // 2-1. Auto 모델 라우팅 설정 (`ORCH-09`, `ORCH-10`)
+        // Auto 모델 라우팅 설정 (`ORCH-09`, `ORCH-10`)
         let routing_card = {
             let routing_base = prefs.routing_preferences();
             let routing_for_plan = routing_base.clone();
@@ -5568,8 +7055,15 @@ impl ChatApp {
                     .rounded(px(RADIUS_INPUT_MD))
                     .bg(t.surface_panel)
                     .child(div().text_xs().text_color(t.text_muted).child("새 프롬프트 추가"))
-                    .child(self.field(&self.fav_label_input))
-                    .child(self.field(&self.fav_body_input))
+                    .child(self.field(&self.fav_label_input, window, cx))
+                    .child(self.multiline_field(
+                        "fav-body-scroll",
+                        &self.fav_body_input,
+                        &self.fav_body_scroll,
+                        px(140.),
+                        window,
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -5868,9 +7362,7 @@ impl ChatApp {
                         |this, _, cx| this.close_settings(cx),
                     )),
             )
-            .child(session_create_card)
             .child(appearance_card)
-            .child(execution_card)
             .child(routing_card)
             .child(favorites_card)
             .child(cellular_card)
@@ -6065,14 +7557,14 @@ impl ChatApp {
 
     // ------------------------------------------------------------ admin
 
-    fn admin(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn admin(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let a = self.facade.admin_panel();
         let body: AnyElement = match self.admin_tab {
             AdminTab::Devices => self.devices_view(compact, cx),
             AdminTab::Providers => self.providers_view(compact, cx),
             AdminTab::Workflows => self.workflows_view(compact, cx),
-            AdminTab::Accounts => self.accounts_view(compact, cx),
+            AdminTab::Accounts => self.accounts_view(compact, window, cx),
             AdminTab::Skills => div()
                 .flex()
                 .flex_col()
@@ -6326,6 +7818,28 @@ impl ChatApp {
                                     .child(div().size_1p5().flex_none().rounded_full().bg(access_dot))
                                     .child(format!("AI 사무실: {}", office_access_label(access))),
                             )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(t.surface_strong)
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(div().size_1p5().flex_none().rounded_full().bg(if d.local_cli_control {
+                                        t.status_ok
+                                    } else {
+                                        t.text_muted
+                                    }))
+                                    .child(if d.local_cli_control {
+                                        "로컬 CLI: 허용"
+                                    } else {
+                                        "로컬 CLI: 전용 폴더"
+                                    }),
+                            )
                             .when(!IS_REMOTE_IOS, |row| {
                                 row.child(self.confirm_danger_btn(
                                     compact,
@@ -6379,6 +7893,53 @@ impl ChatApp {
                                         },
                                     )
                                 })),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().text_xs().text_color(t.text_secondary).child("로컬 CLI 제어 (Mac 폴더)"))
+                                .children(
+                                    [(false, "차단 (전용 폴더)"), (true, "허용 (Mac 프로젝트)")].into_iter().map(
+                                        |(enabled_opt, opt_label)| {
+                                            let active = d.local_cli_control == enabled_opt;
+                                            let dev_id = d.id.clone();
+                                            self.chip(
+                                                compact,
+                                                format!("device-local-cli-{}-{}", d.id, enabled_opt),
+                                                opt_label,
+                                                active,
+                                                cx,
+                                                move |this, _, cx| match this.facade.dispatch(
+                                                    AppIntent::SetDeviceLocalCliControl {
+                                                        id: dev_id.clone(),
+                                                        enabled: enabled_opt,
+                                                    },
+                                                ) {
+                                                    Ok(_) => {
+                                                        this.facade.set_admin_error(None);
+                                                        let msg = if enabled_opt {
+                                                            "이 기기의 Mac 로컬 CLI 제어를 허용했습니다"
+                                                        } else {
+                                                            "로컬 CLI 제어를 차단하고 활성 세션을 종료했습니다"
+                                                        };
+                                                        this.show_toast(msg, cx);
+                                                    }
+                                                    Err(err) => {
+                                                        this.facade.set_admin_error(Some(localize_error_message(
+                                                            &err.to_string(),
+                                                        )));
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )
+                                        },
+                                    ),
+                                ),
                         )
                     })
             }))
@@ -6854,7 +8415,7 @@ impl ChatApp {
             .into_any_element()
     }
 
-    fn accounts_view(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn accounts_view(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let a = self.facade.admin_panel();
         div()
@@ -6893,7 +8454,7 @@ impl ChatApp {
                                     .gap_1()
                                     .min_w_0()
                                     .child(div().text_xs().text_color(t.text_muted).child(*label))
-                                    .child(self.field(input))
+                                    .child(self.field(input, window, cx))
                             }))
                             .child(
                                 div()
@@ -7096,6 +8657,12 @@ fn event_label(b: &EventBody) -> String {
         EventBody::DeviceOfficeAccessChanged { device_id, access } => {
             format!("기기 AI 사무실 권한 변경 ({device_id} → {})", office_access_label(*access))
         }
+        EventBody::DeviceLocalCliControlChanged { device_id, enabled } => {
+            format!("기기 로컬 CLI 제어 권한 변경 ({device_id} → {})", if *enabled { "허용" } else { "차단" })
+        }
+        EventBody::SessionAlert { title, message, .. } => {
+            format!("알림: {} - {}", short(title), short(message))
+        }
     }
 }
 
@@ -7105,11 +8672,17 @@ impl ChatApp {
         compact: bool,
         inbox_badge: usize,
         safe_insets: Option<(gpui::Pixels, gpui::Pixels, gpui::Pixels)>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
         let drawer_w = if compact { 280.0 } else { 276.0 };
         let overview = self.facade.overview();
+        let snap = self.facade.snapshot();
+        let can_pick_local_workspaces = snap.is_owner || snap.local_cli_control;
+        let current_ws = self.workspace.read(cx).text().trim().to_string();
+        let local_presets = snap.local_workspaces.as_ref().map(|lw| lw.presets.clone()).unwrap_or_default();
+        let local_recent = snap.local_workspaces.as_ref().map(|lw| lw.recent.clone()).unwrap_or_default();
         let status_color = if overview.connected { t.status_ok } else { t.status_warn };
         let status = if overview.status.is_empty() { "연결 중…".to_string() } else { overview.status.clone() };
         let pending_count = overview.pending_approvals.len();
@@ -7242,22 +8815,122 @@ impl ChatApp {
                                 format!(
                                     "{} · {}",
                                     agent_short_label(self.draft_agent),
-                                    model_display_label(self.draft_model.as_deref())
+                                    model_display_label(sanitized_model_for_chat(
+                                        self.draft_model.as_deref(),
+                                        None,
+                                        self.draft_agent,
+                                    ))
                                 ),
                             ))
-                            .child(self.btn_secondary(
-                                compact,
-                                "aside-session-settings",
-                                "세션 설정",
-                                cx,
-                                move |this, _, cx| {
-                                    if compact {
-                                        this.aside_open = false;
-                                    }
-                                    this.open_settings(cx);
-                                },
-                            )),
-                    ),
+                            .when(can_pick_local_workspaces, |row| {
+                                row.child(self.chip(
+                                    compact,
+                                    "aside-workspace-toggle",
+                                    "폴더 선택",
+                                    self.show_workspace_picker,
+                                    cx,
+                                    |this, _, cx| {
+                                        this.show_workspace_picker = !this.show_workspace_picker;
+                                        if this.show_workspace_picker {
+                                            let _ = this.facade.dispatch(AppIntent::LoadLocalWorkspaces);
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                    )
+                    .when(can_pick_local_workspaces && self.show_workspace_picker, |col| {
+                        col.child(
+                            div()
+                                .id("aside-workspace-picker")
+                                .w_full()
+                                .min_w_0()
+                                .p_2()
+                                .rounded(px(RADIUS_INPUT_MD))
+                                .border_1()
+                                .border_color(t.border_subtle)
+                                .bg(t.surface_strong)
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_secondary)
+                                        .child("Mac 프로젝트 폴더 경로"),
+                                )
+                                .when(!local_presets.is_empty(), |box_col| {
+                                    box_col.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(t.text_muted).child("기본 위치"))
+                                            .child(div().flex().flex_wrap().gap_1().children(
+                                                local_presets.into_iter().map(|entry| {
+                                                    let active = current_ws == entry.path
+                                                        || current_ws.starts_with(&format!("{}/", entry.path));
+                                                    let path_for_click = entry.path.clone();
+                                                    self.chip(
+                                                        compact,
+                                                        format!("ws-preset-{}", entry.label),
+                                                        &entry.label,
+                                                        active,
+                                                        cx,
+                                                        move |this, window, cx| {
+                                                            this.workspace.update(cx, |inp, cx| {
+                                                                inp.set_text(&path_for_click, window, cx)
+                                                            });
+                                                            window.focus(
+                                                                &this.workspace.read(cx).focus_handle(cx),
+                                                                cx,
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )
+                                                }),
+                                            )),
+                                    )
+                                })
+                                .when(!local_recent.is_empty(), |box_col| {
+                                    box_col.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xs().text_color(t.text_muted).child("최근 프로젝트"))
+                                            .child(div().flex().flex_wrap().gap_1().children(
+                                                local_recent.into_iter().enumerate().map(|(idx, entry)| {
+                                                    let active = current_ws == entry.path;
+                                                    let path_for_click = entry.path.clone();
+                                                    self.chip(
+                                                        compact,
+                                                        format!("ws-recent-{idx}"),
+                                                        &entry.label,
+                                                        active,
+                                                        cx,
+                                                        move |this, window, cx| {
+                                                            this.workspace.update(cx, |inp, cx| {
+                                                                inp.set_text(&path_for_click, window, cx)
+                                                            });
+                                                            window.focus(
+                                                                &this.workspace.read(cx).focus_handle(cx),
+                                                                cx,
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )
+                                                }),
+                                            )),
+                                    )
+                                })
+                                .child(self.field(&self.workspace, window, cx))
+                                .child(div().text_xs().text_color(t.text_muted).child(
+                                    "예: ~/Desktop/my-app 입력 시 없는 하위 폴더는 자동 생성되며, 홈 루트(~)·시스템·비밀 경로는 차단됩니다.",
+                                )),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -7298,12 +8971,29 @@ impl ChatApp {
                         let id = s.id;
                         let active = self.facade.selected_session() == Some(id)
                             && matches!(self.view, View::Chat | View::Artifacts);
-                        let badge = if s.pending_approvals > 0 {
-                            " · 승인 대기"
+                        let progress_suffix = match s.progress {
+                            Some((done, total)) if total > 0 => format!(" ({done}/{total})"),
+                            _ => String::new(),
+                        };
+                        let badge = if s.notification == Some(SessionNotificationBadge::NeedsInput)
+                            || s.pending_approvals > 0
+                        {
+                            format!(" · 확인 필요{progress_suffix}")
+                        } else if s.notification == Some(SessionNotificationBadge::CompletedUnread) {
+                            format!(" · 완료{progress_suffix}")
                         } else if s.busy {
-                            " · 실행 중"
+                            format!(" · 실행 중{progress_suffix}")
                         } else {
-                            ""
+                            progress_suffix
+                        };
+                        let notify_dot_color = if s.notification == Some(SessionNotificationBadge::NeedsInput)
+                            || s.pending_approvals > 0
+                        {
+                            Some(t.status_warn)
+                        } else if s.notification == Some(SessionNotificationBadge::CompletedUnread) {
+                            Some(t.status_ok)
+                        } else {
+                            None
                         };
                         let name = session_display_name(s);
                         let name_for_edit = self
@@ -7338,7 +9028,20 @@ impl ChatApp {
                                             .text_sm()
                                             .truncate()
                                             .cursor_pointer()
-                                            .child(format!("[{}] {name}{badge}", agent_short_label(s.agent)))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .min_w_0()
+                                                    .when_some(notify_dot_color, |row, dot| {
+                                                        row.child(div().size_2().flex_none().rounded_full().bg(dot))
+                                                    })
+                                                    .child(div().flex_1().min_w_0().truncate().child(format!(
+                                                        "[{}] {name}{badge}",
+                                                        agent_short_label(s.agent)
+                                                    ))),
+                                            )
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 let _ = this.facade.dispatch(AppIntent::SelectSession(id));
                                                 this.expanded_chat_prompts.clear();
@@ -7390,7 +9093,11 @@ impl ChatApp {
                                         .items_center()
                                         .gap_1()
                                         .min_w_0()
-                                        .child(div().flex_1().min_w_0().child(self.field(&self.rename_input)))
+                                        .child(div().flex_1().min_w_0().child(self.field(
+                                            &self.rename_input,
+                                            window,
+                                            cx,
+                                        )))
                                         .child(self.chip(
                                             compact,
                                             format!("rename-ok-{id}"),
@@ -7594,14 +9301,14 @@ impl Render for ChatApp {
                 this.open_select = None;
                 cx.notify();
             }));
-        if !self.facade.has_transport() {
+        if !self.should_show_native_composer() {
             native_ios_input::hide();
+        }
+        if !self.facade.has_transport() {
             return root.child(self.onboarding(compact, cx));
         }
-        if self.view != View::Chat || self.aside_open || self.open_select.is_some() || self.show_favorites_tray {
-            native_ios_input::hide();
-        }
         let mut snap = self.facade.snapshot();
+        self.sync_employee_draft_into_hire_modal(&snap, window, cx);
         // Sync auto_follow_bottom when user scrolls back to the bottom (`UX-A06`).
         if self.view == View::Chat && !self.auto_follow_bottom {
             let offset = self.scroll.offset();
@@ -7640,11 +9347,11 @@ impl Render for ChatApp {
         let inbox_badge = snap.pending_approvals.len() + snap.uncertain_publishes.len();
         let body: AnyElement = match (self.view, snap.active_session.as_ref()) {
             (View::Home, _) => self.home_view(compact, &snap, cx),
-            (View::Office, _) => self.office_view(compact, &snap, cx),
+            (View::Office, _) => self.office_view(compact, &snap, window, cx),
             (View::Approvals, _) => self.approvals_view(compact, &snap, cx),
             (View::BrowserView, _) => self.browser_view(compact, &snap, cx),
-            (View::Settings, _) => self.settings_view(compact, connected, cx),
-            (View::Admin, _) => self.admin(compact, cx),
+            (View::Settings, _) => self.settings_view(compact, connected, window, cx),
+            (View::Admin, _) => self.admin(compact, window, cx),
             (View::Artifacts, Some(s)) => self.artifacts(compact, s, window, cx).into_any_element(),
             (View::Artifacts, None) => div()
                 .flex_1()
@@ -7659,8 +9366,10 @@ impl Render for ChatApp {
                 .into_any_element(),
         };
         let offline_el = (!connected).then(|| self.offline_banner(compact, cx).into_any_element());
-        let header_el = self.header(compact, keyboard_open, snap.active_session.as_ref(), cx);
-        let last_error = snap.last_error;
+        let header_el = self.header(compact, keyboard_open, snap.active_session.as_ref(), cx).into_any_element();
+        let alert_banner_els: Vec<AnyElement> =
+            snap.alert_banners.iter().map(|alert| self.in_app_alert_banner(compact, alert, cx)).collect();
+        let last_error = snap.last_error.clone();
         let toast_msg = self.toast.clone();
         let retry_prompt = self.last_sent_prompt.clone();
         let main = div()
@@ -7674,6 +9383,7 @@ impl Render for ChatApp {
             .flex_col()
             .when_some(offline_el, |d, el| d.child(el))
             .child(header_el)
+            .children(alert_banner_els)
             .child(body)
             .when_some(last_error, |d, e| {
                 let err_sel = selectable_text(
@@ -7754,47 +9464,51 @@ impl Render for ChatApp {
             .with_priority(10)
         });
         if !compact {
-            root.when(self.aside_open, |d| d.child(self.aside_nav(false, inbox_badge, None, cx)))
+            root.when(self.aside_open, |d| d.child(self.aside_nav(false, inbox_badge, None, window, cx)))
                 .child(main)
                 .children(dim_backdrop)
+                .when(self.show_hire_modal, |d| d.child(self.hire_employee_modal(false, &snap, window, cx)))
         } else {
             let drawer_insets = Some((insets.safe_area.top, insets.safe_area.bottom, insets.safe_area.left));
-            root.child(main).children(dim_backdrop).when(self.aside_open, |d| {
-                d.child(
-                    deferred(
-                        div()
-                            .id("aside-overlay")
-                            .absolute()
-                            .inset_0()
-                            .overflow_hidden()
-                            .flex()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .flex_none()
-                                    .child(self.aside_nav(true, inbox_badge, drawer_insets, cx))
-                                    .with_spring("aside-drawer-spring", motion::spring_drawer(), |el, v| {
-                                        el.ml(px(-280.0 * (1.0 - v)))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("aside-backdrop")
-                                    .flex_1()
-                                    .h_full()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.aside_open = false;
-                                        this.open_select = None;
-                                        cx.notify();
-                                    }))
-                                    .with_spring("aside-backdrop-spring", motion::spring_drawer(), |el, v| {
-                                        el.bg(hsla(0., 0., 0., 0.36 * v.clamp(0.0, 1.0)))
-                                    }),
-                            ),
+            root.child(main)
+                .children(dim_backdrop)
+                .when(self.aside_open, |d| {
+                    d.child(
+                        deferred(
+                            div()
+                                .id("aside-overlay")
+                                .absolute()
+                                .inset_0()
+                                .overflow_hidden()
+                                .flex()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .flex_none()
+                                        .child(self.aside_nav(true, inbox_badge, drawer_insets, window, cx))
+                                        .with_spring("aside-drawer-spring", motion::spring_drawer(), |el, v| {
+                                            el.ml(px(-280.0 * (1.0 - v)))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("aside-backdrop")
+                                        .flex_1()
+                                        .h_full()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.aside_open = false;
+                                            this.open_select = None;
+                                            cx.notify();
+                                        }))
+                                        .with_spring("aside-backdrop-spring", motion::spring_drawer(), |el, v| {
+                                            el.bg(hsla(0., 0., 0., 0.36 * v.clamp(0.0, 1.0)))
+                                        }),
+                                ),
+                        )
+                        .with_priority(30),
                     )
-                    .with_priority(30),
-                )
-            })
+                })
+                .when(self.show_hire_modal, |d| d.child(self.hire_employee_modal(true, &snap, window, cx)))
         }
     }
 }
@@ -7837,6 +9551,7 @@ mod tests {
             risk: Risk::Medium,
             action_hash: "0123456789abcdef0123456789abcdef".into(),
             expires_at: 0,
+            warning: None,
         }
     }
 
@@ -7921,6 +9636,7 @@ mod tests {
             ("markdown.rs", include_str!("markdown.rs")),
             ("motion.rs", include_str!("motion.rs")),
             ("native_ios_input.rs", include_str!("native_ios_input.rs")),
+            ("native_notifications.rs", include_str!("native_notifications.rs")),
         ];
         for (file, src) in ui_sources {
             for (line_no, line) in src.lines().enumerate() {
@@ -7938,13 +9654,21 @@ mod tests {
 
     #[test]
     fn security_ux_forbids_session_approval_for_login_and_blog_publish() {
-        assert!(!allows_session_approval("mcp__pao__browser_login"));
-        assert!(!allows_session_approval("mcp__pao__browser_resume"));
-        assert!(!allows_session_approval("mcp__pao__blog_publish"));
-        assert!(allows_session_approval("Bash"));
-        assert!(allows_session_approval("Write"));
-        assert!(allows_session_approval("mcp__pao__blog_draft_save"));
-        assert!(allows_session_approval("mcp__pao__workflow_run"));
+        assert!(!allows_session_approval(&req_with_tool("mcp__pao__browser_login")));
+        assert!(!allows_session_approval(&req_with_tool("mcp__pao__browser_resume")));
+        assert!(!allows_session_approval(&req_with_tool("mcp__pao__blog_publish")));
+        assert!(allows_session_approval(&req_with_tool("Bash")));
+        assert!(allows_session_approval(&req_with_tool("Write")));
+        assert!(allows_session_approval(&req_with_tool("mcp__pao__blog_draft_save")));
+        assert!(allows_session_approval(&req_with_tool("mcp__pao__workflow_run")));
+
+        let mut force_git = req_with_tool("mcp__pao__git_run");
+        force_git.input = r#"{"action":"push","args":["--force","origin","main"]}"#.parse().unwrap();
+        assert!(!allows_session_approval(&force_git));
+
+        let mut safe_git = req_with_tool("mcp__pao__git_run");
+        safe_git.input = r#"{"action":"push","args":["origin","main"]}"#.parse().unwrap();
+        assert!(allows_session_approval(&safe_git));
     }
 
     #[test]
@@ -7957,6 +9681,8 @@ mod tests {
         assert_eq!(friendly_approval_title(&req_with_tool("mcp__pao__blog_draft_save")).0, "블로그 임시저장");
         assert_eq!(friendly_approval_title(&req_with_tool("mcp__pao__blog_publish")).0, "블로그 최종 공개 발행");
         assert_eq!(friendly_approval_title(&req_with_tool("mcp__pao__workflow_run")).0, "멀티 에이전트 워크플로 실행");
+        assert_eq!(friendly_approval_title(&req_with_tool("mcp__pao__git_run")).0, "Git 작업 실행 (Host 중계)");
+        assert_eq!(friendly_approval_title(&req_with_tool("mcp__pao__pkg_install")).0, "패키지 설치 (Host 샌드박스)");
         assert_eq!(friendly_approval_title(&req_with_tool("CustomTool")).0, "CustomTool");
     }
 
@@ -8239,6 +9965,9 @@ mod tests {
                 pending_approvals: 0,
                 cost_usd: 0.0,
                 artifact_count: 0,
+                notification: None,
+                employee_id: None,
+                progress: None,
             },
             items: vec![],
             has_more_history: false,
@@ -8514,6 +10243,9 @@ mod tests {
             pending_approvals: 0,
             cost_usd: 0.0,
             artifact_count: 0,
+            notification: None,
+            employee_id: None,
+            progress: None,
         };
         assert_eq!(session_display_name(&base), "새 대화");
         assert!(!session_display_name(&base).contains("5210bbb02cf4"));
@@ -8690,5 +10422,124 @@ mod tests {
         ] {
             assert!(lib_src.contains(token), "lib.rs missing awaiting_review action token `{token}`");
         }
+    }
+
+    #[test]
+    fn employee_subtasks_notifications_and_gauge_tokens_present_without_emoji() {
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        let office_src = include_str!("office.rs");
+
+        for token in [
+            "RequestEmployeeDraftFromChat",
+            "in_app_alert_banner",
+            "take_pending_os_notifications",
+            "render_progress_gauge",
+            "SessionNotificationBadge::NeedsInput",
+            "SessionNotificationBadge::CompletedUnread",
+            "avatar_picker",
+            "subtask_list_editor",
+        ] {
+            assert!(lib_src.contains(token), "lib.rs missing UX-11/UX-12/ORCH-18 token `{token}`");
+        }
+        for token in ["pixel_employee_avatar", "render_progress_gauge", "schedule_subtasks"] {
+            assert!(office_src.contains(token), "office.rs missing UX-11/ORCH-18 token `{token}`");
+        }
+    }
+
+    #[test]
+    fn ios_native_composer_hides_for_all_modals_and_subtasks_use_multiline_scroll() {
+        assert!(compute_show_native_composer(true, false, false, false, false, false, false, true));
+        assert!(!compute_show_native_composer(false, false, false, false, false, false, false, true));
+        assert!(!compute_show_native_composer(true, true, false, false, false, false, false, true));
+        assert!(!compute_show_native_composer(true, false, true, false, false, false, false, true));
+        assert!(!compute_show_native_composer(true, false, false, true, false, false, false, true));
+        assert!(!compute_show_native_composer(true, false, false, false, true, false, false, true));
+        assert!(!compute_show_native_composer(true, false, false, false, false, true, false, true));
+        assert!(!compute_show_native_composer(true, false, false, false, false, false, true, true));
+        assert!(!compute_show_native_composer(true, false, false, false, false, false, false, false));
+
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        assert!(lib_src.contains("should_show_native_composer()"));
+        assert!(lib_src.contains("prompt_scroll"));
+        assert!(lib_src.contains("AppIntent::SetDeviceLocalCliControl"));
+        assert!(lib_src.contains("AppIntent::LoadLocalWorkspaces"));
+        assert!(lib_src.contains("ws-preset-"));
+        assert!(lib_src.contains("ws-recent-"));
+    }
+
+    #[test]
+    fn chat_model_menu_scopes_models_to_selected_platform_and_sanitizes_mismatched_models() {
+        let mut google = sample_provider("google-direct", "Google Direct", true, true);
+        google.provider = "google".to_string();
+        google.default_model = "gemini-2.5-pro".to_string();
+        google.models = vec![
+            ProviderModelWire {
+                model_id: "gemini-2.5-pro".to_string(),
+                label: "Gemini 2.5 Pro".to_string(),
+                verification: "verified".to_string(),
+                failure_reason: None,
+            },
+            ProviderModelWire {
+                model_id: "claude-sonnet-4-5".to_string(),
+                label: "Claude leak".to_string(),
+                verification: "verified".to_string(),
+                failure_reason: None,
+            },
+        ];
+        assert_eq!(provider_agent_kind(&google), AgentKind::Agy);
+        let google_opts = provider_model_options(&google);
+        assert_eq!(google_opts.len(), 2);
+        assert_eq!(google_opts[0].model_id, AUTO_MODEL_ID);
+        assert_eq!(google_opts[1].model_id, "gemini-2.5-pro");
+
+        let mut codex = sample_provider("codex-cli", "Codex CLI", true, true);
+        codex.provider = "openai".to_string();
+        codex.default_model = "o3".to_string();
+        codex.models = vec![ProviderModelWire {
+            model_id: "o3".to_string(),
+            label: "o3".to_string(),
+            verification: "verified".to_string(),
+            failure_reason: None,
+        }];
+        assert_eq!(provider_agent_kind(&codex), AgentKind::Codex);
+        assert_eq!(sanitized_model_for_chat(Some("claude-sonnet-4-5"), Some(&codex), AgentKind::Codex), None);
+        assert_eq!(sanitized_model_for_chat(Some("o3"), Some(&codex), AgentKind::Codex), Some("o3"));
+        assert_eq!(sanitized_model_for_chat(Some("gemini-2.5-pro"), None, AgentKind::Claude), None);
+        assert_eq!(sanitized_model_for_chat(Some(AUTO_MODEL_ID), Some(&codex), AgentKind::Codex), Some(AUTO_MODEL_ID));
+
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        assert!(!lib_src.contains("settings-create-session"), "settings must not contain session_create_card");
+        assert!(!lib_src.contains("pref-def-agent"), "settings must not contain execution_card");
+        assert!(lib_src.contains("pref-test-notif"), "settings must contain test notification button");
+        assert!(lib_src.contains("aside-workspace-toggle"), "aside_nav must host local workspace picker toggle");
+        assert!(lib_src.contains("composer-platform-tab-"), "composer model menu must use single-platform tabs");
+    }
+
+    #[test]
+    fn mobile_alert_banner_attachments_and_toolbar_prevent_overflow() {
+        assert_eq!(
+            display_attachment_name(Path::new(
+                "/tmp/clipflow-uploads/upl_5a5530e00e0845f196db1234567890ab_01937c8b-1234-7000-8000-000000000001_IMG_1024.mov"
+            )),
+            "IMG_1024.mov"
+        );
+        assert_eq!(
+            display_attachment_name(Path::new("/tmp/uploads/upl_0123456789abcdef0123456789abcdef_샘플_사진.png")),
+            "샘플_사진.png"
+        );
+        assert_eq!(
+            display_attachment_name(Path::new("/tmp/01937c8b-1234-7000-8000-000000000001_demo.jpg")),
+            "demo.jpg"
+        );
+        assert_eq!(display_attachment_name(Path::new("/Users/joeun/Desktop/demo.mp4")), "demo.mp4");
+
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        assert!(lib_src.contains("display_attachment_name(path)"));
+        assert!(lib_src.contains("overflow_y_scroll()"));
+        assert!(lib_src.contains("when(compact, |d| d.flex_1().min_w_0())"));
     }
 }

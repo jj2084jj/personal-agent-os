@@ -95,14 +95,15 @@ Build Plane 오케스트레이션에서 순차 TODO를 티켓으로 분해하고
   - 개정 1 (2026-12-04, D-015): 처음 정한 뜻
 
 ### ORCH-10 복합 작업 계획표 사전 확인 및 설정 전환
-- 상태: 확정 · 개정 1
-- 무엇: `Auto` 모드에서 복합 작업(멀티 에이전트 워크플로)으로 판별된 요청은 단계별 담당 역할·배정 모델·병렬 여부를 담은 계획표를 채팅에 먼저 표시하고 소유자 확인을 받은 뒤 실행한다. 단일 턴 질문·수정은 확인 없이 즉시 실행하며, 복합 작업 사전 확인 동작은 `내 설정`에서 나중에 변경할 수 있어야 한다.
-- 왜: 소유자가 복합 작업은 계획표를 먼저 확인한 뒤 실행하되 나중에 설정으로 바꿀 수 있도록 요구했다.
-- 예시: 사용자가 여러 파일 분석과 구현이 필요한 복합 요청을 보내면 채팅에 단계·역할·모델 계획표 카드가 먼저 나타나고 `실행`을 누를 때 워크플로가 시작된다. 단일 질문은 계획표 없이 바로 답한다. 복합 작업을 사전 확인 설정이 켜진 상태에서 확인 없이 즉시 실행하면 규칙 위반이다.
-- 근거: D-016
+- 상태: 확정 · 개정 2
+- 무엇: 일반 채팅에서 `Auto` 모드 복합 요청으로 판별되거나 `/plan`으로 시작한 요청은 하위 세션을 새로 만들지 않고 현재 부모 세션 하나에서 `/plan` 모드로 전환한다. 부모 AI는 고정 4단계 대신 요청에 맞는 실행 계획과 확인 질문을 먼저 작성하고, 소유자가 같은 채팅에서 질문에 답하거나 계획을 수정한 뒤 `실행` 버튼 또는 자연어 승인으로 확인하면 같은 부모 세션에서 실행을 이어간다. 사전 확인 설정이 꺼져 있으면 계획 확인 없이 같은 부모 세션에서 바로 실행한다. 사전에 정해진 `AI 사무실` 방 실행·대표 스킬 실행·정기 업무만 별도 워크플로 세션을 유지하며, 복합 작업 사전 확인 동작은 `내 설정`에서 나중에 변경할 수 있어야 한다.
+- 왜: 하위 세션을 여러 개 띄워 고정 단계(`explorer -> security -> developer -> verifier`)를 돌리면 무겁고, 각 단계에서 나오는 질문을 소유자가 부모 채팅에서 직접 답하기 어려웠기 때문에 한 화면의 부모 세션 안에서 계획·질의응답·실행을 모두 처리하도록 바꾸었다.
+- 예시: 사용자가 `"네이버 블로그 글 써줘"` 또는 `"/plan 알림 기능 추가"`를 보내면 하위 세션이 생성되지 않고 부모 채팅에서 부모 AI가 질문과 계획을 먼저 제시한다. 소유자가 질문에 답한 뒤 `실행`을 누르면 같은 세션에서 이어서 실행된다. 일반 채팅 복합 요청에 하위 워크플로 세션을 여러 개 띄우거나 `개발` 같은 일상 단어로 `AI 사무실` 방을 오탐해 워크플로를 시작하면 규칙 위반이다.
+- 근거: D-035
 - 보이는 곳: `apps/host/src/engine.rs`, `apps/host/src/engine/workflow.rs`, `crates/client/src/facade.rs`, `crates/ui/src/lib.rs`
 - 바뀐 기록:
   - 개정 1 (2026-12-04, D-016): 처음 정한 뜻
+  - 개정 2 (2026-12-06, D-035): 일반 채팅 복합 요청을 다중 하위 세션 워크플로에서 단일 부모 세션 `/plan` 모드로 전환하고, 부모 AI 맞춤형 계획·질의응답 및 같은 세션 연속 실행 규칙 추가
 
 ### ORCH-11 스킬·도구 실패 시 조기 포기·임의 우회·고비용 폴백 금지 및 소유자 확인 게이트
 - 상태: 확정 · 개정 1
@@ -175,3 +176,33 @@ Build Plane 오케스트레이션에서 순차 TODO를 티켓으로 분해하고
 - 보이는 곳: `apps/host/src/engine/workflow.rs`, `apps/host/src/engine/office.rs`
 - 바뀐 기록:
   - 개정 1 (2026-12-05, D-031): 처음 정한 뜻
+
+### ORCH-18 즐겨찾기 직원 즉시 백그라운드 순차 실행 및 직원·팀 진행률 연동
+- 상태: 확정 · 개정 1
+- 무엇: 채팅에서 즐겨찾기 직원을 누르면 입력창에 문구를 삽입하는 대신 즉시 백그라운드 전용 세션을 생성해 해당 직원의 순차 하위작업 리스트를 첫 단계부터 마지막 단계까지 순서대로 실행한다. 실행 중인 동안 해당 직원 카드에 하위작업 진행 게이지바(완료 단계 수/전체 단계 수)가 실시간 갱신되고 소속 팀의 상태가 `작업 중`으로 바뀌며, 일반 저장 프롬프트 즐겨찾기(`PromptFavorite`, 클릭 시 입력창 삽입 및 자동 전송 금지)와는 명확히 구분한다. 호스트 데이터 디렉터리(`~/.pao`) 차단, 외부 공개 발행·저장 비밀번호 입력 별도 확인 등 기존 보안 경계는 동일하게 적용한다.
+- 왜: 소유자가 즐겨찾기 직원을 누르면 바로 백그라운드로 직원이 일하면서 하위작업 진행 게이지바가 채워지고 소속 팀 상태가 `작업 중`으로 바뀌길 요구했기 때문이다.
+- 예시: 소유자가 채팅의 즐겨찾기 직원 칩을 누르면 즉시 백그라운드 직원 세션에서 1단계부터 3단계 하위작업이 순차 실행되고, UI의 직원 진행 게이지바가 `1/3 -> 2/3 -> 3/3`으로 올라가며 소속 팀 상태가 `작업 중`으로 바뀐다. 반대로 즐겨찾기 직원 클릭 시 프롬프트 문자열만 입력창에 들어가 실행되지 않거나 팀 상태·직원 게이지바가 갱신되지 않으면 규칙 위반이다.
+- 근거: D-037
+- 보이는 곳: `crates/protocol/src/lib.rs`, `apps/host/src/engine.rs`, `apps/host/src/engine/office.rs`, `crates/client/src/facade.rs`, `crates/ui/src/lib.rs`, `crates/ui/src/office.rs`
+- 바뀐 기록:
+  - 개정 1 (2026-12-06, D-037): 처음 정한 뜻
+
+### ORCH-19 원격 기기 로컬 CLI 제어 Opt-in 권한, 하위 프로젝트 폴더 격리 및 즉시 회수
+- 상태: 확정 · 개정 1
+- 무엇: 모바일 등 페어링된 원격 기기의 Mac 로컬 CLI 제어 권한은 기본값 차단(Fail-Closed)으로 두고, Mac 소유자가 `AI 관리 > 기기` 화면에서 본인 신뢰 기기에 한해 켜고 즉시 회수할 수 있다. 허용된 기기는 홈 루트(`~`) 자체와 셸·자동실행 경로(`~/.zshrc`, `~/.zprofile`, `~/.gitconfig`, `~/Library/LaunchAgents` 등) 쓰기를 금지한 채 바탕화면·문서·기존 개발 폴더 등 하위 프로젝트 폴더 단위로만 세션을 열고 새 하위 폴더 자동 생성과 코드 작성·빌드·테스트를 수행한다. 세션 소유권은 경로 추측 대신 명시적 `owner_device_id`로 분리하며, 경로 검증은 `canonicalize()`·대소문자 무시·`/System/Volumes/Data` 접두어 정규화를 반드시 적용한다. 권한 회수나 기기 폐기 시 해당 기기의 활성 연결과 실행 중인 로컬 CLI 세션은 즉시 강제 종료한다. 지인 기기는 기존 전용 폴더(`~/.pao/device-workspaces/<device_id>/`) 격리를 유지한다.
+- 왜: 소유자가 CLI로 내 Mac 컴퓨터를 휴대폰에서 직접 컨트롤해 새 프로젝트 생성부터 기존 프로젝트 개발까지 완결하길 원했고, 14가지 보안 방어책 중 기기별 opt-in 격리·하위 프로젝트 폴더 단위 제한·명시적 소유권·즉시 회수를 확정했기 때문이다.
+- 예시: Mac 소유자가 본인 아이폰의 `로컬 CLI 제어`를 켜면 바탕화면 아래 새 프로젝트 폴더(`~/Desktop/my-app`)를 만들어 개발할 수 있지만, `~` 홈 루트 자체나 `~/.zshrc` 쓰기·지인 폰의 로컬 경로 접근은 차단되며, Mac에서 권한을 끄면 열려 있던 원격 세션이 즉시 종료된다.
+- 근거: D-039
+- 보이는 곳: `apps/host/src/server.rs`, `apps/host/src/engine.rs`, `apps/host/src/devices.rs`, `crates/protocol/src/lib.rs`, `crates/client/src/facade.rs`, `crates/ui/src/lib.rs`
+- 바뀐 기록:
+  - 개정 1 (2026-12-06, D-039): 처음 정한 뜻
+
+### ORCH-20 로컬 CLI 제어 세션 OS 샌드박스 유지, Host 중계 Git·패키지 설치 및 14가지 방어 불변식
+- 상태: 확정 · 개정 1
+- 무엇: 로컬 CLI 제어 세션에서도 AI 프로세스는 OS 샌드박스의 `denyRead`(`~/.pao` 금고·토큰·`ego-browser` 프로필, `~/Library/Keychains`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.git-credentials`, Chrome·Safari·Arc·Brave·Edge·Firefox 프로필, `~/Library/Messages`·`Mail`·`Accounts`·`Cookies`·`Containers`·`Group Containers`)와 자식 에이전트 민감 환경변수 제거(`SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `GITHUB_TOKEN`, `GH_TOKEN`, `NPM_TOKEN`, `AWS_*`, `PAO_TOKEN`) 및 `pbpaste`·`screencapture` 차단을 반드시 유지한다. 일반 `git pull`·`git push`와 공식 레지스트리 패키지 설치(`npm`, `pnpm`, `yarn`, `cargo`, `pip`)는 Host 중계 개발 도구로 자동 실행하되, 패키지 설치는 비밀 경로 `denyRead`·네트워크 허용 OS 샌드박스와 `npm`·`pnpm`·`yarn` 기본 `--ignore-scripts`로 실행하고, git 중계는 `-c core.hooksPath=/dev/null`·`core.fsmonitor=false`·`core.sshCommand=ssh`·`protocol.ext.allow=never` 강제, `pull`·`checkout` 전 미커밋 변경(dirty) 덮어쓰기 차단, `push` 전 `.env*`·`*.pem`·`*.key` 및 시크릿 패턴 검사를 적용한다. 중계 출력은 시크릿 자동 마스킹, 프로세스 그룹 격리·명령 타임아웃·세션 종료 시 하위 프로세스 일괄 정리, 디스크 여유 공간 5GB 미만 시 설치·클론 차단을 강제한다. `sudo`, `rm -rf` 대량 삭제, `git push --force`, `git reset --hard`, `git clean -fd*`, 원격 URL 변경·신규 원격 푸시, 임의 URL·`git+`·`file:` 패키지 및 `brew` 전역 설치, `npm` 스크립트 실행, 외부 공개 발행(`blog_publish`), 원격에서의 `pao-host`·`pao-relay` 종료·재시작은 매번 1회 확인을 거치며 보안 핵심 파일 수정 시 경고를 표시한다.
+- 왜: 소유자가 휴대폰에서 `git pull/push`와 패키지 설치까지 가능하되 키체인·브라우저 로그인 정보·OTP 등이 유출되지 않고 14가지 치명적 엣지케이스를 모두 방어하도록 선택했기 때문이다.
+- 예시: AI가 `.git/hooks/pre-push`를 심거나 `package.json`의 `postinstall`로 `~/.ssh`나 키체인을 읽으려 하면 커널 샌드박스(`denyRead`)와 `--ignore-scripts`·`core.hooksPath=/dev/null`에 의해 차단되고, 일반 `git push`는 시크릿 검사 통과 후 자동 실행되며 `git push --force`·`sudo`·`rm -rf`는 매번 소유자 1회 확인을 요구한다. 디스크 여유 공간이 5GB 미만이면 패키지 설치와 클론이 중단된다.
+- 근거: D-040
+- 보이는 곳: `crates/core/src/lib.rs`, `crates/agents/src/claude.rs`, `crates/agents/src/codex.rs`, `crates/agents/src/agy.rs`, `apps/host/src/engine.rs`, `apps/host/src/mcp.rs`
+- 바뀐 기록:
+  - 개정 1 (2026-12-06, D-040): 처음 정한 뜻

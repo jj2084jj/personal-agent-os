@@ -294,9 +294,9 @@ fn runtime_auto_routing_and_quota_wire_backward_compat_and_round_trip() {
 #[test]
 fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
     use pao_protocol::{
-        AgentKind, Command, DateTime, EventBody, HostMsg, OfficeAccessLevel, OfficeFeedItemWire, OfficeRoomStatus,
-        OfficeRoomWire, OfficeScheduleWire, OfficeSnapshotWire, OfficeSubtaskWire, OfficeTaskStatus, OfficeTaskWire,
-        Query, QueryResult, SkillInfo, StepSpec, StepState, Utc, Uuid, WorkflowSpec,
+        AgentKind, Command, DateTime, EmployeeSubtaskWire, EventBody, HostMsg, OfficeAccessLevel, OfficeFeedItemWire,
+        OfficeRoomStatus, OfficeRoomWire, OfficeScheduleWire, OfficeSnapshotWire, OfficeSubtaskWire, OfficeTaskStatus,
+        OfficeTaskWire, Query, QueryResult, SessionAlertKind, SkillInfo, StepSpec, StepState, Utc, Uuid, WorkflowSpec,
     };
 
     // 1. Legacy v1 payloads without any newly added fields deserialize with safe defaults
@@ -304,15 +304,26 @@ fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
     let legacy_welcome: HostMsg = serde_json::from_str(r#"{"type":"welcome","protocol":1,"latest_seq":7}"#).unwrap();
     assert_eq!(
         legacy_welcome,
-        HostMsg::Welcome { protocol: 1, latest_seq: 7, is_owner: true, office_access: OfficeAccessLevel::Off }
+        HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 7,
+            is_owner: true,
+            office_access: OfficeAccessLevel::Off,
+            local_cli_control: false,
+        }
     );
     assert_eq!(
         serde_json::to_value(&legacy_welcome).unwrap(),
         serde_json::json!({"type":"welcome","protocol":1,"latest_seq":7})
     );
 
-    let guest_welcome =
-        HostMsg::Welcome { protocol: 1, latest_seq: 9, is_owner: false, office_access: OfficeAccessLevel::Off };
+    let guest_welcome = HostMsg::Welcome {
+        protocol: 1,
+        latest_seq: 9,
+        is_owner: false,
+        office_access: OfficeAccessLevel::Off,
+        local_cli_control: false,
+    };
     let guest_json = serde_json::to_value(&guest_welcome).unwrap();
     assert_eq!(guest_json["is_owner"], false);
     assert_eq!(serde_json::from_value::<HostMsg>(guest_json).unwrap(), guest_welcome);
@@ -462,9 +473,57 @@ fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
             next_run_at: Some(ts),
             last_status: Some("scheduled".into()),
             last_task_id: Some("task-1".into()),
+            avatar_key: "emp-writer".into(),
+            subtasks: vec![EmployeeSubtaskWire {
+                id: "sub-1".into(),
+                title: "키워드 수집".into(),
+                prompt: "이번 주 키워드 수집".into(),
+                assignee_employee_id: Some("sched-1".into()),
+                depends_on: vec![],
+                input_contract: None,
+                output_contract: Some("keywords".into()),
+            }],
+            favorite: true,
+            is_running: false,
+            completed_steps: 0,
+            total_steps: 1,
+            active_session_id: None,
+            active_step_title: None,
         }],
         total_pending_review: 1,
     };
+
+    let legacy_sched: OfficeScheduleWire = serde_json::from_str(
+        r#"{"id":"sched-legacy","room_id":"dev-room","name":"레거시","prompt":"체크","representative_skill":null,"cron_expr":"0 9 * * *","enabled":true,"last_run_at":null,"next_run_at":null,"last_status":null,"last_task_id":null}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_sched.avatar_key, "");
+    assert!(legacy_sched.subtasks.is_empty());
+    assert!(!legacy_sched.favorite);
+    assert!(!legacy_sched.is_running);
+
+    let compress_q = Query::CompressSessionForEmployee { session_id: parent_sid };
+    assert_eq!(serde_json::from_value::<Query>(serde_json::to_value(&compress_q).unwrap()).unwrap(), compress_q);
+    let draft_res = QueryResult::EmployeeDraft {
+        suggested_name: "블로그 초안 직원".into(),
+        summary_prompt: "1) 키워드 조사\n2) 초안 작성".into(),
+        subtasks: vec![EmployeeSubtaskWire {
+            id: "step-1".into(),
+            title: "키워드 조사".into(),
+            prompt: "키워드를 조사한다".into(),
+            ..Default::default()
+        }],
+        used_ai: true,
+    };
+    assert_eq!(serde_json::from_value::<QueryResult>(serde_json::to_value(&draft_res).unwrap()).unwrap(), draft_res);
+    let alert_ev = EventBody::SessionAlert {
+        kind: SessionAlertKind::NeedsInput,
+        title: "확인 필요".into(),
+        message: "톤을 정해주세요".into(),
+        employee_id: Some("sched-1".into()),
+        room_id: Some("marketing-room".into()),
+    };
+    assert_eq!(serde_json::from_value::<EventBody>(serde_json::to_value(&alert_ev).unwrap()).unwrap(), alert_ev);
 
     let q_json = serde_json::to_value(&Query::OfficeState).unwrap();
     assert_eq!(serde_json::from_value::<Query>(q_json).unwrap(), Query::OfficeState);
@@ -495,6 +554,9 @@ fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
             representative_skill: Some("naver-blog".into()),
             cron_expr: "30 8 * * 1-5".into(),
             enabled: true,
+            avatar_key: Some("emp-writer".into()),
+            subtasks: vec![],
+            favorite: Some(true),
         },
         Command::DeleteOfficeSchedule { schedule_id: "sched-1".into() },
         Command::RunOfficeScheduleNow { schedule_id: "sched-1".into() },
@@ -615,10 +677,16 @@ fn office_access_level_v1_backward_compat_and_round_trip() {
     assert!(legacy_device_out.get("office_access").is_none());
 
     for (level, wire_str) in [(OfficeAccessLevel::ReadOnly, "read_only"), (OfficeAccessLevel::Manage, "manage")] {
-        let device =
-            DeviceInfo { id: "dev-2".into(), name: "iPad".into(), paired_at: 1700000001, office_access: level };
+        let device = DeviceInfo {
+            id: "dev-2".into(),
+            name: "iPad".into(),
+            paired_at: 1700000001,
+            office_access: level,
+            local_cli_control: false,
+        };
         let v = serde_json::to_value(&device).unwrap();
         assert_eq!(v["office_access"], wire_str);
+        assert!(v.get("local_cli_control").is_none());
         assert_eq!(serde_json::from_value::<DeviceInfo>(v).unwrap(), device);
     }
 
@@ -627,14 +695,27 @@ fn office_access_level_v1_backward_compat_and_round_trip() {
     let legacy_welcome: HostMsg = serde_json::from_value(legacy_welcome_json.clone()).unwrap();
     assert_eq!(
         legacy_welcome,
-        HostMsg::Welcome { protocol: 1, latest_seq: 42, is_owner: true, office_access: OfficeAccessLevel::Off }
+        HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 42,
+            is_owner: true,
+            office_access: OfficeAccessLevel::Off,
+            local_cli_control: false,
+        }
     );
     let legacy_welcome_out = serde_json::to_value(&legacy_welcome).unwrap();
     assert_eq!(legacy_welcome_out, legacy_welcome_json);
     assert!(legacy_welcome_out.get("office_access").is_none());
+    assert!(legacy_welcome_out.get("local_cli_control").is_none());
 
     for (level, wire_str) in [(OfficeAccessLevel::ReadOnly, "read_only"), (OfficeAccessLevel::Manage, "manage")] {
-        let welcome = HostMsg::Welcome { protocol: 1, latest_seq: 43, is_owner: false, office_access: level };
+        let welcome = HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 43,
+            is_owner: false,
+            office_access: level,
+            local_cli_control: false,
+        };
         let v = serde_json::to_value(&welcome).unwrap();
         assert_eq!(v["is_owner"], false);
         assert_eq!(v["office_access"], wire_str);
@@ -660,4 +741,95 @@ fn office_access_level_v1_backward_compat_and_round_trip() {
         );
         assert_eq!(serde_json::from_value::<EventBody>(ev_v).unwrap(), ev);
     }
+}
+
+#[test]
+fn v21_remote_local_cli_control_wire_round_trip_and_defaults() {
+    use pao_protocol::{
+        ApprovalRequest, DeviceInfo, EventBody, HostMsg, LocalWorkspaceEntry, OfficeAccessLevel, Query, QueryResult,
+        Risk, Uuid,
+    };
+
+    // DeviceInfo & Welcome default local_cli_control to false when omitted.
+    let old_dev: DeviceInfo = serde_json::from_str(r#"{"id":"dev-1","name":"iPhone","paired_at":100}"#).unwrap();
+    assert!(!old_dev.local_cli_control);
+    let enabled_dev = DeviceInfo {
+        id: "dev-1".into(),
+        name: "iPhone".into(),
+        paired_at: 100,
+        office_access: OfficeAccessLevel::Off,
+        local_cli_control: true,
+    };
+    let dev_json = serde_json::to_value(&enabled_dev).unwrap();
+    assert_eq!(dev_json["local_cli_control"], true);
+    assert_eq!(serde_json::from_value::<DeviceInfo>(dev_json).unwrap(), enabled_dev);
+
+    let welcome = HostMsg::Welcome {
+        protocol: 1,
+        latest_seq: 99,
+        is_owner: false,
+        office_access: OfficeAccessLevel::Manage,
+        local_cli_control: true,
+    };
+    let w_json = serde_json::to_value(&welcome).unwrap();
+    assert_eq!(w_json["local_cli_control"], true);
+    assert_eq!(serde_json::from_value::<HostMsg>(w_json).unwrap(), welcome);
+
+    // ApprovalRequest omits warning when None and round-trips when Some.
+    let legacy_req_json = serde_json::json!({
+        "approval_id": Uuid::nil(),
+        "task_id": Uuid::nil(),
+        "tool": "Bash",
+        "input": {"command": "ls"},
+        "risk": "low",
+        "action_hash": "abc",
+        "expires_at": 500
+    });
+    let legacy_req: ApprovalRequest = serde_json::from_value(legacy_req_json.clone()).unwrap();
+    assert_eq!(legacy_req.warning, None);
+    assert_eq!(serde_json::to_value(&legacy_req).unwrap(), legacy_req_json);
+
+    let warned_req = ApprovalRequest { warning: Some("보안 핵심 파일 수정 경고".into()), ..legacy_req };
+    let warned_json = serde_json::to_value(&warned_req).unwrap();
+    assert_eq!(warned_json["warning"], "보안 핵심 파일 수정 경고");
+    assert_eq!(serde_json::from_value::<ApprovalRequest>(warned_json).unwrap(), warned_req);
+
+    // Queries, QueryResult::LocalWorkspaces, and EventBody::DeviceLocalCliControlChanged
+    for q in [Query::SetDeviceLocalCliControl { id: "dev-1".into(), enabled: true }, Query::ListLocalWorkspaces] {
+        let qv = serde_json::to_value(&q).unwrap();
+        assert_eq!(serde_json::from_value::<Query>(qv).unwrap(), q);
+    }
+    let res = QueryResult::LocalWorkspaces {
+        recent: vec![LocalWorkspaceEntry {
+            label: "personal-agent-os".into(),
+            path: "/Users/owner/personal-agent-os".into(),
+            kind: "recent".into(),
+        }],
+        presets: vec![LocalWorkspaceEntry {
+            label: "바탕화면".into(),
+            path: "/Users/owner/Desktop".into(),
+            kind: "preset".into(),
+        }],
+        home_dir: "/Users/owner".into(),
+    };
+    let rv = serde_json::to_value(&res).unwrap();
+    assert_eq!(serde_json::from_value::<QueryResult>(rv).unwrap(), res);
+
+    let ev = EventBody::DeviceLocalCliControlChanged { device_id: "dev-1".into(), enabled: false };
+    let ev_v = serde_json::to_value(&ev).unwrap();
+    assert_eq!(serde_json::from_value::<EventBody>(ev_v).unwrap(), ev);
+
+    let grant_q = Query::MediaUploadGrant;
+    let grant_qv = serde_json::to_value(&grant_q).unwrap();
+    assert_eq!(serde_json::from_value::<Query>(grant_qv).unwrap(), grant_q);
+
+    let grant_res = QueryResult::MediaUploadGrant {
+        upload_url: "http://192.168.0.200:4100/api/uploads/stream".into(),
+        bearer_token: "cf_upl_test".into(),
+        expires_in_secs: 900,
+    };
+    let grant_rv = serde_json::to_value(&grant_res).unwrap();
+    assert_eq!(serde_json::from_value::<QueryResult>(grant_rv).unwrap(), grant_res);
+
+    let _ = Risk::High;
 }

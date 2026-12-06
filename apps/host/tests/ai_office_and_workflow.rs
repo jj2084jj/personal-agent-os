@@ -631,6 +631,9 @@ async fn orch14_registered_schedule_runs_and_waits_for_review_with_zero_idle_llm
             representative_skill: Some("naver-blog".into()),
             cron_expr: "0 9 * * 1".into(),
             enabled: true,
+            avatar_key: None,
+            subtasks: vec![],
+            favorite: None,
         })
         .await;
     assert!(
@@ -879,6 +882,9 @@ async fn ux07_owner_can_manage_office_rooms_subtasks_and_feed_while_guest_is_blo
             representative_skill: None,
             cron_expr: "0 9 * * 1".into(),
             enabled: true,
+            avatar_key: None,
+            subtasks: vec![],
+            favorite: None,
         },
         Command::DeleteOfficeSchedule { schedule_id: "sched-any".into() },
         Command::RunOfficeScheduleNow { schedule_id: "sched-any".into() },
@@ -1454,6 +1460,9 @@ async fn owner_grants_read_only_office_access_allows_read_and_events_but_denies_
             representative_skill: Some("naver-blog".into()),
             cron_expr: "0 9 * * 1".into(),
             enabled: true,
+            avatar_key: None,
+            subtasks: vec![],
+            favorite: None,
         },
         Command::DeleteOfficeSchedule { schedule_id: "sched-any".into() },
         Command::RunOfficeScheduleNow { schedule_id: "sched-any".into() },
@@ -1595,6 +1604,9 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
             representative_skill: Some("developer".into()),
             cron_expr: "0 9 * * 1".into(),
             enabled: true,
+            avatar_key: None,
+            subtasks: vec![],
+            favorite: None,
         })
         .await;
     assert!(
@@ -1611,6 +1623,9 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
             representative_skill: Some("naver-blog".into()),
             cron_expr: "0 9 * * 1".into(),
             enabled: true,
+            avatar_key: None,
+            subtasks: vec![],
+            favorite: None,
         })
         .await;
     assert!(matches!(save_sched, Outcome::Ok { .. }), "Manage device SaveOfficeSchedule must succeed: {save_sched:?}");
@@ -1625,6 +1640,9 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
             representative_skill: Some("naver-blog".into()),
             cron_expr: "30 10 * * 1".into(),
             enabled: false,
+            avatar_key: None,
+            subtasks: vec![],
+            favorite: None,
         })
         .await;
     assert!(
@@ -1651,6 +1669,9 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
             representative_skill: Some("naver-blog".into()),
             cron_expr: "0 9 * * 1".into(),
             enabled: true,
+            avatar_key: None,
+            subtasks: vec![],
+            favorite: None,
         })
         .await;
     assert!(
@@ -1745,6 +1766,9 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
             representative_skill: Some("naver-blog".into()),
             cron_expr: "0 9 * * 1".into(),
             enabled: true,
+            avatar_key: None,
+            subtasks: vec![],
+            favorite: None,
         })
         .await;
     assert!(
@@ -1803,6 +1827,9 @@ done
                 representative_skill: Some(bad_skill.into()),
                 cron_expr: "0 9 * * 1".into(),
                 enabled: true,
+                avatar_key: None,
+                subtasks: vec![],
+                favorite: None,
             })
             .await;
         assert!(
@@ -1821,6 +1848,9 @@ done
             representative_skill: Some("naver-blog".into()),
             cron_expr: "0 9 * * 1".into(),
             enabled: true,
+            avatar_key: None,
+            subtasks: vec![],
+            favorite: None,
         })
         .await;
     assert!(matches!(save_ok, Outcome::Ok { .. }), "valid Runtime skill must be accepted: {save_ok:?}");
@@ -2287,4 +2317,214 @@ done
     );
     assert_eq!(accounts_allowed, Some(true), "browser_accounts must stay allowed after loading companion skills");
     assert_eq!(snapshot_allowed, Some(true), "browser_snapshot must stay allowed after loading companion skills");
+}
+
+#[tokio::test]
+async fn ux11_compress_session_and_save_employee_subtasks_with_collab_schema() {
+    let srv = TestServer::start("pao-ux11-compress", None).await;
+    let mut owner = srv.connect_owner().await;
+
+    let Outcome::Ok { session_id: Some(sid), .. } =
+        owner.cmd(Command::CreateSession { agent: AgentKind::Mock, model: None, workspace: srv.ws_dir.clone() }).await
+    else {
+        panic!("mock session creation must succeed");
+    };
+    let Outcome::Ok { .. } = owner
+        .cmd(Command::SendMessage {
+            session_id: sid, text: "1. 경쟁사 가격표 수집\n2. 요약 보고서 작성".into()
+        })
+        .await
+    else {
+        panic!("send message must succeed");
+    };
+
+    // Wait for mock turn to finish.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "mock turn timed out");
+        if matches!(owner.next_event(rem).await.body, EventBody::TaskStateChanged { state: TaskState::Completed }) {
+            break;
+        }
+    }
+
+    let draft = owner.query(Query::CompressSessionForEmployee { session_id: sid }).await;
+    let QueryResult::EmployeeDraft { suggested_name, summary_prompt, subtasks, used_ai } = draft else {
+        panic!("expected EmployeeDraft, got {draft:?}");
+    };
+    assert!(!used_ai, "mock session must use local fallback compression without live CLI");
+    assert!(!suggested_name.is_empty());
+    assert!(!summary_prompt.is_empty());
+    assert!(subtasks.len() >= 2, "expected compressed sequential subtasks: {subtasks:?}");
+
+    let save_out = owner
+        .cmd(Command::SaveOfficeSchedule {
+            schedule_id: Some("emp-ux11".into()),
+            room_id: "marketing-room".into(),
+            name: "리서치 담당".into(),
+            prompt: "".into(),
+            representative_skill: None,
+            cron_expr: "0 9 * * *".into(),
+            enabled: false,
+            avatar_key: Some("emp-analyst".into()),
+            subtasks: vec![
+                EmployeeSubtaskWire {
+                    id: "step-1".into(),
+                    title: "경쟁사 가격표 수집".into(),
+                    prompt: "가격표를 모은다".into(),
+                    assignee_employee_id: Some("emp-ux11".into()),
+                    depends_on: vec![],
+                    input_contract: Some("keywords".into()),
+                    output_contract: Some("price-table".into()),
+                },
+                EmployeeSubtaskWire {
+                    id: "step-2".into(),
+                    title: "요약 보고서 작성".into(),
+                    prompt: "가격표를 비교 요약한다".into(),
+                    assignee_employee_id: Some("emp-ux11".into()),
+                    depends_on: vec!["step-1".into()],
+                    input_contract: Some("price-table".into()),
+                    output_contract: Some("report".into()),
+                },
+            ],
+            favorite: Some(true),
+        })
+        .await;
+    assert!(matches!(save_out, Outcome::Ok { .. }), "employee save must succeed: {save_out:?}");
+
+    let QueryResult::OfficeState { snapshot } = owner.query(Query::OfficeState).await else {
+        panic!("expected OfficeState");
+    };
+    let emp = snapshot.schedules.iter().find(|s| s.id == "emp-ux11").expect("saved employee present");
+    assert_eq!(emp.avatar_key, "emp-analyst");
+    assert!(emp.favorite);
+    assert_eq!(emp.total_steps, 2);
+    assert_eq!(emp.subtasks[1].depends_on, vec!["step-1"]);
+    assert_eq!(emp.subtasks[1].output_contract.as_deref(), Some("report"));
+}
+
+#[tokio::test]
+async fn orch18_and_ux12_employee_subtask_run_updates_gauge_pauses_for_question_resumes_and_notifies() {
+    let script = r#"#!/bin/sh
+printf '{"type":"system","subtype":"init","session_id":"emp-seq-1"}\n'
+TURN=0
+while IFS= read -r line; do
+  TURN=$((TURN + 1))
+  if [ "$TURN" = "1" ]; then
+    printf '{"type":"assistant","message":{"content":[{"type":"text","text":"1단계 초안을 준비했습니다. 어떤 톤으로 마무리할까요? [PAO_NEED_USER_INPUT]"}]}}\n'
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"need user input","total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":10}}\n'
+  else
+    printf '{"type":"assistant","message":{"content":[{"type":"text","text":"단계를 완료하고 보고서를 저장했습니다."}]}}\n'
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":10}}\n'
+  fi
+done
+"#;
+    let srv = TestServer::start("pao-orch18-ux12", Some(script)).await;
+    let mut owner = srv.connect_owner().await;
+
+    let save_out = owner
+        .cmd(Command::SaveOfficeSchedule {
+            schedule_id: Some("emp-seq".into()),
+            room_id: "marketing-room".into(),
+            name: "마케팅 작가".into(),
+            prompt: "".into(),
+            representative_skill: None,
+            cron_expr: "0 9 * * *".into(),
+            enabled: false,
+            avatar_key: Some("emp-writer".into()),
+            subtasks: vec![
+                EmployeeSubtaskWire {
+                    id: "step-1".into(),
+                    title: "자료 정리".into(),
+                    prompt: "자료를 조사하고 톤이 모호하면 물어보세요".into(),
+                    ..Default::default()
+                },
+                EmployeeSubtaskWire {
+                    id: "step-2".into(),
+                    title: "최종 작성".into(),
+                    prompt: "초안을 작성하고 보고하세요".into(),
+                    ..Default::default()
+                },
+            ],
+            favorite: Some(true),
+        })
+        .await;
+    assert!(matches!(save_out, Outcome::Ok { .. }));
+
+    let Outcome::Ok { session_id: Some(emp_sid), .. } =
+        owner.cmd(Command::RunOfficeScheduleNow { schedule_id: "emp-seq".into() }).await
+    else {
+        panic!("running employee schedule must return dedicated session_id");
+    };
+
+    // Wait for step-1 to ask a user question and emit `SessionAlert::NeedsInput`.
+    let got_needs_input: bool;
+    let mut saw_working_room = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for employee NeedsInput alert");
+        let ev = owner.next_event(rem).await;
+        match ev.body {
+            EventBody::OfficeStateUpdated { snapshot } => {
+                if snapshot.rooms.iter().any(|r| r.id == "marketing-room" && r.status == OfficeRoomStatus::Working)
+                    && snapshot.schedules.iter().any(|s| s.id == "emp-seq" && s.is_running && s.total_steps == 2)
+                {
+                    saw_working_room = true;
+                }
+            }
+            EventBody::SessionAlert { kind: SessionAlertKind::NeedsInput, employee_id, .. }
+                if ev.session_id == emp_sid =>
+            {
+                assert_eq!(employee_id.as_deref(), Some("emp-seq"));
+                got_needs_input = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_working_room, "room must enter Working and show employee running progress");
+    assert!(got_needs_input);
+
+    // Owner answers the question inside the employee session -> step-1 finishes, gauge advances, step-2 finishes, Completed alert fires.
+    let reply_out =
+        owner.cmd(Command::SendMessage { session_id: emp_sid, text: "담백한 톤으로 작성해줘".into() }).await;
+    assert!(matches!(reply_out, Outcome::Ok { .. }), "user reply to employee session must succeed: {reply_out:?}");
+
+    let mut saw_gauge_half = false;
+    let got_completed: bool;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = deadline2.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for employee completion alert");
+        let ev = owner.next_event(rem).await;
+        match ev.body {
+            EventBody::OfficeStateUpdated { snapshot } => {
+                if snapshot
+                    .schedules
+                    .iter()
+                    .any(|s| s.id == "emp-seq" && s.is_running && s.completed_steps == 1 && s.total_steps == 2)
+                {
+                    saw_gauge_half = true;
+                }
+            }
+            EventBody::SessionAlert { kind: SessionAlertKind::Completed, employee_id, .. }
+                if ev.session_id == emp_sid =>
+            {
+                assert_eq!(employee_id.as_deref(), Some("emp-seq"));
+                got_completed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_gauge_half, "employee gauge must reach 1/2 before step-2 completes");
+    assert!(got_completed, "employee completion SessionAlert must fire");
+
+    let QueryResult::OfficeState { snapshot } = owner.query(Query::OfficeState).await else {
+        panic!("expected OfficeState after completion");
+    };
+    let emp = snapshot.schedules.iter().find(|s| s.id == "emp-seq").unwrap();
+    assert!(!emp.is_running);
+    assert_eq!(emp.last_status.as_deref(), Some("completed"));
 }

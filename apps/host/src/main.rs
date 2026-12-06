@@ -103,6 +103,24 @@ async fn main() -> anyhow::Result<()> {
             .await?;
         }
         "account" => account(&args[1..], &dir)?,
+        "secret" => match (args.get(1).map(String::as_str), args.get(2)) {
+            (Some("set"), Some(id)) => {
+                use std::io::IsTerminal;
+                let secret = if std::io::stdin().is_terminal() {
+                    rpassword::prompt_password(format!("secret for {id}: "))?
+                } else {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+                    line.trim_end_matches(['\r', '\n']).to_string()
+                };
+                if secret.trim().is_empty() {
+                    anyhow::bail!("secret cannot be empty");
+                }
+                pao_vault::set_secret(&dir, id, &secret).map_err(anyhow::Error::msg)?;
+                println!("saved secret `{id}` in the encrypted vault");
+            }
+            _ => println!("{USAGE}"),
+        },
         "pair" => {
             let relay = std::env::var("PAO_RELAY_URL").map_err(|_| anyhow::anyhow!("set PAO_RELAY_URL"))?;
             let host = pao_host::devices::host_keypair().map_err(anyhow::Error::msg)?;

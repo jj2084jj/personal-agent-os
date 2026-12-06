@@ -89,6 +89,8 @@ fn lists_tools_and_rejects_bad_calls() {
     for want in ["browser_goto", "browser_snapshot", "browser_login", "browser_handoff", "browser_accounts"] {
         assert!(names.contains(&want), "{names:?}");
     }
+    assert!(!names.contains(&"skill_load"), "skill_load must be hidden when no skills are installed: {names:?}");
+    assert!(!names.contains(&"skill_list"), "skill_list must be hidden when no skills are installed: {names:?}");
     assert_eq!(m.tool("browser_accounts", json!({})), (false, "[]".into()));
     assert!(m.tool("browser_login", json!({ "account_id": "nope", "field": "password", "target": "#p" })).0);
     assert!(m.tool("browser_goto", json!({ "url": "file:///etc/passwd" })).0);

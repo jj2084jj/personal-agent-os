@@ -9,6 +9,7 @@ allowed_tools = [
   "mcp__pao__blog_draft_read",
   "mcp__pao__blog_publish",
   "mcp__pao__browser_screenshot",
+  "mcp__pao__browser_upload_file",
   "mcp__pao__browser_handoff",
   "mcp__pao__browser_resume"
 ]

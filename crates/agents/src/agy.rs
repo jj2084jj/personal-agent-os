@@ -2,13 +2,72 @@
 //! Enforces `--sandbox` and `--disable-slash-commands` without ever passing
 //! `--dangerously-skip-permissions`.
 
-use crate::{AgentControl, AgentEvent, StartSpec};
+use crate::{AgentControl, AgentEvent, McpServer, StartSpec};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn prepare_session_mcp_plugin_dir(mcp: &McpServer) -> std::io::Result<(TempDirGuard, Vec<String>)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let root = std::env::temp_dir().join(format!("pao-agy-mcp-{}-{nanos}-{seq}", std::process::id()));
+    let plugin_dir = root.join(".agents").join("plugins").join("pao");
+    std::fs::create_dir_all(&plugin_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    }
+
+    let plugin_json_path = plugin_dir.join("plugin.json");
+    std::fs::write(&plugin_json_path, r#"{"name":"pao"}"#)?;
+
+    let env_map: BTreeMap<&str, &str> = mcp.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        "pao".into(),
+        json!({
+            "command": mcp.command,
+            "args": mcp.args,
+            "env": env_map,
+        }),
+    );
+    let mut extra_names = Vec::new();
+    for extra in crate::load_extra_http_mcps(mcp) {
+        let mut entry = json!({ "type": "http", "url": extra.url });
+        if let Some(tok) = extra.bearer {
+            entry["headers"] = json!({ "Authorization": format!("Bearer {tok}") });
+        }
+        extra_names.push(extra.name.clone());
+        servers.insert(extra.name, entry);
+    }
+    let mcp_config = json!({ "mcpServers": servers });
+    let mcp_config_path = plugin_dir.join("mcp_config.json");
+    std::fs::write(&mcp_config_path, mcp_config.to_string())?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&plugin_json_path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(&mcp_config_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    Ok((TempDirGuard(root), extra_names))
+}
 
 pub(crate) fn spawn(
     spec: StartSpec,
@@ -16,8 +75,14 @@ pub(crate) fn spawn(
     events: UnboundedSender<AgentEvent>,
 ) -> std::io::Result<()> {
     let bin = if spec.agy_bin.as_os_str().is_empty() { Path::new("agy") } else { spec.agy_bin.as_path() };
+    let mcp_prepared = spec.mcp.as_ref().map(prepare_session_mcp_plugin_dir).transpose()?;
+    let (mcp_guard, extra_mcp_names) = match mcp_prepared {
+        Some((guard, names)) => (Some(guard), names),
+        None => (None, Vec::new()),
+    };
     let mut cmd = Command::new(bin);
-    cmd.args(build_args(&spec));
+    cmd.args(build_args(&spec, mcp_guard.as_ref().map(|g| g.0.as_path()), &extra_mcp_names));
+    crate::scrub_sensitive_env(&mut cmd);
 
     let mut child = cmd
         .current_dir(&spec.workspace)
@@ -31,6 +96,7 @@ pub(crate) fn spawn(
     let mut pending_prefix = spec.append_system_prompt.filter(|s| !s.trim().is_empty());
 
     tokio::spawn(async move {
+        let _mcp_guard = mcp_guard;
         loop {
             tokio::select! {
                 ctrl = control.recv() => {
@@ -75,12 +141,29 @@ fn normalize_agy_model(model: &str) -> &str {
     }
 }
 
+fn mcp_permissions_settings_json(extra_names: &[String]) -> String {
+    let mut allow = vec!["mcp(pao_pao/*)".to_string()];
+    for name in extra_names {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && trimmed != "pao" {
+            allow.push(format!("mcp(pao_{trimmed}/*)"));
+        }
+    }
+    json!({
+        "permissions": {
+            "allow": allow,
+            "deny": ["mcp(pao_pao/blog_publish)"]
+        }
+    })
+    .to_string()
+}
+
 /// Constructs CLI arguments for `agy`.
 ///
 /// Security invariant: NEVER passes `--dangerously-skip-permissions`.
 /// Note: `agy` treats `-p` as taking a prompt value, so `--input-format stream-json`
 /// must NOT be preceded by `-p` (and `--settings` rejects Claude-specific `sandbox` keys).
-fn build_args(spec: &StartSpec) -> Vec<String> {
+fn build_args(spec: &StartSpec, mcp_plugin_dir: Option<&Path>, extra_mcp_names: &[String]) -> Vec<String> {
     let mut args = vec![
         "--input-format".into(),
         "stream-json".into(),
@@ -89,6 +172,16 @@ fn build_args(spec: &StartSpec) -> Vec<String> {
         "--sandbox".into(),
         "--disable-slash-commands".into(),
     ];
+    if spec.workspace_write {
+        args.push("--mode".into());
+        args.push("auto".into());
+    }
+    if let Some(dir) = mcp_plugin_dir {
+        args.push("--add-dir".into());
+        args.push(dir.to_string_lossy().into_owned());
+        args.push("--settings".into());
+        args.push(mcp_permissions_settings_json(extra_mcp_names));
+    }
     if let Some(m) = &spec.model
         && !m.trim().is_empty()
     {
@@ -266,12 +359,13 @@ mod tests {
             append_system_prompt: None,
             api: None,
             handoff_messages: vec![],
+            workspace_write: false,
         }
     }
 
     #[test]
     fn build_args_enforces_security_invariants() {
-        let args = build_args(&sample_spec());
+        let args = build_args(&sample_spec(), None, &[]);
         assert!(
             !args.iter().any(|a| a == "--dangerously-skip-permissions"),
             "must never pass --dangerously-skip-permissions"
@@ -279,6 +373,20 @@ mod tests {
         assert!(!args.iter().any(|a| a == "-p"), "must not pass -p before --input-format in agy stream-json mode");
         assert!(args.iter().any(|a| a == "--sandbox"));
         assert!(args.iter().any(|a| a == "--disable-slash-commands"));
+        assert!(!args.iter().any(|a| a == "--mode"), "read-only agy spec must not pass --mode");
+        assert!(!args.iter().any(|a| a == "--settings"), "must not pass --settings when MCP dir is absent");
+
+        let mut write_spec = sample_spec();
+        write_spec.workspace_write = true;
+        let write_args = build_args(&write_spec, None, &[]);
+        assert!(
+            !write_args.iter().any(|a| a == "--dangerously-skip-permissions"),
+            "must never pass --dangerously-skip-permissions even with workspace_write"
+        );
+        assert!(write_args.iter().any(|a| a == "--sandbox"));
+        assert!(write_args.iter().any(|a| a == "--disable-slash-commands"));
+        let mode_idx = write_args.iter().position(|a| a == "--mode").expect("--mode flag");
+        assert_eq!(write_args[mode_idx + 1], "auto");
 
         let in_idx = args.iter().position(|a| a == "--input-format").expect("--input-format flag");
         assert_eq!(args[in_idx + 1], "stream-json");
@@ -290,18 +398,58 @@ mod tests {
 
         let mut flash_spec = sample_spec();
         flash_spec.model = Some("gemini-2.5-flash".into());
-        let flash_args = build_args(&flash_spec);
+        let flash_args = build_args(&flash_spec, None, &[]);
         let flash_idx = flash_args.iter().position(|a| a == "--model").expect("--model flag");
         assert_eq!(flash_args[flash_idx + 1], "gemini-4-carbon-low");
 
         let mut native_spec = sample_spec();
         native_spec.model = Some("gemini-4-carbon-medium".into());
-        let native_args = build_args(&native_spec);
+        let native_args = build_args(&native_spec, None, &[]);
         let native_idx = native_args.iter().position(|a| a == "--model").expect("--model flag");
         assert_eq!(native_args[native_idx + 1], "gemini-4-carbon-medium");
 
         let resume_idx = args.iter().position(|a| a == "--resume").expect("--resume flag");
         assert_eq!(args[resume_idx + 1], "conv-123");
+    }
+
+    #[test]
+    fn prepare_session_mcp_plugin_dir_writes_valid_plugin_and_cleans_up_on_drop() {
+        let mcp = McpServer {
+            command: PathBuf::from("/opt/pao-host"),
+            args: vec!["mcp".into(), "--session".into(), "sess-1".into()],
+            env: vec![("PAO_HOME".into(), "/tmp/pao-home".into()), ("PAO_MCP_BLOCK_ALWAYS_ASK".into(), "1".into())],
+        };
+        let (guard, _extra_names) = prepare_session_mcp_plugin_dir(&mcp).expect("prepare agy mcp plugin dir");
+        let root = guard.0.clone();
+        let plugin_dir = root.join(".agents").join("plugins").join("pao");
+        assert!(plugin_dir.join("plugin.json").is_file());
+        assert!(plugin_dir.join("mcp_config.json").is_file());
+
+        let plugin_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(plugin_dir.join("plugin.json")).unwrap()).unwrap();
+        assert_eq!(plugin_json["name"], "pao");
+
+        let mcp_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(plugin_dir.join("mcp_config.json")).unwrap()).unwrap();
+        assert_eq!(mcp_json["mcpServers"]["pao"]["command"], "/opt/pao-host");
+        assert_eq!(mcp_json["mcpServers"]["pao"]["args"], json!(["mcp", "--session", "sess-1"]));
+        assert_eq!(mcp_json["mcpServers"]["pao"]["env"]["PAO_HOME"], "/tmp/pao-home");
+        assert_eq!(mcp_json["mcpServers"]["pao"]["env"]["PAO_MCP_BLOCK_ALWAYS_ASK"], "1");
+
+        let args = build_args(&sample_spec(), Some(&root), &["clipflow".into()]);
+        let add_idx = args.iter().position(|a| a == "--add-dir").expect("--add-dir flag");
+        assert_eq!(args[add_idx + 1], root.to_string_lossy());
+        let settings_idx = args.iter().position(|a| a == "--settings").expect("--settings flag");
+        let settings_json: Value =
+            serde_json::from_str(&args[settings_idx + 1]).expect("parse --settings permissions JSON");
+        assert_eq!(settings_json["permissions"]["allow"], json!(["mcp(pao_pao/*)", "mcp(pao_clipflow/*)"]));
+        assert_eq!(settings_json["permissions"]["deny"], json!(["mcp(pao_pao/blog_publish)"]));
+        assert!(args.iter().any(|a| a == "--sandbox"));
+        assert!(args.iter().any(|a| a == "--disable-slash-commands"));
+        assert!(!args.iter().any(|a| a == "--dangerously-skip-permissions"));
+
+        drop(guard);
+        assert!(!root.exists(), "ephemeral agy MCP plugin directory must be removed on drop");
     }
 
     #[test]

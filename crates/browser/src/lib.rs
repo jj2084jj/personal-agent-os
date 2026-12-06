@@ -12,6 +12,14 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UploadMode {
+    #[default]
+    Auto,
+    Input,
+    Chooser,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Goto {
@@ -32,6 +40,12 @@ pub enum Action {
     },
     Screenshot {
         path: PathBuf,
+    },
+    /// Uploads host-validated local files to a file `<input>` or chooser-opening button.
+    UploadFiles {
+        target: String,
+        paths: Vec<PathBuf>,
+        mode: UploadMode,
     },
     /// Fills a credential only if the page origin is exactly one of `origins`.
     /// Built by the credential broker, never from AI input directly.
@@ -401,6 +415,48 @@ const out = (v) => console.log("@@OUT " + JSON.stringify(v));
             Action::Screenshot { path } => {
                 format!("out(await page.screenshot({{ path: {} }}));", j(json!(path.display().to_string())))
             }
+            Action::UploadFiles { target, paths, mode } => {
+                let path_strs: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                let t_js = j(json!(target));
+                let p_js = j(json!(path_strs));
+                match mode {
+                    UploadMode::Input => format!(
+                        r#"const TARGET = {t_js};
+const PATHS = {p_js};
+await page.setInputFiles(TARGET, PATHS);
+await new Promise((r) => setTimeout(r, 800));
+await page.waitForLoadState().catch(() => {{}});
+out({{ uploaded: PATHS, dialog: null, snapshot: await page.snapshot() }});"#
+                    ),
+                    UploadMode::Chooser => format!(
+                        r#"const TARGET = {t_js};
+const PATHS = {p_js};
+const chooserPromise = page.waitForFileChooser({{ timeout: 10000 }});
+await page.click(TARGET);
+const chooser = await chooserPromise;
+const uploadRes = await chooser.setFiles(PATHS.length === 1 ? PATHS[0] : PATHS);
+await new Promise((r) => setTimeout(r, 800));
+await page.waitForLoadState().catch(() => {{}});
+out({{ uploaded: PATHS, dialog: uploadRes?.dialog ?? null, snapshot: await page.snapshot() }});"#
+                    ),
+                    UploadMode::Auto => format!(
+                        r#"const TARGET = {t_js};
+const PATHS = {p_js};
+let uploadRes = null;
+try {{
+  await page.setInputFiles(TARGET, PATHS);
+}} catch (_inputErr) {{
+  const chooserPromise = page.waitForFileChooser({{ timeout: 10000 }});
+  await page.click(TARGET);
+  const chooser = await chooserPromise;
+  uploadRes = await chooser.setFiles(PATHS.length === 1 ? PATHS[0] : PATHS);
+}}
+await new Promise((r) => setTimeout(r, 800));
+await page.waitForLoadState().catch(() => {{}});
+out({{ uploaded: PATHS, dialog: uploadRes?.dialog ?? null, snapshot: await page.snapshot() }});"#
+                    ),
+                }
+            }
             Action::FillSecret { target, origins, secret } => format!(
                 r#"const origin = await page.evaluate(() => location.origin);
 if (!{origins}.includes(origin)) out({{ error: "origin mismatch: page is " + origin }});
@@ -506,6 +562,35 @@ ego's nodejs process exited with code 1.";
     fn dialog_script_only_takes_a_boolean() {
         let s = b().script(&Action::Dialog { accept: false });
         assert!(s.contains("false ? await page.acceptDialog() : await page.dismissDialog()"));
+    }
+
+    #[test]
+    fn upload_files_script_escapes_args_and_supports_all_modes() {
+        let evil_target = r#""); process.exit(1); ("#;
+        let paths = vec![PathBuf::from("/tmp/a\"b.png"), PathBuf::from("/tmp/c.png")];
+
+        let auto_js = b().script(&Action::UploadFiles {
+            target: evil_target.into(),
+            paths: paths.clone(),
+            mode: UploadMode::Auto,
+        });
+        assert!(auto_js.contains(&json!(evil_target).to_string()));
+        assert!(!auto_js.contains(r#"TARGET = ""); process"#));
+        assert!(auto_js.contains("setInputFiles(TARGET, PATHS)"));
+        assert!(auto_js.contains("waitForFileChooser"));
+
+        let input_js = b().script(&Action::UploadFiles {
+            target: "input[type=file]".into(),
+            paths: paths.clone(),
+            mode: UploadMode::Input,
+        });
+        assert!(input_js.contains("setInputFiles(TARGET, PATHS)"));
+        assert!(!input_js.contains("waitForFileChooser"));
+
+        let chooser_js = b().script(&Action::UploadFiles { target: "@12".into(), paths, mode: UploadMode::Chooser });
+        assert!(chooser_js.contains("waitForFileChooser"));
+        assert!(chooser_js.contains("chooser.setFiles"));
+        assert!(!chooser_js.contains("setInputFiles(TARGET, PATHS)"));
     }
 
     #[test]

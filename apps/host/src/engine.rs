@@ -165,6 +165,48 @@ pub(crate) fn resolve_device_workspace(
     Ok(canon_target)
 }
 
+fn host_home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub(crate) fn expand_tilde_path(requested: &Path, home: &Path) -> PathBuf {
+    let raw = requested.to_string_lossy();
+    if raw == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else if requested.is_relative() {
+        home.join(requested)
+    } else {
+        requested.to_path_buf()
+    }
+}
+
+/// Validates and (if missing) creates a Mac local project subdirectory workspace
+/// for Owner or `local_cli_control`-enabled trusted devices (`ORCH-19`, `UX-13`).
+pub(crate) fn resolve_local_cli_workspace(data_dir: &Path, requested: &Path) -> Result<PathBuf, Outcome> {
+    if requested.as_os_str().is_empty() || requested == Path::new(".") {
+        return Err(err(ErrorCode::BadRequest, "project subfolder path is required"));
+    }
+    if requested.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(err(ErrorCode::Unauthorized, "workspace path cannot contain parent directory traversal (..)"));
+    }
+    let home = host_home_dir();
+    let expanded = expand_tilde_path(requested, &home);
+    if let Some(reason) = pao_core::is_forbidden_local_workspace_path(&expanded, &home, data_dir) {
+        return Err(err(ErrorCode::Unauthorized, reason));
+    }
+    std::fs::create_dir_all(&expanded).map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+    let canon = expanded.canonicalize().map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+    if !canon.is_dir() {
+        return Err(err(ErrorCode::BadRequest, "workspace path must resolve to a directory"));
+    }
+    if let Some(reason) = pao_core::is_forbidden_local_workspace_path(&canon, &home, data_dir) {
+        return Err(err(ErrorCode::Unauthorized, reason));
+    }
+    Ok(canon)
+}
+
 fn can_access_map(owners: &SessionOwners, scope: &OwnershipScope, session_id: SessionId) -> bool {
     match scope {
         OwnershipScope::Owner => true,
@@ -179,11 +221,41 @@ fn can_access_map(owners: &SessionOwners, scope: &OwnershipScope, session_id: Se
 }
 
 enum Msg {
-    Command { cmd_id: CommandId, cmd: Command, scope: OwnershipScope, reply: oneshot::Sender<Outcome> },
-    Subscribe { after: u64, reply: oneshot::Sender<Subscription> },
-    OfficeState { reply: oneshot::Sender<Result<OfficeSnapshotWire, String>> },
-    BroadcastLive { body: EventBody, ack: oneshot::Sender<()> },
-    Agent { session_id: SessionId, generation: u64, ev: AgentEvent },
+    Command {
+        cmd_id: CommandId,
+        cmd: Command,
+        scope: OwnershipScope,
+        reply: oneshot::Sender<Outcome>,
+    },
+    Subscribe {
+        after: u64,
+        reply: oneshot::Sender<Subscription>,
+    },
+    OfficeState {
+        reply: oneshot::Sender<Result<OfficeSnapshotWire, String>>,
+    },
+    CompressSessionForEmployee {
+        session_id: SessionId,
+        scope: OwnershipScope,
+        reply: oneshot::Sender<Result<QueryResult, String>>,
+    },
+    BroadcastLive {
+        body: EventBody,
+        ack: oneshot::Sender<()>,
+    },
+    TerminateDeviceSessions {
+        device_id: String,
+        local_cli_only: bool,
+        reply: oneshot::Sender<usize>,
+    },
+    ListLocalWorkspaces {
+        reply: oneshot::Sender<(Vec<LocalWorkspaceEntry>, Vec<LocalWorkspaceEntry>, String)>,
+    },
+    Agent {
+        session_id: SessionId,
+        generation: u64,
+        ev: AgentEvent,
+    },
     Tick,
     Shutdown,
 }
@@ -243,12 +315,45 @@ impl EngineHandle {
         rx.await.unwrap_or_else(|_| Err("engine stopped".into()))
     }
 
+    /// Compresses a chat session into a sequential employee subtask draft (`UX-11`).
+    pub(crate) async fn compress_session_for_employee(
+        &self,
+        session_id: SessionId,
+        scope: OwnershipScope,
+    ) -> Result<QueryResult, String> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(Msg::CompressSessionForEmployee { session_id, scope, reply });
+        rx.await.unwrap_or_else(|_| Err("engine stopped".into()))
+    }
+
     /// Sends a live-only event (`seq: 0`) to connected subscribers without writing to `events.db`.
     pub async fn broadcast_live_event(&self, body: EventBody) {
         let (ack, rx) = oneshot::channel();
         if self.tx.send(Msg::BroadcastLive { body, ack }).is_ok() {
             let _ = rx.await;
         }
+    }
+
+    /// Immediately terminates active CLI sessions owned by `device_id` (`ORCH-19`).
+    pub async fn terminate_device_sessions(&self, device_id: &str, local_cli_only: bool) -> usize {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(Msg::TerminateDeviceSessions { device_id: device_id.to_string(), local_cli_only, reply })
+            .is_err()
+        {
+            return 0;
+        }
+        rx.await.unwrap_or(0)
+    }
+
+    /// Returns recent Mac project directories and default base location presets (`UX-13`).
+    pub async fn list_local_workspaces(&self) -> (Vec<LocalWorkspaceEntry>, Vec<LocalWorkspaceEntry>, String) {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(Msg::ListLocalWorkspaces { reply }).is_err() {
+            return (Vec::new(), Vec::new(), host_home_dir().to_string_lossy().into_owned());
+        }
+        rx.await.unwrap_or_else(|_| (Vec::new(), Vec::new(), host_home_dir().to_string_lossy().into_owned()))
     }
 
     /// Responds to an approval request with `ApproveOnce` using a fresh command ID.
@@ -287,13 +392,20 @@ pub(super) const MAX_TASK_ARTIFACTS: usize = 32;
 pub(super) const MAX_ARTIFACT_ID_BYTES: usize = 256;
 
 #[derive(Clone, Debug)]
+enum PendingPlanExecution {
+    /// Execute directly inside the existing parent session (`D-035`, `ORCH-10`).
+    SingleSession { title: String, execution_tier: ModelTier, role_id: String, role_label: String },
+    /// Explicit AI Office room, representative skill, or scheduled workflow (`ORCH-14`, `ORCH-15`).
+    OfficeWorkflow { spec: WorkflowSpec, representative_skill: Option<String> },
+}
+
+#[derive(Clone, Debug)]
 struct PendingWorkflowPlan {
     session_id: SessionId,
     plan_id: String,
     title: String,
     steps: Vec<PlannedStepWire>,
-    spec: WorkflowSpec,
-    representative_skill: Option<String>,
+    execution: PendingPlanExecution,
     created_at_ms: i64,
 }
 
@@ -314,20 +426,6 @@ struct Session {
     skill_tools: Option<Vec<String>>,
     /// All skill IDs currently contributing to `skill_tools` in this session.
     loaded_skills: Vec<String>,
-    /// Skill IDs activated in the current turn (`ORCH-11`, `ADR-030`).
-    loaded_skills_in_turn: Vec<String>,
-    /// Exact skill ID activated most recently in the current turn (`ORCH-11`, `ADR-030`).
-    active_skill_id: Option<String>,
-    /// Skill required by the active turn's prompt, if detected (`ORCH-11`, `ADR-030`).
-    required_skill_for_turn: Option<String>,
-    /// True once the owner explicitly approved bypassing the required skill for this turn.
-    bypass_skill_confirmed: bool,
-    /// Number of high-cost visual tool calls observed in the current turn (`HIGH_COST_REPEAT_LIMIT`).
-    /// Stream-only (`ToolStarted`) high-cost visual call counter for runtimes without permission hooks.
-    high_cost_stream_only_count_in_turn: u32,
-    /// True once a high-cost call in this turn passed through `PermissionRequest`, preventing double-count.
-    /// `call_id`s already counted in `ToolStarted` during the current turn.
-    counted_high_cost_calls: HashSet<String>,
     /// True after a cross-provider switch so the next spawn receives prior conversation context (`ADR-028`).
     pending_handoff: bool,
     /// Ordered remaining fallback candidates for the active Auto turn (`ORCH-09`).
@@ -336,17 +434,26 @@ struct Session {
     active_prompt_text: Option<String>,
     /// Latest route attribution applied to the session (`ORCH-07`).
     active_route: Option<RouteAttributionWire>,
+    /// True while the parent session is in `/plan` mode (`D-035`, `ORCH-10`).
+    in_plan_mode: bool,
+    /// Active single-session `WorkflowPlanProposed` id awaiting owner confirmation or follow-up.
+    active_plan_id: Option<String>,
+    /// Title of the active `/plan` request.
+    plan_title: Option<String>,
+    /// Execution model tier selected for post-approval single-session execution.
+    plan_execution_tier: Option<ModelTier>,
+    /// Execution role (`role_id`, `role_label`) selected for post-approval single-session execution.
+    plan_execution_role: Option<(String, String)>,
     closed: bool,
 }
 
 impl Session {
-    fn reset_turn_safety_state(&mut self) {
-        self.active_skill_id = None;
-        self.loaded_skills_in_turn.clear();
-        self.required_skill_for_turn = None;
-        self.bypass_skill_confirmed = false;
-        self.high_cost_stream_only_count_in_turn = 0;
-        self.counted_high_cost_calls.clear();
+    fn clear_plan_state(&mut self) {
+        self.in_plan_mode = false;
+        self.active_plan_id = None;
+        self.plan_title = None;
+        self.plan_execution_tier = None;
+        self.plan_execution_role = None;
     }
 }
 
@@ -372,6 +479,8 @@ pub struct Engine {
     routing_preferences: RoutingPreferencesWire,
     pending_workflow_plans: HashMap<String, PendingWorkflowPlan>,
     workflows: HashMap<WorkflowId, workflow::Run>,
+    /// Active single-session sequential employee subtask runs (`ORCH-18`, `UX-12`).
+    employee_runs: HashMap<SessionId, office::EmployeeRun>,
     /// Last agent message per task (context handed to dependent workflow steps).
     last_message: HashMap<TaskId, String>,
     /// Per-command idempotency cache binding each `CommandId` to its issuing `OwnershipScope` (`F-07`).
@@ -425,6 +534,7 @@ impl Engine {
             routing_preferences: load_routing_preferences(&cfg_dir),
             pending_workflow_plans: HashMap::new(),
             workflows: HashMap::new(),
+            employee_runs: HashMap::new(),
             last_message: HashMap::new(),
             commands: HashMap::new(),
             office_bubbles: HashMap::new(),
@@ -553,16 +663,15 @@ impl Engine {
                         current_task: None,
                         skill_tools: None,
                         loaded_skills: Vec::new(),
-                        loaded_skills_in_turn: Vec::new(),
-                        active_skill_id: None,
-                        required_skill_for_turn: None,
-                        bypass_skill_confirmed: false,
-                        high_cost_stream_only_count_in_turn: 0,
-                        counted_high_cost_calls: HashSet::new(),
                         pending_handoff: false,
                         active_fallback_queue: Vec::new(),
                         active_prompt_text: None,
                         active_route: None,
+                        in_plan_mode: false,
+                        active_plan_id: None,
+                        plan_title: None,
+                        plan_execution_tier: None,
+                        plan_execution_role: None,
                         closed: false,
                     },
                 );
@@ -608,7 +717,6 @@ impl Engine {
                     s.requested_model = model.clone();
                     s.resume_token = None;
                     s.skill_tools = None;
-                    s.reset_turn_safety_state();
                     s.pending_handoff = *handoff_messages > 0;
                 }
             }
@@ -706,9 +814,20 @@ impl Engine {
                 let res = self.office_snapshot().map_err(|e| e.to_string());
                 let _ = reply.send(res);
             }
+            Msg::CompressSessionForEmployee { session_id, scope, reply } => {
+                self.spawn_compress_session_for_employee(session_id, &scope, reply);
+            }
             Msg::BroadcastLive { body, ack } => {
                 self.broadcast_live_event(body);
                 let _ = ack.send(());
+            }
+            Msg::TerminateDeviceSessions { device_id, local_cli_only, reply } => {
+                let count = self.terminate_device_sessions(&device_id, local_cli_only);
+                let _ = reply.send(count);
+            }
+            Msg::ListLocalWorkspaces { reply } => {
+                let res = self.collect_local_workspaces();
+                let _ = reply.send(res);
             }
             Msg::Agent { session_id, generation, ev } => {
                 if self.sessions.get(&session_id).is_some_and(|s| s.generation == generation) {
@@ -767,7 +886,14 @@ impl Engine {
                 let workspace = match scope {
                     OwnershipScope::Owner => workspace,
                     OwnershipScope::Device { device_id, .. } => {
-                        resolve_device_workspace(&self.cfg.data_dir, device_id, &workspace, true)?
+                        if crate::devices::local_cli_control(&self.cfg.data_dir, device_id)
+                            && !workspace.as_os_str().is_empty()
+                            && workspace != Path::new(".")
+                        {
+                            resolve_local_cli_workspace(&self.cfg.data_dir, &workspace)?
+                        } else {
+                            resolve_device_workspace(&self.cfg.data_dir, device_id, &workspace, true)?
+                        }
                     }
                 };
                 self.create_session_for(agent, model, workspace, scope.clone())
@@ -778,8 +904,14 @@ impl Engine {
             }
             Command::RunWorkflow { mut workflow } => {
                 if let OwnershipScope::Device { device_id, .. } = scope {
-                    workflow.workspace =
-                        resolve_device_workspace(&self.cfg.data_dir, device_id, &workflow.workspace, true)?;
+                    workflow.workspace = if crate::devices::local_cli_control(&self.cfg.data_dir, device_id)
+                        && !workflow.workspace.as_os_str().is_empty()
+                        && workflow.workspace != Path::new(".")
+                    {
+                        resolve_local_cli_workspace(&self.cfg.data_dir, &workflow.workspace)?
+                    } else {
+                        resolve_device_workspace(&self.cfg.data_dir, device_id, &workflow.workspace, true)?
+                    };
                 }
                 self.start_workflow_for(workflow, scope.clone())
             }
@@ -810,7 +942,9 @@ impl Engine {
                     }
                     Ok(()) => {}
                 }
-                if matches!(response, ApprovalResponse::ApproveForSession) && pao_core::is_always_ask(&p.req.tool) {
+                if matches!(response, ApprovalResponse::ApproveForSession)
+                    && pao_core::requires_one_time_approval(&p.req.tool, &p.req.input)
+                {
                     return Err(err(
                         ErrorCode::BadRequest,
                         format!("{} requires one-time approval and cannot be approved for session", p.req.tool),
@@ -850,12 +984,13 @@ impl Engine {
                 // the browser task space this session opened.
                 if let Some(s) = self.sessions.get_mut(&session_id) {
                     s.agent_handle = None;
-                    s.reset_turn_safety_state();
                     s.active_fallback_queue.clear();
                     s.active_prompt_text = None;
                     s.active_route = None;
+                    s.clear_plan_state();
                 }
                 self.pending_workflow_plans.retain(|_, plan| plan.session_id != session_id);
+                let _ = self.cleanup_employee_run_on_session(session_id, "세션이 종료되었습니다.");
                 self.emit(session_id, None, EventBody::SessionClosed).map_err(db)?;
                 Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
             }
@@ -935,7 +1070,6 @@ impl Engine {
                     s.agent_handle = None;
                     s.resume_token = None;
                     s.skill_tools = None;
-                    s.reset_turn_safety_state();
                     s.pending_handoff = handoff_count > 0;
                     s.active_fallback_queue.clear();
                     s.active_prompt_text = None;
@@ -983,12 +1117,16 @@ impl Engine {
                 }
                 for s in self.sessions.values_mut() {
                     s.agent_handle = None;
-                    s.reset_turn_safety_state();
                     s.active_fallback_queue.clear();
                     s.active_prompt_text = None;
                     s.active_route = None;
+                    s.clear_plan_state();
                 }
                 self.pending_workflow_plans.clear();
+                let emp_sessions: Vec<SessionId> = self.employee_runs.keys().copied().collect();
+                for emp_sid in emp_sessions {
+                    let _ = self.cleanup_employee_run_on_session(emp_sid, "긴급 정지로 작업이 중단되었습니다.");
+                }
                 Ok(Outcome::Ok { session_id: None, task_id: None })
             }
             Command::UpdateRoutingPreferences { preferences } => {
@@ -1013,7 +1151,15 @@ impl Engine {
                 }
                 if now_ms().saturating_sub(existing.created_at_ms) > PENDING_PLAN_TTL_MS {
                     self.pending_workflow_plans.remove(&plan_id);
+                    if let Some(s) = self.sessions.get_mut(&session_id)
+                        && s.active_plan_id.as_deref() == Some(plan_id.as_str())
+                    {
+                        s.clear_plan_state();
+                    }
                     return Err(err(ErrorCode::InvalidState, "workflow plan expired; please re-submit the request"));
+                }
+                if approve && matches!(existing.execution, PendingPlanExecution::SingleSession { .. }) {
+                    self.validate_session_ready_for_task(session_id)?;
                 }
                 let plan = self.pending_workflow_plans.remove(&plan_id).expect("checked");
                 tracing::info!(
@@ -1028,28 +1174,46 @@ impl Engine {
                     EventBody::WorkflowPlanResolved { plan_id: plan.plan_id.clone(), approved: approve },
                 )
                 .map_err(db)?;
-                if approve {
-                    let mut spec = plan.spec;
-                    spec.parent_session_id = Some(session_id);
-                    let plan_owner = self.owner_of(session_id);
-                    if plan.representative_skill.is_some()
-                        && matches!(scope, OwnershipScope::Owner)
-                        && matches!(plan_owner, OwnershipScope::Owner)
-                    {
-                        spec.batch_approved = true;
+                match (approve, plan.execution) {
+                    (true, PendingPlanExecution::SingleSession { title, execution_tier, role_id, role_label }) => {
+                        self.start_single_session_plan_execution(
+                            session_id,
+                            &title,
+                            execution_tier,
+                            role_id,
+                            role_label,
+                            None,
+                        )
+                        .await
                     }
-                    pao_core::validate_workflow(&spec).map_err(|m| err(ErrorCode::BadRequest, m))?;
-                    self.start_workflow_for(spec, plan_owner)
-                } else {
-                    self.emit(
-                        session_id,
-                        None,
-                        EventBody::AgentMessage {
-                            text: format!("작업 계획표({}) 실행을 취소했습니다.", plan.title)
-                        },
-                    )
-                    .map_err(db)?;
-                    Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
+                    (true, PendingPlanExecution::OfficeWorkflow { mut spec, representative_skill }) => {
+                        spec.parent_session_id = Some(session_id);
+                        let plan_owner = self.owner_of(session_id);
+                        if representative_skill.is_some()
+                            && matches!(scope, OwnershipScope::Owner)
+                            && matches!(plan_owner, OwnershipScope::Owner)
+                        {
+                            spec.batch_approved = true;
+                        }
+                        pao_core::validate_workflow(&spec).map_err(|m| err(ErrorCode::BadRequest, m))?;
+                        self.start_workflow_for(spec, plan_owner)
+                    }
+                    (false, execution) => {
+                        if matches!(execution, PendingPlanExecution::SingleSession { .. })
+                            && let Some(s) = self.sessions.get_mut(&session_id)
+                        {
+                            s.clear_plan_state();
+                        }
+                        self.emit(
+                            session_id,
+                            None,
+                            EventBody::AgentMessage {
+                                text: format!("작업 계획표({}) 실행을 취소했습니다.", plan.title),
+                            },
+                        )
+                        .map_err(db)?;
+                        Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
+                    }
                 }
             }
             cmd @ (Command::SaveOfficeRoom { .. }
@@ -1143,10 +1307,144 @@ impl Engine {
         self.validate_session_ready_for_task(session_id)?;
         let task_id = Uuid::now_v7();
 
-        let (profile_id, agent, current_model, requested_model, workspace) = {
+        let (
+            profile_id,
+            agent,
+            current_model,
+            requested_model,
+            workspace,
+            in_plan_mode,
+            active_plan_id,
+            plan_title,
+            plan_execution_tier,
+            plan_execution_role,
+        ) = {
             let s = &self.sessions[&session_id];
-            (s.profile_id.clone(), s.agent, s.model.clone(), s.requested_model.clone(), s.workspace.clone())
+            (
+                s.profile_id.clone(),
+                s.agent,
+                s.model.clone(),
+                s.requested_model.clone(),
+                s.workspace.clone(),
+                s.in_plan_mode,
+                s.active_plan_id.clone(),
+                s.plan_title.clone(),
+                s.plan_execution_tier,
+                s.plan_execution_role.clone(),
+            )
         };
+
+        if self.employee_runs.contains_key(&session_id) {
+            return self.resume_employee_run_with_user_reply(session_id, task_id, text);
+        }
+
+        if let Some(plan_body) = parse_explicit_plan_command(&text) {
+            if plan_body.is_empty() && !in_plan_mode {
+                self.emit(session_id, Some(task_id), EventBody::TaskCreated { text }).map_err(db)?;
+                self.set_state(task_id, TaskState::Running).map_err(db)?;
+                self.emit(
+                    session_id,
+                    Some(task_id),
+                    EventBody::AgentMessage {
+                        text: "무엇을 계획할까요? `/plan <요청 내용>` 형태로 입력해 주세요.".into(),
+                    },
+                )
+                .map_err(db)?;
+                self.set_state(task_id, TaskState::Completed).map_err(db)?;
+                return Ok(Outcome::Ok { session_id: Some(session_id), task_id: Some(task_id) });
+            }
+            if let Some(old_plan_id) = active_plan_id
+                && self.pending_workflow_plans.remove(&old_plan_id).is_some()
+            {
+                self.emit(session_id, None, EventBody::WorkflowPlanResolved { plan_id: old_plan_id, approved: false })
+                    .map_err(db)?;
+            }
+            if let Some(s) = self.sessions.get_mut(&session_id) {
+                s.clear_plan_state();
+            }
+            self.emit(session_id, Some(task_id), EventBody::TaskCreated { text: text.clone() }).map_err(db)?;
+            apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
+            let target_request = if plan_body.is_empty() { text.as_str() } else { plan_body };
+            return self
+                .start_single_session_plan_turn(
+                    session_id,
+                    task_id,
+                    &profile_id,
+                    agent,
+                    target_request,
+                    current_model.as_deref(),
+                    requested_model.as_deref(),
+                )
+                .await;
+        }
+
+        if in_plan_mode {
+            if is_plan_cancel_message(&text) {
+                self.emit(session_id, Some(task_id), EventBody::TaskCreated { text }).map_err(db)?;
+                self.set_state(task_id, TaskState::Running).map_err(db)?;
+                if let Some(pid) = active_plan_id
+                    && self.pending_workflow_plans.remove(&pid).is_some()
+                {
+                    self.emit(session_id, None, EventBody::WorkflowPlanResolved { plan_id: pid, approved: false })
+                        .map_err(db)?;
+                }
+                if let Some(s) = self.sessions.get_mut(&session_id) {
+                    s.clear_plan_state();
+                }
+                let title_label = plan_title.unwrap_or_else(|| "실행 계획".into());
+                self.emit(
+                    session_id,
+                    Some(task_id),
+                    EventBody::AgentMessage {
+                        text: format!("작업 계획표({title_label}) 실행을 취소했습니다.")
+                    },
+                )
+                .map_err(db)?;
+                self.set_state(task_id, TaskState::Completed).map_err(db)?;
+                return Ok(Outcome::Ok { session_id: Some(session_id), task_id: Some(task_id) });
+            }
+            if is_plan_approval_message(&text) {
+                self.emit(session_id, Some(task_id), EventBody::TaskCreated { text }).map_err(db)?;
+                if let Some(pid) = active_plan_id
+                    && self.pending_workflow_plans.remove(&pid).is_some()
+                {
+                    self.emit(session_id, None, EventBody::WorkflowPlanResolved { plan_id: pid, approved: true })
+                        .map_err(db)?;
+                }
+                let title_label = plan_title.unwrap_or_else(|| "실행 계획".into());
+                let exec_tier = plan_execution_tier.unwrap_or(ModelTier::Balanced);
+                let (exec_role_id, exec_role_label) =
+                    plan_execution_role.unwrap_or_else(|| ("general".into(), "일반 실행".into()));
+                return self
+                    .start_single_session_plan_execution(
+                        session_id,
+                        &title_label,
+                        exec_tier,
+                        exec_role_id,
+                        exec_role_label,
+                        Some(task_id),
+                    )
+                    .await;
+            }
+            if let Some(pid) = active_plan_id.as_deref()
+                && let Some(pending) = self.pending_workflow_plans.get_mut(pid)
+            {
+                pending.created_at_ms = now_ms();
+            }
+            self.emit(session_id, Some(task_id), EventBody::TaskCreated { text: text.clone() }).map_err(db)?;
+            apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
+            return self
+                .start_single_session_plan_followup_turn(
+                    session_id,
+                    task_id,
+                    &profile_id,
+                    agent,
+                    &text,
+                    current_model.as_deref(),
+                    requested_model.as_deref(),
+                )
+                .await;
+        }
 
         let office_dispatch = if !prompt_explicitly_allows_skill_bypass(&text) && self.can_manage_office_scope(scope) {
             self.detect_office_dispatch_with_explicit(&text)
@@ -1239,24 +1537,70 @@ impl Engine {
         apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
 
         if complexity == TaskComplexity::Complex {
-            return self.handle_complex_auto_plan(
-                session_id,
-                task_id,
-                &profile_id,
-                agent,
-                workspace,
-                &text,
-                scope,
-                None,
-            );
+            if self.routing_preferences.complex_plan_confirm {
+                return self
+                    .start_single_session_plan_turn(
+                        session_id,
+                        task_id,
+                        &profile_id,
+                        agent,
+                        &text,
+                        current_model.as_deref(),
+                        requested_model.as_deref(),
+                    )
+                    .await;
+            }
+            let (exec_tier, exec_role_id, exec_role_label) = infer_execution_role_for_plan(&text);
+            let title = make_plan_title(&text);
+            return self
+                .start_single_session_auto_turn(
+                    session_id,
+                    task_id,
+                    &profile_id,
+                    agent,
+                    exec_tier,
+                    exec_role_id,
+                    exec_role_label,
+                    format!("복합 요청 바로 실행 중 ({title})"),
+                    text,
+                )
+                .await;
         }
 
         // Single-turn Auto routing (`Simple` / `Standard`, `ORCH-07`, `ORCH-09`).
+        self.start_single_session_auto_turn(
+            session_id,
+            task_id,
+            &profile_id,
+            agent,
+            tier,
+            role_id,
+            role_label,
+            activity,
+            text,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_single_session_auto_turn(
+        &mut self,
+        session_id: SessionId,
+        task_id: TaskId,
+        profile_id: &str,
+        agent: AgentKind,
+        tier: ModelTier,
+        role_id: String,
+        role_label: String,
+        activity: String,
+        wire_prompt: String,
+    ) -> Res {
+        let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
         let mut queue: Vec<FallbackCandidate> = self
-            .tier_fallback_candidates_for_profile(&profile_id, agent, tier)
+            .tier_fallback_candidates_for_profile(profile_id, agent, tier)
             .into_iter()
             .map(|(cand_tier, cand_model)| FallbackCandidate {
-                profile_id: profile_id.clone(),
+                profile_id: profile_id.to_string(),
                 agent,
                 tier: cand_tier,
                 model: cand_model,
@@ -1271,10 +1615,10 @@ impl Engine {
         {
             let priority = self.routing_preferences.cross_platform_priority.clone();
             let connected = self.connected_profile_ids_for_fallback(&priority).await;
-            let req = self.cross_fallback_selection_request(&profile_id, &role_id, tier, None);
+            let req = self.cross_fallback_selection_request(profile_id, &role_id, tier, None);
             let cross_models: Vec<FallbackCandidate> = self
                 .providers
-                .cross_platform_candidates(&profile_id, &priority, &connected, &req)
+                .cross_platform_candidates(profile_id, &priority, &connected, &req)
                 .into_iter()
                 .flat_map(|cp| {
                     let cp_agent = agent_kind_for_profile(cp.runtime, cp.provider);
@@ -1332,7 +1676,7 @@ impl Engine {
         }
         if let Some(s) = self.sessions.get_mut(&session_id) {
             s.active_fallback_queue = queue;
-            s.active_prompt_text = Some(text.clone());
+            s.active_prompt_text = Some(wire_prompt.clone());
         }
 
         let attribution = RouteAttributionWire {
@@ -1348,21 +1692,26 @@ impl Engine {
                 primary.activity
             }),
             downgraded_from: None,
-            cross_fallback_from: switched_cross.then_some(profile_id),
+            cross_fallback_from: switched_cross.then(|| profile_id.to_string()),
         };
-        self.emit(session_id, Some(task_id), EventBody::RouteAssigned { attribution }).map_err(db)?;
+        self.dispatch_existing_task_turn(session_id, task_id, wire_prompt, Some(attribution), true)
+    }
 
-        if self.init_turn_safety_and_check_mcp_gate(session_id, task_id, &text).map_err(db)? {
-            if let Some(s) = self.sessions.get_mut(&session_id) {
-                s.active_fallback_queue.clear();
-                s.active_prompt_text = None;
-                s.active_route = None;
-            }
-            return Ok(Outcome::Ok { session_id: Some(session_id), task_id: Some(task_id) });
+    fn dispatch_existing_task_turn(
+        &mut self,
+        session_id: SessionId,
+        task_id: TaskId,
+        wire_prompt: String,
+        route: Option<RouteAttributionWire>,
+        clear_auto_on_err: bool,
+    ) -> Res {
+        let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
+        if let Some(attribution) = route {
+            self.emit(session_id, Some(task_id), EventBody::RouteAssigned { attribution }).map_err(db)?;
         }
-
+        self.refresh_skills();
         if let Err(e) = self.ensure_agent(session_id) {
-            if let Some(s) = self.sessions.get_mut(&session_id) {
+            if clear_auto_on_err && let Some(s) = self.sessions.get_mut(&session_id) {
                 s.active_fallback_queue.clear();
                 s.active_prompt_text = None;
             }
@@ -1370,8 +1719,189 @@ impl Engine {
             return Err(err(ErrorCode::AgentFailed, e));
         }
         self.set_state(task_id, TaskState::Running).map_err(db)?;
-        self.to_agent(session_id, AgentControl::Send(text));
+        self.to_agent(session_id, AgentControl::Send(wire_prompt));
         Ok(Outcome::Ok { session_id: Some(session_id), task_id: Some(task_id) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_single_session_plan_turn(
+        &mut self,
+        session_id: SessionId,
+        task_id: TaskId,
+        profile_id: &str,
+        agent: AgentKind,
+        request_text: &str,
+        current_model: Option<&str>,
+        requested_model: Option<&str>,
+    ) -> Res {
+        let (exec_tier, exec_role_id, exec_role_label) = infer_execution_role_for_plan(request_text);
+        let title = make_plan_title(request_text);
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            s.in_plan_mode = true;
+            s.active_plan_id = None;
+            s.plan_title = Some(title.clone());
+            s.plan_execution_tier = Some(exec_tier);
+            s.plan_execution_role = Some((exec_role_id, exec_role_label));
+        }
+        let wire_prompt = build_plan_mode_prompt(request_text);
+        let is_auto = requested_model.is_some_and(is_auto_model);
+        let res = if is_auto {
+            self.start_single_session_auto_turn(
+                session_id,
+                task_id,
+                profile_id,
+                agent,
+                ModelTier::Reasoning,
+                "pm".into(),
+                "계획 수립".into(),
+                format!("실행 계획 및 확인 질문 작성 중 ({title})"),
+                wire_prompt,
+            )
+            .await
+        } else {
+            let resolved_model = current_model.map(str::to_string).unwrap_or_else(|| {
+                self.providers.get(profile_id).map(|p| p.default_model.clone()).unwrap_or_else(|| "default".into())
+            });
+            let attribution = RouteAttributionWire {
+                role_id: "pm".into(),
+                role_label: "계획 수립".into(),
+                tier: "manual".into(),
+                profile_id: profile_id.to_string(),
+                model: resolved_model,
+                mode: "manual".into(),
+                activity: Some(format!("실행 계획 및 확인 질문 작성 중 ({title})")),
+                downgraded_from: None,
+                cross_fallback_from: None,
+            };
+            self.dispatch_existing_task_turn(session_id, task_id, wire_prompt, Some(attribution), false)
+        };
+        if res.is_err()
+            && let Some(s) = self.sessions.get_mut(&session_id)
+        {
+            s.clear_plan_state();
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_single_session_plan_followup_turn(
+        &mut self,
+        session_id: SessionId,
+        task_id: TaskId,
+        profile_id: &str,
+        agent: AgentKind,
+        user_reply: &str,
+        current_model: Option<&str>,
+        requested_model: Option<&str>,
+    ) -> Res {
+        let wire_prompt = build_plan_mode_followup_prompt(user_reply);
+        let is_auto = requested_model.is_some_and(is_auto_model);
+        if is_auto {
+            self.start_single_session_auto_turn(
+                session_id,
+                task_id,
+                profile_id,
+                agent,
+                ModelTier::Reasoning,
+                "pm".into(),
+                "계획 조정".into(),
+                "답변을 반영해 계획 조정 중".into(),
+                wire_prompt,
+            )
+            .await
+        } else {
+            let resolved_model = current_model.map(str::to_string).unwrap_or_else(|| {
+                self.providers.get(profile_id).map(|p| p.default_model.clone()).unwrap_or_else(|| "default".into())
+            });
+            let attribution = RouteAttributionWire {
+                role_id: "pm".into(),
+                role_label: "계획 조정".into(),
+                tier: "manual".into(),
+                profile_id: profile_id.to_string(),
+                model: resolved_model,
+                mode: "manual".into(),
+                activity: Some("답변을 반영해 계획 조정 중".into()),
+                downgraded_from: None,
+                cross_fallback_from: None,
+            };
+            self.dispatch_existing_task_turn(session_id, task_id, wire_prompt, Some(attribution), false)
+        }
+    }
+
+    async fn start_single_session_plan_execution(
+        &mut self,
+        session_id: SessionId,
+        title: &str,
+        execution_tier: ModelTier,
+        role_id: String,
+        role_label: String,
+        existing_task_id: Option<TaskId>,
+    ) -> Res {
+        let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
+        let (profile_id, agent, current_model, requested_model) = {
+            let Some(s) = self.sessions.get_mut(&session_id) else {
+                return Err(err(ErrorCode::NotFound, "no such session"));
+            };
+            s.clear_plan_state();
+            (s.profile_id.clone(), s.agent, s.model.clone(), s.requested_model.clone())
+        };
+        let task_id = match existing_task_id {
+            Some(tid) => tid,
+            None => {
+                let tid = Uuid::now_v7();
+                self.emit(session_id, Some(tid), EventBody::TaskCreated { text: format!("계획 실행: {title}") })
+                    .map_err(db)?;
+                tid
+            }
+        };
+        apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
+        let wire_prompt = build_plan_execute_prompt(title);
+        let is_auto = requested_model.as_deref().is_some_and(is_auto_model);
+        if is_auto {
+            self.start_single_session_auto_turn(
+                session_id,
+                task_id,
+                &profile_id,
+                agent,
+                execution_tier,
+                role_id,
+                role_label,
+                format!("계획 승인 후 실행 중 ({title})"),
+                wire_prompt,
+            )
+            .await
+        } else {
+            let resolved_model = current_model.unwrap_or_else(|| {
+                self.providers.get(&profile_id).map(|p| p.default_model.clone()).unwrap_or_else(|| "default".into())
+            });
+            let attribution = RouteAttributionWire {
+                role_id,
+                role_label,
+                tier: "manual".into(),
+                profile_id,
+                model: resolved_model,
+                mode: "manual".into(),
+                activity: Some(format!("계획 승인 후 실행 중 ({title})")),
+                downgraded_from: None,
+                cross_fallback_from: None,
+            };
+            self.dispatch_existing_task_turn(session_id, task_id, wire_prompt, Some(attribution), false)
+        }
+    }
+
+    fn insert_pending_workflow_plan(&mut self, plan: PendingWorkflowPlan) {
+        let now = plan.created_at_ms;
+        self.pending_workflow_plans.retain(|_, p| now.saturating_sub(p.created_at_ms) <= PENDING_PLAN_TTL_MS);
+        while self.pending_workflow_plans.len() >= MAX_PENDING_PLANS {
+            if let Some(oldest_key) =
+                self.pending_workflow_plans.iter().min_by_key(|(_, p)| p.created_at_ms).map(|(k, _)| k.clone())
+            {
+                self.pending_workflow_plans.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        self.pending_workflow_plans.insert(plan.plan_id.clone(), plan);
     }
 
     #[allow(dead_code)]
@@ -1396,8 +1926,7 @@ impl Engine {
         let mut rooms_by_len: Vec<&OfficeRoomWire> = rooms.iter().filter(|r| !r.name.trim().is_empty()).collect();
         rooms_by_len.sort_by_key(|a| std::cmp::Reverse(a.name.chars().count()));
         for room in rooms_by_len {
-            let name_lower = room.name.trim().to_lowercase();
-            if lower.contains(&name_lower) {
+            if matches_explicit_office_room_name(&lower, &room.name) {
                 let effective_skill = rep_skill.clone().or_else(|| room_rep_skill(room));
                 return Some((room.id.clone(), effective_skill, true));
             }
@@ -1470,7 +1999,7 @@ impl Engine {
             matches!(representative_skill.as_deref(), Some("naver-blog" | "tistory-blog" | "browser-operator"))
                 || matches!(office_room_id.as_deref(), Some("blog-room" | "browser-room"));
         let (wf_agent, wf_profile_id): (AgentKind, &str) =
-            if needs_inline_mcp_office && agent != AgentKind::Mock && !pao_agents::supports_inline_mcp(agent) {
+            if needs_inline_mcp_office && agent != AgentKind::Mock && !supports_permission_hook(agent) {
                 (AgentKind::Claude, "claude-cli")
             } else {
                 (agent, profile_id)
@@ -1597,29 +2126,14 @@ impl Engine {
         .map_err(db)?;
 
         if requires_confirmation {
-            let now = now_ms();
-            self.pending_workflow_plans.retain(|_, p| now.saturating_sub(p.created_at_ms) <= PENDING_PLAN_TTL_MS);
-            while self.pending_workflow_plans.len() >= MAX_PENDING_PLANS {
-                if let Some(oldest_key) =
-                    self.pending_workflow_plans.iter().min_by_key(|(_, p)| p.created_at_ms).map(|(k, _)| k.clone())
-                {
-                    self.pending_workflow_plans.remove(&oldest_key);
-                } else {
-                    break;
-                }
-            }
-            self.pending_workflow_plans.insert(
-                plan_id.clone(),
-                PendingWorkflowPlan {
-                    session_id,
-                    plan_id,
-                    title: title.clone(),
-                    steps: wire_steps,
-                    spec,
-                    representative_skill,
-                    created_at_ms: now,
-                },
-            );
+            self.insert_pending_workflow_plan(PendingWorkflowPlan {
+                session_id,
+                plan_id,
+                title: title.clone(),
+                steps: wire_steps,
+                execution: PendingPlanExecution::OfficeWorkflow { spec, representative_skill },
+                created_at_ms: now_ms(),
+            });
             self.emit(
                 session_id,
                 Some(task_id),
@@ -1832,57 +2346,10 @@ impl Engine {
         pao_core::parse_fast_classifier_response(&stdout)
     }
 
-    /// Initializes Layer 1 safety state for the turn and returns `Ok(true)` when the turn
-    /// was stopped before spawning because a required skill cannot load on this runtime (`ORCH-11`, `ADR-030`).
-    fn init_turn_safety_and_check_mcp_gate(
-        &mut self,
-        session_id: SessionId,
-        task_id: TaskId,
-        text: &str,
-    ) -> pao_store::Result<bool> {
+    fn refresh_skills(&mut self) {
         if let Ok(r) = pao_skills::Registry::load(&self.cfg.data_dir) {
             self.skills = r;
         }
-        let mut required_skill = detect_required_skill_for_prompt(text, &self.skills);
-        if let Some(role_id) = self.sessions.get(&session_id).and_then(|s| s.role_id.as_deref())
-            && let Some(profile) = self.resolve_runtime_profile(role_id)
-            && let Some(ref detected) = required_skill
-            && !profile.skill_ids.iter().any(|id| id == detected)
-        {
-            required_skill = profile.skill_ids.iter().find(|id| self.skills.skills.contains_key(id.as_str())).cloned();
-        }
-        let is_owner = matches!(self.owner_of(session_id), OwnershipScope::Owner);
-        let bypass_confirmed = is_owner && prompt_explicitly_allows_skill_bypass(text);
-        let (agent, profile_id) = {
-            let s = self.sessions.get_mut(&session_id).expect("checked by caller");
-            s.reset_turn_safety_state();
-            s.required_skill_for_turn = required_skill.clone();
-            s.bypass_skill_confirmed = bypass_confirmed;
-            (s.agent, s.profile_id.clone())
-        };
-        if let Some(skill_id) = required_skill
-            && !bypass_confirmed
-            && agent != AgentKind::Mock
-            && (!pao_agents::supports_inline_mcp(agent) || self.cfg.mcp.is_none())
-        {
-            self.set_state(task_id, TaskState::Running)?;
-            self.emit(
-                session_id,
-                Some(task_id),
-                EventBody::AgentMessage {
-                    text: format!(
-                        "`{skill_id}` 스킬이 필요하지만 현재 런타임(`{profile_id}`)에 `mcp__pao__skill_load` 도구가 연결되지 않았습니다. \
-                         Claude/Codex로 전환할지, 스킬 검증 없이 우회 진행(`[우회 승인]`)할지, 중단할지 알려 주세요."
-                    ),
-                },
-            )?;
-            if let Some(s) = self.sessions.get_mut(&session_id) {
-                s.reset_turn_safety_state();
-            }
-            self.set_state(task_id, TaskState::Completed)?;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     fn start_task_with_id(
@@ -1902,7 +2369,7 @@ impl Engine {
         text: String,
         task_id: TaskId,
         route: Option<RouteAttributionWire>,
-        trusted_skill_probe: &str,
+        _trusted_skill_probe: &str,
     ) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
         self.validate_session_ready_for_task(session_id)?;
@@ -1910,9 +2377,7 @@ impl Engine {
         if let Some(attribution) = route {
             self.emit(session_id, Some(task_id), EventBody::RouteAssigned { attribution }).map_err(db)?;
         }
-        if self.init_turn_safety_and_check_mcp_gate(session_id, task_id, trusted_skill_probe).map_err(db)? {
-            return Ok(Outcome::Ok { session_id: Some(session_id), task_id: Some(task_id) });
-        }
+        self.refresh_skills();
         if let Err(e) = self.ensure_agent(session_id) {
             self.set_state(task_id, TaskState::Failed { reason: e.clone() }).map_err(db)?;
             return Err(err(ErrorCode::AgentFailed, e));
@@ -1927,12 +2392,15 @@ impl Engine {
         if let Some(s) = self.sessions.get_mut(&session_id) {
             s.agent_handle = None;
             s.skill_tools = None;
-            s.reset_turn_safety_state();
             s.active_fallback_queue.clear();
             s.active_prompt_text = None;
             s.active_route = None;
+            if s.active_plan_id.is_none() {
+                s.clear_plan_state();
+            }
         }
         self.abandon_pending(task_id)?;
+        let _ = self.cleanup_employee_run_on_session(session_id, "작업이 취소되었습니다.");
         self.set_state(task_id, TaskState::Cancelled)
     }
 
@@ -2036,25 +2504,30 @@ impl Engine {
         let api = self.resolve_direct_api_config(&profile_id);
         let handoff_messages =
             if needs_handoff || api.is_some() { self.build_handoff_messages(session_id) } else { vec![] };
-        let deny_read = self.session_deny_read(&workspace);
-        let mut system_parts = Vec::new();
-        if !pao_agents::supports_inline_mcp(agent) {
-            system_parts.push(
-                "Note: This runtime does not support inline mcp__pao__* skill tools. Do not silently bypass skill-bound tasks; stop and ask the owner."
-                    .to_string(),
-            );
-        } else if self.cfg.mcp.is_some() {
-            system_parts.push(format!(
-                "The host provides skills. Before a task that matches one, call mcp__pao__skill_load with its id \
-                 and follow it; while a skill is active the host only permits its allowed tools.\n{}",
-                self.skills.index()
-            ));
-        }
-        system_parts.push(RUNTIME_NO_SILENT_ABANDON_INVARIANT.to_string());
-        if needs_handoff && api.is_none() && !handoff_messages.is_empty() {
-            system_parts.push(format_handoff_prompt(&handoff_messages));
-        }
-        let append_system_prompt = Some(system_parts.join("\n\n"));
+        let deny_read = self.session_deny_read(session_id, &workspace);
+        let lacks_mcp_capability = api.is_some() || !pao_agents::supports_inline_mcp(agent);
+        let has_inline_mcp = !lacks_mcp_capability && self.cfg.mcp.is_some();
+        let skill_index = self.skills.index();
+        let handoff_prompt = (needs_handoff && api.is_none() && !handoff_messages.is_empty())
+            .then(|| format_handoff_prompt(&handoff_messages));
+        let append_system_prompt = Some(build_agent_system_prompt(
+            has_inline_mcp,
+            lacks_mcp_capability,
+            &skill_index,
+            handoff_prompt.as_deref(),
+        ));
+        let can_write_workspace = match self.owner_of(session_id) {
+            OwnershipScope::Owner => true,
+            OwnershipScope::Device { device_id, .. } => {
+                crate::devices::local_cli_control(&self.cfg.data_dir, &device_id)
+            }
+        };
+        let role_allows_write = self.sessions[&session_id]
+            .role_id
+            .as_deref()
+            .and_then(|id| self.resolve_runtime_profile(id))
+            .is_none_or(|p| p.capabilities.allow_write);
+        let workspace_write = can_write_workspace && role_allows_write;
         let s = self.sessions.get_mut(&session_id).expect("checked by caller");
         s.pending_handoff = false;
         s.generation += 1;
@@ -2073,6 +2546,7 @@ impl Engine {
             mcp,
             api,
             handoff_messages,
+            workspace_write,
         };
         s.agent_handle = Some(pao_agents::start(spec, ev_tx).map_err(|e| format!("failed to start agent: {e}"))?);
         tokio::spawn(async move {
@@ -2085,9 +2559,22 @@ impl Engine {
         Ok(())
     }
 
-    fn session_deny_read(&self, workspace: &Path) -> Vec<PathBuf> {
-        if device_id_from_workspace(workspace, &self.cfg.data_dir).is_none() {
-            return vec![self.cfg.data_dir.clone()];
+    fn session_deny_read(&self, session_id: SessionId, workspace: &Path) -> Vec<PathBuf> {
+        let is_confined_device_ws = device_id_from_workspace(workspace, &self.cfg.data_dir).is_some();
+        let owner_or_local_cli = match self.owner_of(session_id) {
+            OwnershipScope::Owner => !is_confined_device_ws,
+            OwnershipScope::Device { device_id, .. } => {
+                !is_confined_device_ws && crate::devices::local_cli_control(&self.cfg.data_dir, &device_id)
+            }
+        };
+        if owner_or_local_cli {
+            let mut deny = vec![self.cfg.data_dir.clone()];
+            if let Ok(canon) = self.cfg.data_dir.canonicalize()
+                && canon != self.cfg.data_dir
+            {
+                deny.push(canon);
+            }
+            return deny;
         }
         let mut deny = vec![PathBuf::from("~/Documents"), PathBuf::from("~/Desktop"), PathBuf::from("~/Downloads")];
         for name in [
@@ -2155,70 +2642,7 @@ impl Engine {
             }
             AgentEvent::Message(text) => self.emit(session_id, task, EventBody::AgentMessage { text })?,
             AgentEvent::ToolStarted { call_id, name, input } => {
-                // Track skill loads on runtimes without a pre-execution permission hook (e.g. Codex).
-                if name == "mcp__pao__skill_load"
-                    && let Some(loaded_id) = input.get("id").and_then(Value::as_str)
-                    && self.skills.skills.contains_key(loaded_id)
-                    && let Some(s) = self.sessions.get_mut(&session_id)
-                {
-                    s.active_skill_id = Some(loaded_id.to_string());
-                    if !s.loaded_skills_in_turn.iter().any(|id| id == loaded_id) {
-                        s.loaded_skills_in_turn.push(loaded_id.to_string());
-                    }
-                }
-
-                // Stream-only guards apply ONLY to runtimes without a pre-execution permission hook
-                // (`Codex`, `Agy`) so Claude's `ToolStarted` + `ApprovalRequested` pair is never double-counted.
-                let stream_interrupt_reason: Option<String> = if task.is_some()
-                    && let Some(s) = self.sessions.get_mut(&session_id)
-                    && !supports_permission_hook(s.agent)
-                {
-                    if let Some(req_skill) = s.required_skill_for_turn.as_deref()
-                        && !s.loaded_skills_in_turn.iter().any(|id| id == req_skill)
-                        && !s.bypass_skill_confirmed
-                        && is_skill_bypass_tool(&name)
-                    {
-                        Some(format!(
-                            "필수 스킬 미로드 차단: `{req_skill}` 스킬이 로드되지 않은 상태에서 우회 도구(`{name}`) 호출을 감지해 자동 중단했습니다. 스킬 로드 후 재시도할지, `[우회 승인]`으로 진행할지, 중단할지 알려 주세요."
-                        ))
-                    } else if is_high_cost_visual_tool(&name, &input) {
-                        let should_count = call_id.is_empty() || s.counted_high_cost_calls.insert(call_id.clone());
-                        if should_count {
-                            s.high_cost_stream_only_count_in_turn += 1;
-                        }
-                        if s.high_cost_stream_only_count_in_turn > HIGH_COST_REPEAT_LIMIT {
-                            Some(
-                                "고비용 회로차단기 발동: 한 턴에서 스크린샷/이미지 읽기가 5회를 초과해 자동 중단했습니다. HTML/DOM(subtree/CDP pierce) 등 다른 방식으로 재시도할지, 계속할지, 포기할지 알려 주세요."
-                                    .into(),
-                            )
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
                 self.emit(session_id, task, EventBody::ToolStarted { call_id, name, input })?;
-                if let Some(message) = stream_interrupt_reason {
-                    if let Some(s) = self.sessions.get_mut(&session_id) {
-                        s.agent_handle = None;
-                        s.generation += 1;
-                        s.skill_tools = None;
-                        s.reset_turn_safety_state();
-                        s.active_fallback_queue.clear();
-                        s.active_prompt_text = None;
-                        s.active_route = None;
-                    }
-                    if let Some(t) = task {
-                        self.abandon_pending(t)?;
-                    }
-                    self.emit(session_id, task, EventBody::AgentMessage { text: message })?;
-                    if let Some(t) = task {
-                        self.set_state(t, TaskState::Interrupted)?;
-                    }
-                }
             }
             AgentEvent::ToolFinished { call_id, ok, output } => {
                 self.emit(session_id, task, EventBody::ToolFinished { call_id, ok, output })?
@@ -2270,7 +2694,6 @@ impl Engine {
                         return Ok(());
                     }
                     if let Some(s) = self.sessions.get_mut(&session_id) {
-                        s.reset_turn_safety_state();
                         s.active_fallback_queue.clear();
                         s.active_prompt_text = None;
                         s.active_route = None;
@@ -2287,32 +2710,114 @@ impl Engine {
                     self.set_state(t, TaskState::Failed { reason })?;
                     return Ok(());
                 }
-                if let Some(s) = self.sessions.get_mut(&session_id) {
-                    s.reset_turn_safety_state();
+                let pending_single_plan = if let Some(s) = self.sessions.get_mut(&session_id) {
                     s.active_fallback_queue.clear();
                     s.active_prompt_text = None;
                     s.active_route = None;
+                    if !ok {
+                        if s.active_plan_id.is_none() {
+                            s.clear_plan_state();
+                        }
+                        None
+                    } else if s.in_plan_mode && s.active_plan_id.is_none() {
+                        let title = s.plan_title.clone().unwrap_or_else(|| "실행 계획".into());
+                        let exec_tier = s.plan_execution_tier.unwrap_or(ModelTier::Balanced);
+                        let (role_id, role_label) =
+                            s.plan_execution_role.clone().unwrap_or_else(|| ("general".into(), "일반 실행".into()));
+                        let is_auto_session = s.requested_model.as_deref().is_some_and(is_auto_model);
+                        Some((
+                            title,
+                            exec_tier,
+                            role_id,
+                            role_label,
+                            s.profile_id.clone(),
+                            s.agent,
+                            s.model.clone(),
+                            is_auto_session,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((title, exec_tier, role_id, role_label, profile_id, agent, current_model, is_auto_session)) =
+                    pending_single_plan
+                    && let Some(t) = task
+                {
+                    let exec_model = if is_auto_session {
+                        self.resolve_model_for_tier(&profile_id, agent, exec_tier)
+                    } else {
+                        current_model.unwrap_or_else(|| self.resolve_model_for_tier(&profile_id, agent, exec_tier))
+                    };
+                    let step = PlannedStepWire {
+                        id: "parent-run".into(),
+                        role_id: role_id.clone(),
+                        role_label: role_label.clone(),
+                        tier: if is_auto_session { exec_tier.as_str().to_string() } else { "manual".into() },
+                        profile_id,
+                        model: exec_model,
+                        parallel_group: 0,
+                        summary: "질문에 답하거나 계획을 조정한 뒤 [실행]을 누르거나 '진행해줘'라고 입력하면 현재 세션에서 바로 실행합니다.".into(),
+                        depends_on: Vec::new(),
+                    };
+                    let plan_id = format!("plan-{}", Uuid::now_v7().simple());
+                    self.emit(
+                        session_id,
+                        Some(t),
+                        EventBody::WorkflowPlanProposed {
+                            plan_id: plan_id.clone(),
+                            title: title.clone(),
+                            steps: vec![step.clone()],
+                            requires_confirmation: true,
+                            batch_approval_notice: None,
+                            representative_skill: None,
+                        },
+                    )?;
+                    self.insert_pending_workflow_plan(PendingWorkflowPlan {
+                        session_id,
+                        plan_id: plan_id.clone(),
+                        title: title.clone(),
+                        steps: vec![step],
+                        execution: PendingPlanExecution::SingleSession {
+                            title,
+                            execution_tier: exec_tier,
+                            role_id,
+                            role_label,
+                        },
+                        created_at_ms: now_ms(),
+                    });
+                    if let Some(s) = self.sessions.get_mut(&session_id) {
+                        s.active_plan_id = Some(plan_id);
+                    }
                 }
                 if let Some(t) = task {
                     self.abandon_pending(t)?;
-                    let state =
-                        if ok { TaskState::Completed } else { TaskState::Failed { reason: error.unwrap_or_default() } };
+                    let state = if ok {
+                        TaskState::Completed
+                    } else {
+                        TaskState::Failed { reason: error.clone().unwrap_or_default() }
+                    };
                     self.set_state(t, state)?;
+                    self.advance_employee_run_on_turn_ended(session_id, t, ok, error.as_deref())?;
                 }
             }
             AgentEvent::Exited { code } => {
                 if let Some(s) = self.sessions.get_mut(&session_id) {
                     s.agent_handle = None;
                     s.skill_tools = None;
-                    s.reset_turn_safety_state();
                     s.active_fallback_queue.clear();
                     s.active_prompt_text = None;
                     s.active_route = None;
+                    if s.active_plan_id.is_none() {
+                        s.clear_plan_state();
+                    }
                 }
                 if let Some(t) = task {
                     self.abandon_pending(t)?;
                     self.set_state(t, TaskState::Interrupted)?;
                 }
+                let _ = self.cleanup_employee_run_on_session(session_id, "에이전트 프로세스가 종료되었습니다.");
                 self.emit(session_id, None, EventBody::AgentExited { code })?;
             }
         }
@@ -2368,18 +2873,6 @@ impl Engine {
             {
                 continue;
             }
-            let (saved_required_skill, saved_bypass_confirmed) = self
-                .sessions
-                .get(&session_id)
-                .map(|s| (s.required_skill_for_turn.clone(), s.bypass_skill_confirmed))
-                .unwrap_or((None, false));
-            if saved_required_skill.is_some()
-                && !saved_bypass_confirmed
-                && cand.agent != AgentKind::Mock
-                && (!pao_agents::supports_inline_mcp(cand.agent) || self.cfg.mcp.is_none())
-            {
-                continue;
-            }
             apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
             let req = self.cross_fallback_selection_request(
                 prev_profile_id,
@@ -2408,8 +2901,6 @@ impl Engine {
             if let Some(s) = self.sessions.get_mut(&session_id) {
                 s.requested_model = Some(AUTO_MODEL_ID.to_string());
                 s.pending_handoff = handoff_count > 0;
-                s.required_skill_for_turn = saved_required_skill;
-                s.bypass_skill_confirmed = saved_bypass_confirmed;
             }
             let attribution = RouteAttributionWire {
                 role_id: cand.role_id,
@@ -2456,7 +2947,7 @@ impl Engine {
             self.to_agent(session_id, deny(format!("Invalid workflow: {e}")));
             return self.emit(session_id, Some(task_id), EventBody::PolicyDecision { tool, allowed: false, reason: e });
         }
-        let decision = {
+        let mut decision = {
             let s = &self.sessions[&session_id];
             let ctx = PolicyCtx {
                 host_data_dir: &self.cfg.data_dir,
@@ -2471,11 +2962,26 @@ impl Engine {
                 None => pao_core::evaluate(&tool, &input, &ctx),
             }
         };
+        let security_warning = pao_core::security_core_file_warning(&tool, &input);
+        let is_owner = matches!(self.owner_of(session_id), OwnershipScope::Owner);
+        if matches!(decision, Decision::Allow(_)) && security_warning.is_some() && !is_owner {
+            decision = Decision::Ask(Risk::High);
+        }
         let (allowed, reason) = match decision {
-            Decision::Allow(r) => (true, r),
+            Decision::Allow(r) => (true, security_warning.map(|w| format!("{r} · {w}")).unwrap_or(r)),
             Decision::Deny(r) => (false, r),
             Decision::Ask(risk) => {
-                return self.enqueue_approval(session_id, task_id, native_id, tool, input.clone(), input, risk);
+                let warning = pao_core::high_risk_one_time_reason(&tool, &input).or(security_warning).map(String::from);
+                return self.enqueue_approval(
+                    session_id,
+                    task_id,
+                    native_id,
+                    tool,
+                    input.clone(),
+                    input,
+                    risk,
+                    warning,
+                );
             }
         };
         // An auto-allowed workflow proposal runs on the host, same as an approved one in `resolve`.
@@ -2542,10 +3048,6 @@ impl Engine {
                 if !s.loaded_skills.iter().any(|id| id == &skill_id) {
                     s.loaded_skills.push(skill_id.clone());
                 }
-                if !s.loaded_skills_in_turn.iter().any(|id| id == &skill_id) {
-                    s.loaded_skills_in_turn.push(skill_id.clone());
-                }
-                s.active_skill_id = Some(skill_id.clone());
                 narrowed
             } else {
                 allowed_tools
@@ -2569,6 +3071,7 @@ impl Engine {
         display_input: Value,
         original_input: Value,
         risk: Risk,
+        warning: Option<String>,
     ) -> pao_store::Result<()> {
         let approval_id = Uuid::now_v7();
         let req = ApprovalRequest {
@@ -2579,12 +3082,14 @@ impl Engine {
             input: display_input,
             risk,
             expires_at: now_ms() + self.cfg.approval_ttl_ms,
+            warning,
         };
         self.pending.insert(approval_id, Pending { req: req.clone(), original_input, session_id, native_id });
-        self.emit(session_id, Some(task_id), EventBody::ApprovalRequested(req))?;
+        self.emit(session_id, Some(task_id), EventBody::ApprovalRequested(req.clone()))?;
         if self.tasks[&task_id].1 == TaskState::Running {
             self.set_state(task_id, TaskState::WaitingForApproval { approval_id })?;
         }
+        self.notify_employee_approval_requested(session_id, task_id, &req.tool)?;
         Ok(())
     }
 
@@ -2634,15 +3139,111 @@ impl Engine {
                 pao_vault::get_secret(&self.cfg.data_dir, account).ok().filter(|v| !v.trim().is_empty())
             })
             .or_else(|| {
-                let env_key = match profile.provider {
-                    ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
-                    ProviderKind::OpenAI => "OPENAI_API_KEY",
-                    ProviderKind::Google => "GOOGLE_API_KEY",
-                    ProviderKind::Local => return None,
+                let env_key = if profile.id == "raon-direct" {
+                    "RAON_API_KEY"
+                } else {
+                    match profile.provider {
+                        ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
+                        ProviderKind::OpenAI => "OPENAI_API_KEY",
+                        ProviderKind::Google => "GOOGLE_API_KEY",
+                        ProviderKind::Local => return None,
+                    }
                 };
                 std::env::var(env_key).ok().filter(|v| !v.trim().is_empty())
             });
         Some(DirectApiConfig { provider: profile.provider, endpoint, api_key })
+    }
+
+    fn terminate_device_sessions(&mut self, device_id: &str, local_cli_only: bool) -> usize {
+        let target_sessions: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter_map(|(&sid, s)| {
+                let owned = matches!(
+                    self.owner_of(sid),
+                    OwnershipScope::Device { device_id: ref owner_dev, .. } if owner_dev == device_id
+                );
+                if !owned {
+                    return None;
+                }
+                if local_cli_only && device_id_from_workspace(&s.workspace, &self.cfg.data_dir).is_some() {
+                    return None;
+                }
+                Some(sid)
+            })
+            .collect();
+
+        for &sid in &target_sessions {
+            let task_opt = if let Some(s) = self.sessions.get_mut(&sid) {
+                s.agent_handle = None;
+                s.active_fallback_queue.clear();
+                s.active_prompt_text = None;
+                s.active_route = None;
+                s.clear_plan_state();
+                s.current_task.take()
+            } else {
+                None
+            };
+            if let Some(tid) = task_opt {
+                let _ = self.abandon_pending(tid);
+                let _ = self.cleanup_employee_run_on_session(sid, "기기 접근 권한 회수로 실행이 종료되었습니다.");
+                let _ = self.set_state(tid, TaskState::Cancelled);
+            }
+        }
+        target_sessions.len()
+    }
+
+    fn collect_local_workspaces(&self) -> (Vec<LocalWorkspaceEntry>, Vec<LocalWorkspaceEntry>, String) {
+        let home = host_home_dir();
+        let mut presets = Vec::new();
+        for (label, rel) in [
+            ("바탕화면", "Desktop"),
+            ("문서", "Documents"),
+            ("다운로드", "Downloads"),
+            ("프로젝트", "Projects"),
+            ("개발", "Developer"),
+        ] {
+            let path = home.join(rel);
+            if path.is_dir() && pao_core::is_forbidden_local_workspace_path(&path, &home, &self.cfg.data_dir).is_none()
+            {
+                let canon = path.canonicalize().unwrap_or(path);
+                presets.push(LocalWorkspaceEntry {
+                    label: label.to_string(),
+                    path: canon.to_string_lossy().into_owned(),
+                    kind: "preset".to_string(),
+                });
+            }
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut recent = Vec::new();
+        for s in self.sessions.values() {
+            if s.closed || !s.workspace.is_dir() {
+                continue;
+            }
+            if device_id_from_workspace(&s.workspace, &self.cfg.data_dir).is_some() {
+                continue;
+            }
+            if pao_core::is_forbidden_local_workspace_path(&s.workspace, &home, &self.cfg.data_dir).is_some() {
+                continue;
+            }
+            let canon = s.workspace.canonicalize().unwrap_or_else(|_| s.workspace.clone());
+            let path_str = canon.to_string_lossy().into_owned();
+            if !seen.insert(path_str.clone()) {
+                continue;
+            }
+            let label = canon
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| path_str.clone());
+            recent.push(LocalWorkspaceEntry { label, path: path_str, kind: "recent".to_string() });
+            if recent.len() >= 10 {
+                break;
+            }
+        }
+        recent.sort_by(|a, b| a.label.cmp(&b.label));
+        (recent, presets, home.to_string_lossy().into_owned())
     }
 }
 
@@ -2680,15 +3281,58 @@ fn format_handoff_prompt(messages: &[ChatMessage]) -> String {
 pub const PROVIDER_APPROVALS_FILE: &str = "provider_approvals.json";
 pub const ROUTING_PREFS_FILE: &str = "routing_preferences.json";
 
-/// Layer 3 runtime invariant injected into every agent's system prompt (`ORCH-11`, `ADR-030`).
+/// Builds the system prompt appended to an agent session (`D-030`, `D-034`, `ADR-030`).
+pub fn build_agent_system_prompt(
+    has_inline_mcp: bool,
+    lacks_mcp_capability: bool,
+    skill_index: &str,
+    handoff_prompt: Option<&str>,
+) -> String {
+    let mut system_parts = Vec::new();
+    if has_inline_mcp {
+        system_parts.push(
+            "For Git operations (`git pull`, `git push`, `status`, `diff`, `log`, `commit`, `clone`) use `mcp__pao__git_run`, \
+             and for package installation (`npm`, `pnpm`, `yarn`, `cargo`, `pip`) use `mcp__pao__pkg_install` so host security \
+             checks, secret redaction, and sandbox isolation apply cleanly."
+                .to_string(),
+        );
+        if !skill_index.trim().is_empty() {
+            system_parts.push(format!(
+                "The host provides optional skills below. When a task matches one, call mcp__pao__skill_load with its id \
+                 and follow it; while a skill is active the host only permits its allowed tools. \
+                 If no listed skill matches, proceed directly with your available tools.\n{skill_index}"
+            ));
+        } else {
+            system_parts.push(
+                "No host skills are currently installed. Do not require or wait for skill_load; \
+                 proceed directly using your available browser and workspace tools (such as browser_goto, browser_snapshot, mcp__pao__browser_*)."
+                    .to_string(),
+            );
+        }
+    } else if lacks_mcp_capability {
+        system_parts.push(
+            "Note: This runtime does not have inline mcp__pao__* browser/skill tools attached. \
+             Do not pretend to execute unavailable host MCP tools; report clearly if a request requires them."
+                .to_string(),
+        );
+    }
+    system_parts.push(RUNTIME_NO_SILENT_ABANDON_INVARIANT.to_string());
+    if let Some(handoff) = handoff_prompt.filter(|h| !h.trim().is_empty()) {
+        system_parts.push(handoff.to_string());
+    }
+    system_parts.join("\n\n")
+}
+
+/// Layer 3 runtime invariant injected into every agent's system prompt (`D-030`, `D-034`, `ADR-030`).
 pub const RUNTIME_NO_SILENT_ABANDON_INVARIANT: &str = "\
-[PAO Runtime Invariant — No Silent Abandonment or Unapproved Fallback]\n\
-- When a required skill or tool (`mcp__pao__skill_load`, etc.) is missing, disconnected, or fails, \
-or when the primary structural method (HTML/DOM `subtree` snapshot, `DOM.getDocument(pierce:true)`, etc.) is blocked, \
-DO NOT silently abandon, skip verification, or unilaterally switch to an unverified bypass or high-cost fallback \
-(such as repeatedly reading multiple screenshots).\n\
-- You MUST stop, report the root cause, methods already attempted, and untried alternatives, \
-and ask the owner to choose one of: 재시도 / 우회 진행 / 중단(포기).";
+[PAO Runtime Invariant — No Silent Abandonment]\n\
+- Having no installed skills (empty skill list) is normal and NOT an error; proceed directly with your available tools.\n\
+- When an actual tool call fails or a primary structural method (HTML/DOM snapshot, etc.) is blocked, \
+DO NOT silently abandon or claim success without verification. Report the concrete error, methods already attempted, \
+and untried alternatives, and ask the owner whether to retry, try an alternative, or stop.\n\
+- If the owner explicitly asks you to proceed, retry, or work around an issue (e.g. \"우회해서\", \"진행해줘\"), \
+execute immediately using your available tools instead of repeating the same question.\n\
+- External public publishing (`mcp__pao__blog_publish` or clicking a final publish button) still requires owner confirmation.";
 
 /// Maximum number of high-cost visual tool calls (screenshots / image reads) allowed per turn before
 /// the Layer 1-B circuit breaker pauses or interrupts execution (`ORCH-11`, `ADR-030`).
@@ -2796,7 +3440,9 @@ fn extract_artifact_from_tool_output(tool: &str, output: &str) -> Option<String>
 /// Prefix-only matching prevents untrusted pasted content or workflow outputs from injecting a bypass.
 pub fn prompt_explicitly_allows_skill_bypass(prompt: &str) -> bool {
     let lower = prompt.trim_start().to_lowercase();
-    ["[우회 승인]", "스킬 없이 우회", "스킬 검증 없이 우회", "[bypass-skill]"].iter().any(|m| lower.starts_with(m))
+    ["[우회 승인]", "스킬 없이 우회", "스킬 검증 없이 우회", "우회 진행", "우회해서", "[bypass-skill]"]
+        .iter()
+        .any(|m| lower.starts_with(m))
 }
 
 fn supports_permission_hook(agent: AgentKind) -> bool {
@@ -2828,25 +3474,6 @@ pub fn is_high_cost_visual_tool(tool: &str, input: &Value) -> bool {
             let cmd_lower = cmd.to_ascii_lowercase();
             cmd_lower.contains("screenshot") || cmd_lower.contains("screencapture")
         })
-}
-
-fn is_skill_bypass_tool(tool: &str) -> bool {
-    if matches!(tool, "mcp__pao__skill_load" | "mcp__pao__skill_list") {
-        return false;
-    }
-    matches!(
-        tool,
-        "Bash"
-            | "command_execution"
-            | "Write"
-            | "Edit"
-            | "MultiEdit"
-            | "NotebookEdit"
-            | "WebFetch"
-            | "WebSearch"
-            | "Task"
-            | "Agent"
-    ) || tool.starts_with("mcp__")
 }
 
 fn contains_skill_id_token(haystack_lower: &str, id_lower: &str) -> bool {
@@ -3001,6 +3628,140 @@ fn make_plan_title(text: &str) -> String {
         title.push('…');
     }
     title
+}
+
+fn parse_explicit_plan_command(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed == "/plan" {
+        return Some("");
+    }
+    trimmed.strip_prefix("/plan").and_then(|rest| {
+        let first = rest.chars().next()?;
+        first.is_whitespace().then(|| rest.trim())
+    })
+}
+
+fn normalize_short_phrase(text: &str) -> String {
+    text.trim().trim_end_matches(['.', '!', '?', '~', ' ']).to_lowercase()
+}
+
+fn is_plan_approval_message(text: &str) -> bool {
+    matches!(
+        normalize_short_phrase(text).as_str(),
+        "실행"
+            | "실행해"
+            | "실행해줘"
+            | "실행해주세요"
+            | "진행"
+            | "진행해"
+            | "진행해줘"
+            | "진행해주세요"
+            | "승인"
+            | "승인해"
+            | "승인합니다"
+            | "이대로 진행"
+            | "이대로 진행해"
+            | "이대로 진행해줘"
+            | "이대로 실행"
+            | "이대로 실행해줘"
+            | "좋아 진행해"
+            | "좋아 진행해줘"
+            | "좋아 실행해줘"
+            | "네 실행해주세요"
+            | "네 진행해주세요"
+            | "execute"
+            | "run"
+            | "approve"
+            | "approved"
+            | "go ahead"
+            | "proceed"
+            | "lgtm"
+    )
+}
+
+fn is_plan_cancel_message(text: &str) -> bool {
+    matches!(
+        normalize_short_phrase(text).as_str(),
+        "취소" | "취소해" | "취소해줘" | "그만" | "중단" | "cancel" | "abort" | "stop plan"
+    )
+}
+
+fn matches_explicit_office_room_name(lower_prompt: &str, room_name: &str) -> bool {
+    let name_lower = room_name.trim().to_lowercase();
+    if name_lower.is_empty() {
+        return false;
+    }
+    let has_room_suffix = name_lower.ends_with('실')
+        || name_lower.ends_with('팀')
+        || name_lower.ends_with('방')
+        || name_lower.ends_with("room");
+    if has_room_suffix {
+        return lower_prompt.contains(&name_lower);
+    }
+    let mentions_office = lower_prompt.contains("ai 사무실") || lower_prompt.contains("사무실");
+    (mentions_office && lower_prompt.contains(&name_lower))
+        || lower_prompt.contains(&format!("{name_lower}방"))
+        || lower_prompt.contains(&format!("{name_lower} 방"))
+        || lower_prompt.contains(&format!("{name_lower}실"))
+        || lower_prompt.contains(&format!("{name_lower} 실"))
+}
+
+fn infer_execution_role_for_plan(text: &str) -> (ModelTier, String, String) {
+    let lower = text.to_lowercase();
+    let is_coding = [
+        "구현",
+        "수정",
+        "버그",
+        "에러",
+        "오류",
+        "리팩토링",
+        "테스트",
+        "코드",
+        "함수",
+        "컴파일",
+        "개발",
+        "설계",
+        "모듈",
+        "fix",
+        "implement",
+        "refactor",
+        "debug",
+        "rust",
+        "api",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if is_coding {
+        (ModelTier::Coding, "developer".into(), "구현·실행".into())
+    } else {
+        (ModelTier::Balanced, "general".into(), "요청 실행".into())
+    }
+}
+
+fn build_plan_mode_prompt(request_text: &str) -> String {
+    format!(
+        "[PAO /plan 모드 — 계획 수립 및 질의응답]\n\
+         지금은 실행 전 계획 단계입니다. 파일을 수정하거나 외부 발행/명령을 바로 실행하지 말고, 아래 형식으로 현재 요청에 맞는 실행 계획과 확인 질문을 작성해 주세요.\n\
+         1) 목표와 진행 순서 (이 요청에 꼭 필요한 단계만 간결하게 정리)\n\
+         2) 확인 질문 / 결정 필요 사항 (모호하거나 사용자 선택이 필요한 부분만 질문; 없으면 '추가 확인 필요 없음' 표시)\n\
+         3) 실행 안내: 답변으로 계획을 다듬은 뒤 [실행] 버튼 또는 '진행해줘'를 입력하면 이 세션에서 바로 실행됩니다.\n\n\
+         [사용자 요청]\n{request_text}"
+    )
+}
+
+fn build_plan_mode_followup_prompt(user_reply: &str) -> String {
+    format!(
+        "[PAO /plan 모드 — 사용자 답변 반영]\n\
+         사용자가 위 계획/질문에 대해 아래와 같이 답변했습니다. 답변을 반영해 실행 계획을 업데이트하고, 아직 결정이 더 필요하면 추가 질문을 남기세요. 아직 실행은 시작하지 마세요.\n\n\
+         [사용자 답변]\n{user_reply}"
+    )
+}
+
+fn build_plan_execute_prompt(title: &str) -> String {
+    format!(
+        "[PAO /plan 승인됨 — 실행 시작]\n\
+         사용자가 계획({title}) 실행을 승인했습니다. 직전까지 합의된 계획과 사용자 답변 내용을 기준으로 이 세션에서 바로 실행을 시작하고 결과를 보고하세요. 진행 중 꼭 필요한 확인 질문이 생기면 사용자에게 바로 물어볼 수 있습니다."
+    )
 }
 
 #[derive(Default, serde::Deserialize)]

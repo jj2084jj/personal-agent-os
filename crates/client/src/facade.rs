@@ -21,6 +21,9 @@ use std::sync::Arc;
 pub trait CommandTransport {
     fn send_command(&self, cmd: Command) -> CommandId;
     fn send_query(&self, query: Query) -> Uuid;
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        None
+    }
 }
 
 impl CommandTransport for Connection {
@@ -30,6 +33,10 @@ impl CommandTransport for Connection {
 
     fn send_query(&self, query: Query) -> Uuid {
         self.query(query)
+    }
+
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        Some(Connection::runtime_handle(self))
     }
 }
 
@@ -493,6 +500,91 @@ pub fn contains_secret_pattern(text: &str) -> bool {
     FORBIDDEN.iter().any(|pat| lower.contains(pat))
 }
 
+/// Formats the canonical `PromptFavorite` label for a hired AI Office employee.
+pub fn employee_favorite_label(room_name: &str, employee_name: &str) -> String {
+    let clean_room = room_name.trim();
+    let clean_emp = employee_name.trim();
+    if clean_room.is_empty() { format!("직원: {clean_emp}") } else { format!("직원({clean_room}): {clean_emp}") }
+}
+
+/// Returns `true` when a `PromptFavoriteVm` label represents a hired AI Office employee.
+pub fn is_employee_favorite_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    trimmed.starts_with("직원(") || trimmed.starts_with("직원:")
+}
+
+/// Extracts a suggested employee name and structured Korean work manual from a chat session's
+/// items (`ORCH-14` / "채팅에서 바로 직원 고용"). Secret-matching lines are redacted automatically.
+pub fn extract_employee_manual_from_items(title: Option<&str>, items: &[Item]) -> (String, String) {
+    let sanitize_lines = |raw: &str| -> String {
+        raw.lines()
+            .map(|line| {
+                if contains_secret_pattern(line) {
+                    "[보안상 제외된 민감 정보]".to_string()
+                } else {
+                    line.trim_end().to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string()
+    };
+
+    let user_prompts: Vec<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::User(text) => {
+                let cleaned = sanitize_lines(text);
+                (!cleaned.is_empty()).then_some(cleaned)
+            }
+            _ => None,
+        })
+        .collect();
+
+    let suggested_name = title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| user_prompts.first().and_then(|first| auto_session_title_from_prompt(first)))
+        .unwrap_or_else(|| "새 AI 직원".to_string());
+
+    let mut sections: Vec<String> = Vec::new();
+    if let Some((first, rest)) = user_prompts.split_first() {
+        sections.push(format!("[직원 역할 및 핵심 지침]\n{first}"));
+        if !rest.is_empty() {
+            let followups = rest
+                .iter()
+                .enumerate()
+                .map(|(idx, text)| format!("{}. {}", idx + 1, text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            sections.push(format!("[대화 중 반영된 수정·선호 사항]\n{followups}"));
+        }
+    }
+
+    if let Some(last_assistant) = items.iter().rev().find_map(|item| match item {
+        Item::Assistant(text) => {
+            let cleaned = sanitize_lines(text);
+            (!cleaned.is_empty()).then_some(cleaned)
+        }
+        _ => None,
+    }) {
+        let mut preview: String = last_assistant.chars().take(400).collect();
+        if last_assistant.chars().count() > 400 {
+            preview.push('…');
+        }
+        sections.push(format!("[기대 출력 형식·톤 참고]\n{preview}"));
+    }
+
+    let manual = if sections.is_empty() {
+        format!("[직원 역할 및 핵심 지침]\n{suggested_name} 업무를 수행합니다.")
+    } else {
+        sections.join("\n\n")
+    };
+    (suggested_name, manual)
+}
+
 /// Built-in starter favorites for common web, chat, and blog workflows (`POL-UI-03`).
 pub fn default_prompt_favorites() -> Vec<PromptFavoriteVm> {
     vec![
@@ -594,6 +686,13 @@ pub enum AppIntent {
         id: String,
         access: OfficeAccessLevel,
     },
+    /// Owner only: enables or revokes remote Mac local CLI control for a paired device (`ORCH-19`).
+    SetDeviceLocalCliControl {
+        id: String,
+        enabled: bool,
+    },
+    /// Requests Mac recent projects and base directories when `is_owner || local_cli_control` (`UX-13`).
+    LoadLocalWorkspaces,
     SaveAccount {
         account: AccountInfo,
         username: String,
@@ -689,7 +788,7 @@ pub enum AppIntent {
         task_id: String,
         subtask_id: String,
     },
-    /// Owner only: creates or updates a recurring AI Office schedule (`UX-07`).
+    /// Owner only: creates or updates a recurring AI Office schedule or employee (`UX-07`, `UX-11`, `ORCH-18`).
     SaveOfficeSchedule {
         schedule_id: Option<String>,
         room_id: String,
@@ -698,14 +797,46 @@ pub enum AppIntent {
         representative_skill: Option<String>,
         cron_expr: String,
         enabled: bool,
+        avatar_key: Option<String>,
+        subtasks: Vec<EmployeeSubtaskWire>,
+        favorite: Option<bool>,
     },
     /// Owner only: deletes an AI Office schedule (`UX-07`).
     DeleteOfficeSchedule {
         schedule_id: String,
     },
-    /// Owner only: immediately triggers an AI Office schedule run (`UX-07`).
+    /// Owner only: immediately triggers an AI Office schedule run (`UX-07`, `ORCH-18`).
     RunOfficeScheduleNow {
         schedule_id: String,
+    },
+    /// Compresses a chat session into a sequential employee subtask draft (`UX-11`).
+    RequestEmployeeDraftFromChat {
+        session_id: SessionId,
+    },
+    /// Clears any cached employee compression draft after closing or saving the hire modal.
+    ClearEmployeeDraft,
+    /// Dismisses a top in-app alert banner (`UX-12`).
+    DismissAlertBanner {
+        id: String,
+    },
+    /// Owner only: hires the current chat workflow as an AI Office employee (subtasks + avatar + optional schedule/favorite).
+    HireEmployeeFromChat {
+        room_id: String,
+        room_name: String,
+        employee_name: String,
+        manual_prompt: String,
+        cron_expr: String,
+        run_on_schedule: bool,
+        favorite: bool,
+        avatar_key: Option<String>,
+        subtasks: Vec<EmployeeSubtaskWire>,
+    },
+    /// Owner only: sets or removes an AI Office employee as a favorite quick-call entry in chat.
+    SetEmployeeFavorite {
+        room_name: String,
+        employee_name: String,
+        manual_prompt: String,
+        favorite: bool,
     },
 }
 
@@ -769,6 +900,47 @@ impl fmt::Display for FacadeError {
 
 impl std::error::Error for FacadeError {}
 
+/// Notification badge shown on left sidebar session items (`UX-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionNotificationBadge {
+    NeedsInput,
+    CompletedUnread,
+}
+
+/// Top in-app alert banner rendered when a background employee asks for input,
+/// requires approval, finishes, or stops (`UX-12`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InAppAlertVm {
+    pub id: String,
+    pub session_id: SessionId,
+    pub kind: SessionAlertKind,
+    pub title: String,
+    pub message: String,
+    pub employee_id: Option<String>,
+    pub room_id: Option<String>,
+}
+
+/// One-shot OS local notification queued for live alerts (`UX-12`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsNotificationVm {
+    pub id: String,
+    pub session_id: SessionId,
+    pub title: String,
+    pub body: String,
+}
+
+/// Sequential subtask draft created by compressing a chat session (`UX-11`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmployeeDraftVm {
+    pub session_id: SessionId,
+    pub loading: bool,
+    pub suggested_name: String,
+    pub summary_prompt: String,
+    pub subtasks: Vec<EmployeeSubtaskWire>,
+    pub used_ai: bool,
+    pub error: Option<String>,
+}
+
 /// Lightweight summary of a session for sidebars/lists (design-agnostic).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSummaryVm {
@@ -783,6 +955,9 @@ pub struct SessionSummaryVm {
     pub pending_approvals: usize,
     pub cost_usd: f64,
     pub artifact_count: usize,
+    pub notification: Option<SessionNotificationBadge>,
+    pub employee_id: Option<String>,
+    pub progress: Option<(u32, u32)>,
 }
 
 impl From<&Session> for SessionSummaryVm {
@@ -799,6 +974,9 @@ impl From<&Session> for SessionSummaryVm {
             pending_approvals: s.pending_approvals().count(),
             cost_usd: s.cost_usd,
             artifact_count: s.artifacts.len(),
+            notification: None,
+            employee_id: None,
+            progress: None,
         }
     }
 }
@@ -910,6 +1088,12 @@ pub struct MediaViewVm {
     pub frame_seq: u64,
 }
 
+/// Returns `true` when `req` is eligible for "Approve for entire session".
+/// High-risk and publish actions MUST always be approved one time (`ORCH-20`).
+pub fn allows_session_approval(req: &ApprovalRequest) -> bool {
+    !is_always_ask_tool(&req.tool) && !pao_core::requires_one_time_approval(&req.tool, &req.input)
+}
+
 /// Returns `true` for high-risk tools that must always be approved one action at a time
 /// and must never offer `ApproveForSession` (`POL-PUB-02`, `POL-MEDIA-04`).
 pub fn is_always_ask_tool(tool: &str) -> bool {
@@ -924,6 +1108,14 @@ pub fn is_always_ask_tool(tool: &str) -> bool {
     )
 }
 
+/// Owner-approved Mac project folders & base presets (`UX-13`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LocalWorkspacesVm {
+    pub recent: Vec<LocalWorkspaceEntry>,
+    pub presets: Vec<LocalWorkspaceEntry>,
+    pub home_dir: String,
+}
+
 /// Cheap projection (no transcript clone) for chrome that renders every frame:
 /// sidebar, header badges and the approval inbox.
 #[derive(Debug, Clone, PartialEq)]
@@ -931,6 +1123,7 @@ pub struct AppOverviewVm {
     pub connected: bool,
     pub is_owner: bool,
     pub office_access: OfficeAccessLevel,
+    pub local_cli_control: bool,
     pub status: String,
     pub sessions: Vec<SessionSummaryVm>,
     pub pending_approvals: Vec<ApprovalCardVm>,
@@ -943,6 +1136,7 @@ pub struct AppSnapshot {
     pub connected: bool,
     pub is_owner: bool,
     pub office_access: OfficeAccessLevel,
+    pub local_cli_control: bool,
     pub status: String,
     pub last_error: Option<String>,
     pub section: AppSection,
@@ -962,6 +1156,9 @@ pub struct AppSnapshot {
     pub session_query: String,
     pub session_mode_filter: Option<SessionMode>,
     pub session_busy_only: bool,
+    pub alert_banners: Vec<InAppAlertVm>,
+    pub employee_draft: Option<EmployeeDraftVm>,
+    pub local_workspaces: Option<LocalWorkspacesVm>,
 }
 
 /// Read-only, borrowed projection of the admin query cache plus the audit trail and
@@ -999,6 +1196,17 @@ fn default_profile_for_agent(agent: AgentKind) -> &'static str {
     }
 }
 
+struct CachedUploadGrant {
+    target: crate::media_upload::UploadTarget,
+    expires_at: std::time::Instant,
+}
+
+struct PendingMediaUpload {
+    local_path: PathBuf,
+    delete_local_after: bool,
+    reply: tokio::sync::oneshot::Sender<Result<crate::media_upload::UploadedMedia, String>>,
+}
+
 /// Explicit Facade owning `State` + `CommandTransport` + navigation selection.
 pub struct AppFacade<T: CommandTransport = Connection> {
     transport: Option<T>,
@@ -1024,6 +1232,16 @@ pub struct AppFacade<T: CommandTransport = Connection> {
     office_task_filter: OfficeTaskFilter,
     collapsed_workflow_cards: HashSet<WorkflowId>,
     dismissed_workflow_cards: HashSet<WorkflowId>,
+    welcome_latest_seq: u64,
+    session_notifications: HashMap<SessionId, SessionNotificationBadge>,
+    alert_banners: Vec<InAppAlertVm>,
+    pending_os_notifications: Vec<OsNotificationVm>,
+    pending_compress_query: Option<(Uuid, SessionId)>,
+    employee_draft: Option<EmployeeDraftVm>,
+    local_workspaces: Option<LocalWorkspacesVm>,
+    cached_upload_grant: Option<CachedUploadGrant>,
+    pending_upload_grant_query: Option<Uuid>,
+    pending_media_uploads: Vec<PendingMediaUpload>,
 }
 
 impl<T: CommandTransport> AppFacade<T> {
@@ -1052,6 +1270,16 @@ impl<T: CommandTransport> AppFacade<T> {
             office_task_filter: OfficeTaskFilter::default(),
             collapsed_workflow_cards: HashSet::new(),
             dismissed_workflow_cards: HashSet::new(),
+            welcome_latest_seq: 0,
+            session_notifications: HashMap::new(),
+            alert_banners: Vec::new(),
+            pending_os_notifications: Vec::new(),
+            pending_compress_query: None,
+            employee_draft: None,
+            local_workspaces: None,
+            cached_upload_grant: None,
+            pending_upload_grant_query: None,
+            pending_media_uploads: Vec::new(),
         }
     }
 
@@ -1124,6 +1352,9 @@ impl<T: CommandTransport> AppFacade<T> {
                 self.pending_create = None;
                 self.pending_create_mode = None;
                 self.pending_create_send = None;
+                self.pending_upload_grant_query = None;
+                self.cached_upload_grant = None;
+                self.fail_pending_media_uploads("호스트 연결이 끊어졌습니다".into());
             }
             ClientEvent::Host(HostMsg::Event(Event {
                 session_id,
@@ -1144,11 +1375,132 @@ impl<T: CommandTransport> AppFacade<T> {
                 }
                 self.pending_send_sessions.retain(|_, (pending_cmd_id, _)| pending_cmd_id != cmd_id);
             }
+            ClientEvent::Host(HostMsg::Welcome { latest_seq, .. }) => {
+                self.welcome_latest_seq = *latest_seq;
+            }
+            ClientEvent::Host(HostMsg::Event(Event {
+                seq,
+                id,
+                session_id,
+                body: EventBody::SessionAlert { kind, title, message, employee_id, room_id },
+                ..
+            })) => {
+                let is_live = *seq == 0 || *seq > self.welcome_latest_seq;
+                self.record_session_alert(
+                    *id,
+                    *session_id,
+                    *kind,
+                    title.clone(),
+                    message.clone(),
+                    employee_id.clone(),
+                    room_id.clone(),
+                    is_live,
+                );
+            }
+            ClientEvent::Host(HostMsg::Event(Event {
+                seq,
+                id,
+                session_id,
+                body: EventBody::ApprovalRequested(req),
+                ..
+            })) => {
+                let is_live = *seq == 0 || *seq > self.welcome_latest_seq;
+                if let Some(s) = self.state.session(*session_id)
+                    && !is_sidebar_hidden(s)
+                    && !self.is_office_employee_session(*session_id)
+                {
+                    let label = self.session_alert_label(*session_id);
+                    let message = format!("{} 도구 실행 승인이 필요합니다.", req.tool);
+                    self.record_session_alert(
+                        *id,
+                        *session_id,
+                        SessionAlertKind::NeedsApproval,
+                        format!("{label} · 승인 요청"),
+                        message,
+                        None,
+                        None,
+                        is_live,
+                    );
+                }
+            }
+            ClientEvent::Host(HostMsg::Event(Event {
+                seq,
+                id,
+                session_id,
+                body: EventBody::TaskStateChanged { state },
+                ..
+            })) => {
+                let is_live = *seq == 0 || *seq > self.welcome_latest_seq;
+                if let Some(s) = self.state.session(*session_id)
+                    && !is_sidebar_hidden(s)
+                    && !self.is_office_employee_session(*session_id)
+                    && s.task.as_ref().map(|(_, current)| current) != Some(state)
+                {
+                    let alert = match state {
+                        TaskState::Completed => Some((
+                            SessionAlertKind::Completed,
+                            format!("{} · 작업 완료", self.session_alert_label(*session_id)),
+                            "응답 생성이 완료되었습니다.".to_string(),
+                        )),
+                        TaskState::Failed { reason } => {
+                            let body = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+                            let body = if body.is_empty() {
+                                "작업 실행 중 오류가 발생했습니다.".to_string()
+                            } else if body.chars().count() > 120 {
+                                let truncated: String = body.chars().take(119).collect();
+                                format!("{truncated}…")
+                            } else {
+                                body
+                            };
+                            Some((
+                                SessionAlertKind::Failed,
+                                format!("{} · 작업 실패", self.session_alert_label(*session_id)),
+                                body,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    if let Some((kind, title, message)) = alert {
+                        self.record_session_alert(*id, *session_id, kind, title, message, None, None, is_live);
+                    }
+                }
+            }
             ClientEvent::Host(HostMsg::Event(Event { session_id, body: EventBody::SessionClosed, .. })) => {
                 self.session_modes.remove(session_id);
                 self.session_titles.remove(session_id);
                 self.visible_item_limits.remove(session_id);
                 self.pending_send_sessions.remove(session_id);
+                self.session_notifications.remove(session_id);
+                self.alert_banners.retain(|a| a.session_id != *session_id);
+            }
+            ClientEvent::Host(HostMsg::QueryResult {
+                query_id,
+                result: QueryResult::EmployeeDraft { suggested_name, summary_prompt, subtasks, used_ai },
+            }) if self.pending_compress_query.is_some_and(|(qid, _)| qid == *query_id) => {
+                let (_, sid) = self.pending_compress_query.take().expect("checked");
+                self.employee_draft = Some(EmployeeDraftVm {
+                    session_id: sid,
+                    loading: false,
+                    suggested_name: suggested_name.clone(),
+                    summary_prompt: summary_prompt.clone(),
+                    subtasks: subtasks.clone(),
+                    used_ai: *used_ai,
+                    error: None,
+                });
+            }
+            ClientEvent::Host(HostMsg::QueryResult { query_id, result: QueryResult::Error { message } })
+                if self.pending_compress_query.is_some_and(|(qid, _)| qid == *query_id) =>
+            {
+                let (_, sid) = self.pending_compress_query.take().expect("checked");
+                self.employee_draft = Some(EmployeeDraftVm {
+                    session_id: sid,
+                    loading: false,
+                    suggested_name: String::new(),
+                    summary_prompt: String::new(),
+                    subtasks: Vec::new(),
+                    used_ai: false,
+                    error: Some(message.clone()),
+                });
             }
             ClientEvent::Host(HostMsg::QueryResult { result: QueryResult::PromptFavorites { favorites }, .. }) => {
                 self.prompt_favorites = favorites
@@ -1181,17 +1533,76 @@ impl<T: CommandTransport> AppFacade<T> {
                     })
                     .collect();
             }
+            ClientEvent::Host(HostMsg::QueryResult {
+                result: QueryResult::LocalWorkspaces { recent, presets, home_dir },
+                ..
+            }) => {
+                self.local_workspaces = Some(LocalWorkspacesVm {
+                    recent: recent.clone(),
+                    presets: presets.clone(),
+                    home_dir: home_dir.clone(),
+                });
+            }
+            ClientEvent::Host(HostMsg::QueryResult {
+                query_id,
+                result: QueryResult::MediaUploadGrant { upload_url, bearer_token, expires_in_secs },
+            }) if self.pending_upload_grant_query == Some(*query_id) => {
+                self.pending_upload_grant_query = None;
+                match crate::media_upload::UploadTarget::parse(upload_url, bearer_token) {
+                    Ok(target) => {
+                        let ttl = (*expires_in_secs).max(60);
+                        self.cached_upload_grant = Some(CachedUploadGrant {
+                            target: target.clone(),
+                            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(ttl),
+                        });
+                        if let Some(rt) = self.transport.as_ref().and_then(|t| t.runtime_handle()) {
+                            let pending = std::mem::take(&mut self.pending_media_uploads);
+                            for job in pending {
+                                Self::spawn_media_upload_on_rt(&rt, target.clone(), job);
+                            }
+                        } else {
+                            self.fail_pending_media_uploads("백그라운드 업로드 런타임이 초기화되지 않았습니다".into());
+                        }
+                    }
+                    Err(e) => {
+                        self.fail_pending_media_uploads(e);
+                    }
+                }
+            }
+            ClientEvent::Host(HostMsg::QueryResult { query_id, result: QueryResult::Error { message } })
+                if self.pending_upload_grant_query == Some(*query_id) =>
+            {
+                self.pending_upload_grant_query = None;
+                self.fail_pending_media_uploads(message.clone());
+            }
             _ => {}
         }
 
         self.state.apply(event);
 
         match event {
+            ClientEvent::Host(HostMsg::Event(Event {
+                session_id, body: EventBody::ApprovalResolved { .. }, ..
+            })) => {
+                if self.state.session(*session_id).is_some_and(|s| s.pending_approvals().next().is_none()) {
+                    if matches!(self.session_notifications.get(session_id), Some(SessionNotificationBadge::NeedsInput))
+                    {
+                        self.session_notifications.remove(session_id);
+                    }
+                    self.alert_banners
+                        .retain(|a| !(a.session_id == *session_id && a.kind == SessionAlertKind::NeedsApproval));
+                }
+            }
             ClientEvent::Host(HostMsg::Welcome { .. }) => {
                 if self.can_read_office() {
                     let _ = self.dispatch(AppIntent::RefreshOffice);
                 } else {
                     self.selected_office_room_id = None;
+                }
+                if self.state.is_owner || self.state.local_cli_control {
+                    let _ = self.dispatch(AppIntent::LoadLocalWorkspaces);
+                } else {
+                    self.local_workspaces = None;
                 }
             }
             ClientEvent::Host(HostMsg::Event(Event {
@@ -1202,6 +1613,16 @@ impl<T: CommandTransport> AppFacade<T> {
                     let _ = self.dispatch(AppIntent::RefreshOffice);
                 } else {
                     self.selected_office_room_id = None;
+                }
+            }
+            ClientEvent::Host(HostMsg::Event(Event {
+                body: EventBody::DeviceLocalCliControlChanged { enabled, .. },
+                ..
+            })) if !self.state.is_owner => {
+                if *enabled {
+                    let _ = self.dispatch(AppIntent::LoadLocalWorkspaces);
+                } else {
+                    self.local_workspaces = None;
                 }
             }
             _ => {}
@@ -1273,6 +1694,12 @@ impl<T: CommandTransport> AppFacade<T> {
                     return Err(FacadeError::NoActiveSession);
                 }
                 self.selected_session = Some(id);
+                if matches!(self.session_notifications.get(&id), Some(SessionNotificationBadge::CompletedUnread)) {
+                    self.session_notifications.remove(&id);
+                }
+                self.alert_banners.retain(|a| {
+                    !(a.session_id == id && matches!(a.kind, SessionAlertKind::Completed | SessionAlertKind::Failed))
+                });
                 Ok(DispatchAck::LocalStateChanged)
             }
             AppIntent::CreateSession { agent, model, workspace } => {
@@ -1325,6 +1752,13 @@ impl<T: CommandTransport> AppFacade<T> {
                 }
                 let id = self.send_cmd(Command::SendMessage { session_id, text: trimmed.to_string() })?;
                 self.pending_send_sessions.insert(session_id, (id, false));
+                if matches!(self.session_notifications.get(&session_id), Some(SessionNotificationBadge::NeedsInput)) {
+                    self.session_notifications.remove(&session_id);
+                }
+                self.alert_banners.retain(|a| {
+                    !(a.session_id == session_id
+                        && matches!(a.kind, SessionAlertKind::NeedsInput | SessionAlertKind::NeedsApproval))
+                });
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::SetModel { model } => {
@@ -1430,6 +1864,22 @@ impl<T: CommandTransport> AppFacade<T> {
                 Ok(DispatchAck::QuerySent(
                     self.send_query(Query::SetDeviceOfficeAccess { id: id.to_string(), access })?,
                 ))
+            }
+            AppIntent::SetDeviceLocalCliControl { id, enabled } => {
+                self.require_owner()?;
+                let id = id.trim();
+                if id.is_empty() {
+                    return Err(FacadeError::InvalidInput("device id cannot be empty".into()));
+                }
+                Ok(DispatchAck::QuerySent(
+                    self.send_query(Query::SetDeviceLocalCliControl { id: id.to_string(), enabled })?,
+                ))
+            }
+            AppIntent::LoadLocalWorkspaces => {
+                if !(self.state.is_owner || self.state.local_cli_control) {
+                    return Ok(DispatchAck::NoOp);
+                }
+                Ok(DispatchAck::QuerySent(self.send_query(Query::ListLocalWorkspaces)?))
             }
             AppIntent::SaveAccount { account, username, password } => {
                 Ok(DispatchAck::QuerySent(self.send_query(Query::SaveAccount { account, username, password })?))
@@ -1642,6 +2092,9 @@ impl<T: CommandTransport> AppFacade<T> {
                 representative_skill,
                 cron_expr,
                 enabled,
+                avatar_key,
+                subtasks,
+                favorite,
             } => {
                 self.require_office_manage()?;
                 let id = self.send_cmd(Command::SaveOfficeSchedule {
@@ -1652,6 +2105,9 @@ impl<T: CommandTransport> AppFacade<T> {
                     representative_skill,
                     cron_expr,
                     enabled,
+                    avatar_key,
+                    subtasks,
+                    favorite,
                 })?;
                 Ok(DispatchAck::CommandSent(id))
             }
@@ -1665,16 +2121,261 @@ impl<T: CommandTransport> AppFacade<T> {
                 let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id })?;
                 Ok(DispatchAck::CommandSent(id))
             }
+            AppIntent::RequestEmployeeDraftFromChat { session_id } => {
+                self.require_office_manage()?;
+                let qid = self.send_query(Query::CompressSessionForEmployee { session_id })?;
+                self.pending_compress_query = Some((qid, session_id));
+                self.employee_draft = Some(EmployeeDraftVm {
+                    session_id,
+                    loading: true,
+                    suggested_name: String::new(),
+                    summary_prompt: String::new(),
+                    subtasks: Vec::new(),
+                    used_ai: false,
+                    error: None,
+                });
+                Ok(DispatchAck::QuerySent(qid))
+            }
+            AppIntent::ClearEmployeeDraft => {
+                self.pending_compress_query = None;
+                self.employee_draft = None;
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::DismissAlertBanner { id } => {
+                self.alert_banners.retain(|a| a.id != id);
+                Ok(DispatchAck::LocalStateChanged)
+            }
+            AppIntent::HireEmployeeFromChat {
+                room_id,
+                room_name: _,
+                employee_name,
+                manual_prompt,
+                cron_expr,
+                run_on_schedule,
+                favorite,
+                avatar_key,
+                subtasks,
+            } => {
+                self.require_office_manage()?;
+                let clean_room_id = room_id.trim().to_string();
+                let clean_name = employee_name.trim().to_string();
+                let clean_prompt = manual_prompt.trim().to_string();
+                let clean_cron = cron_expr.trim().to_string();
+                if clean_room_id.is_empty() {
+                    return Err(FacadeError::InvalidInput("소속 팀을 선택해 주세요.".into()));
+                }
+                if clean_name.is_empty() {
+                    return Err(FacadeError::InvalidInput("직원 이름을 입력해 주세요.".into()));
+                }
+                if clean_prompt.is_empty() && subtasks.is_empty() {
+                    return Err(FacadeError::InvalidInput("업무 매뉴얼 또는 순차 하위작업을 입력해 주세요.".into()));
+                }
+                if contains_secret_pattern(&clean_name)
+                    || contains_secret_pattern(&clean_prompt)
+                    || subtasks
+                        .iter()
+                        .any(|st| contains_secret_pattern(&st.title) || contains_secret_pattern(&st.prompt))
+                {
+                    return Err(FacadeError::SecretInFavoriteForbidden);
+                }
+                let effective_cron = if run_on_schedule {
+                    if clean_cron.is_empty() {
+                        return Err(FacadeError::InvalidInput("정기 실행 주기(Cron)를 입력해 주세요.".into()));
+                    }
+                    clean_cron
+                } else if clean_cron.is_empty() {
+                    "0 9 * * *".to_string()
+                } else {
+                    clean_cron
+                };
+
+                let cmd_id = self.send_cmd(Command::SaveOfficeSchedule {
+                    schedule_id: None,
+                    room_id: clean_room_id,
+                    name: clean_name,
+                    prompt: clean_prompt,
+                    representative_skill: None,
+                    cron_expr: effective_cron,
+                    enabled: run_on_schedule,
+                    avatar_key,
+                    subtasks,
+                    favorite: Some(favorite),
+                })?;
+
+                Ok(DispatchAck::CommandSent(cmd_id))
+            }
+            AppIntent::SetEmployeeFavorite { room_name, employee_name, manual_prompt, favorite } => {
+                self.require_office_manage()?;
+                let clean_room_name = room_name.trim();
+                let clean_name = employee_name.trim();
+                let clean_prompt = manual_prompt.trim();
+                if clean_name.is_empty() || clean_prompt.is_empty() {
+                    return Err(FacadeError::InvalidInput("직원 이름과 업무 매뉴얼이 필요합니다.".into()));
+                }
+                if contains_secret_pattern(clean_name) || contains_secret_pattern(clean_prompt) {
+                    return Err(FacadeError::SecretInFavoriteForbidden);
+                }
+                if favorite {
+                    self.upsert_employee_favorite(clean_room_name, clean_name, clean_prompt);
+                } else {
+                    self.remove_employee_favorite(clean_room_name, clean_name);
+                }
+                Ok(DispatchAck::LocalStateChanged)
+            }
+        }
+    }
+
+    fn upsert_employee_favorite(&mut self, room_name: &str, employee_name: &str, manual_prompt: &str) {
+        let fav_label = employee_favorite_label(room_name, employee_name);
+        let fallback_label = format!("직원: {}", employee_name.trim());
+        let fav_id = if let Some(existing) =
+            self.prompt_favorites.iter_mut().find(|f| f.label == fav_label || f.label == fallback_label)
+        {
+            existing.label = fav_label.clone();
+            existing.body = manual_prompt.to_string();
+            existing.mode = SessionMode::Orchestration;
+            existing.pinned = true;
+            existing.id.clone()
+        } else {
+            let id = format!("emp-{}", Uuid::now_v7());
+            self.prompt_favorites.push(PromptFavoriteVm {
+                id: id.clone(),
+                label: fav_label.clone(),
+                body: manual_prompt.to_string(),
+                mode: SessionMode::Orchestration,
+                pinned: true,
+            });
+            id
+        };
+        if self.state.connected && self.transport.is_some() {
+            let _ = self.send_query(Query::SavePromptFavorite {
+                id: fav_id,
+                label: fav_label,
+                body: manual_prompt.to_string(),
+                mode: SessionMode::Orchestration.as_wire_str().to_string(),
+                pinned: true,
+            });
+        }
+    }
+
+    fn remove_employee_favorite(&mut self, room_name: &str, employee_name: &str) {
+        let fav_label = employee_favorite_label(room_name, employee_name);
+        let fallback_label = format!("직원: {}", employee_name.trim());
+        let removed_ids: Vec<String> = self
+            .prompt_favorites
+            .iter()
+            .filter(|f| f.label == fav_label || f.label == fallback_label)
+            .map(|f| f.id.clone())
+            .collect();
+        self.prompt_favorites.retain(|f| !removed_ids.contains(&f.id));
+        if self.state.connected && self.transport.is_some() {
+            for id in removed_ids {
+                let _ = self.send_query(Query::DeletePromptFavorite { id });
+            }
+        }
+    }
+
+    fn is_office_employee_session(&self, session_id: SessionId) -> bool {
+        self.state.session(session_id).is_some_and(|s| s.office_room_id.is_some())
+            || self.state.office.schedules.iter().any(|sched| sched.active_session_id == Some(session_id))
+    }
+
+    fn session_alert_label(&self, session_id: SessionId) -> String {
+        if let Some(title) = self.session_titles.get(&session_id).map(String::as_str).filter(|t| !t.is_empty()) {
+            return title.to_string();
+        }
+        if let Some(s) = self.state.session(session_id) {
+            if let Some(prompt_title) = first_user_prompt_title(s) {
+                return prompt_title;
+            }
+            if let Some(name) = s.workspace.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()) {
+                return name.to_string();
+            }
+        }
+        "세션".to_string()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_session_alert(
+        &mut self,
+        event_id: Uuid,
+        session_id: SessionId,
+        kind: SessionAlertKind,
+        title: String,
+        message: String,
+        employee_id: Option<String>,
+        room_id: Option<String>,
+        is_live: bool,
+    ) {
+        let badge = match kind {
+            SessionAlertKind::NeedsInput | SessionAlertKind::NeedsApproval => {
+                Some(SessionNotificationBadge::NeedsInput)
+            }
+            SessionAlertKind::Completed | SessionAlertKind::Failed => {
+                let currently_viewing = self.section == AppSection::Chat && self.selected_session == Some(session_id);
+                (!currently_viewing).then_some(SessionNotificationBadge::CompletedUnread)
+            }
+        };
+        if let Some(b) = badge {
+            self.session_notifications.insert(session_id, b);
+        } else {
+            self.session_notifications.remove(&session_id);
+        }
+        if is_live {
+            let banner_id = event_id.to_string();
+            self.alert_banners.retain(|a| !(a.session_id == session_id && a.kind == kind));
+            self.alert_banners.push(InAppAlertVm {
+                id: banner_id.clone(),
+                session_id,
+                kind,
+                title: title.clone(),
+                message: message.clone(),
+                employee_id,
+                room_id,
+            });
+            if self.alert_banners.len() > 8 {
+                self.alert_banners.drain(0..self.alert_banners.len() - 8);
+            }
+            if self.user_preferences.notifications_enabled {
+                self.pending_os_notifications.push(OsNotificationVm {
+                    id: banner_id,
+                    session_id,
+                    title,
+                    body: message,
+                });
+            }
         }
     }
 
     fn session_summary(&self, s: &Session) -> SessionSummaryVm {
         let mut summary = SessionSummaryVm::from(s);
-        summary.title = self.session_titles.get(&s.id).cloned().or_else(|| first_user_prompt_title(s));
+        let linked_emp = self.state.office.schedules.iter().find(|sched| {
+            sched.active_session_id == Some(s.id)
+                || sched.last_task_id.as_deref().is_some_and(|tid| {
+                    self.state.office.tasks.iter().any(|t| t.id == tid && t.session_id == Some(s.id))
+                })
+        });
+        if let Some(sched) = linked_emp {
+            summary.employee_id = Some(sched.id.clone());
+            if sched.is_running && sched.total_steps > 0 {
+                summary.progress = Some((sched.completed_steps, sched.total_steps));
+            }
+        }
+        summary.title = self
+            .session_titles
+            .get(&s.id)
+            .cloned()
+            .or_else(|| linked_emp.map(|sched| sched.name.clone()))
+            .or_else(|| first_user_prompt_title(s));
         summary.mode = self.session_modes.get(&s.id).copied().unwrap_or(self.user_preferences.default_session_mode);
         if self.pending_send_sessions.contains_key(&s.id) {
             summary.busy = true;
         }
+        summary.notification = if summary.pending_approvals > 0 {
+            Some(SessionNotificationBadge::NeedsInput)
+        } else {
+            self.session_notifications.get(&s.id).copied()
+        };
         summary
     }
 
@@ -1754,6 +2455,7 @@ impl<T: CommandTransport> AppFacade<T> {
             connected: self.state.connected,
             is_owner: self.state.is_owner,
             office_access: self.state.office_access,
+            local_cli_control: self.state.local_cli_control,
             status: self.state.status.clone(),
             sessions: self
                 .state
@@ -1874,6 +2576,7 @@ impl<T: CommandTransport> AppFacade<T> {
             connected,
             is_owner,
             office_access,
+            local_cli_control,
             status,
             sessions,
             pending_approvals,
@@ -1922,6 +2625,7 @@ impl<T: CommandTransport> AppFacade<T> {
             connected,
             is_owner,
             office_access,
+            local_cli_control,
             status,
             last_error: self.state.last_error.clone(),
             section: self.section,
@@ -1941,7 +2645,15 @@ impl<T: CommandTransport> AppFacade<T> {
             session_query: self.session_query.clone(),
             session_mode_filter: self.session_mode_filter,
             session_busy_only: self.session_busy_only,
+            alert_banners: self.alert_banners.clone(),
+            employee_draft: self.employee_draft.clone(),
+            local_workspaces: self.local_workspaces.clone(),
         }
+    }
+
+    /// Drains one-shot live OS notifications queued since the previous poll (`UX-12`).
+    pub fn take_pending_os_notifications(&mut self) -> Vec<OsNotificationVm> {
+        std::mem::take(&mut self.pending_os_notifications)
     }
 
     /// Borrowed read-only admin/audit/workflow view (devices, skills, accounts, stats, artifact preview).
@@ -2060,6 +2772,11 @@ impl<T: CommandTransport> AppFacade<T> {
         self.state.office_access
     }
 
+    /// True when Mac local CLI folder control is enabled for this client (`ORCH-19`).
+    pub fn local_cli_control(&self) -> bool {
+        self.state.is_owner || self.state.local_cli_control
+    }
+
     /// True when this client may view AI Office state (`is_owner || office_access.can_read()`).
     pub fn can_read_office(&self) -> bool {
         self.state.is_owner || self.state.office_access.can_read()
@@ -2134,6 +2851,84 @@ impl<T: CommandTransport> AppFacade<T> {
     fn send_query(&self, query: Query) -> Result<Uuid, FacadeError> {
         self.transport.as_ref().map(|t| t.send_query(query)).ok_or(FacadeError::Disconnected)
     }
+
+    fn spawn_media_upload_on_rt(
+        rt: &tokio::runtime::Handle,
+        target: crate::media_upload::UploadTarget,
+        job: PendingMediaUpload,
+    ) {
+        rt.spawn(async move {
+            let res = crate::media_upload::stream_file_to_clipflow(&target, &job.local_path).await;
+            if job.delete_local_after {
+                let _ = tokio::fs::remove_file(&job.local_path).await;
+            }
+            let _ = job.reply.send(res);
+        });
+    }
+
+    fn fail_pending_media_uploads(&mut self, reason: String) {
+        let rt = self.transport.as_ref().and_then(|t| t.runtime_handle());
+        for job in std::mem::take(&mut self.pending_media_uploads) {
+            if job.delete_local_after {
+                if let Some(ref handle) = rt {
+                    let p = job.local_path.clone();
+                    handle.spawn(async move {
+                        let _ = tokio::fs::remove_file(p).await;
+                    });
+                } else {
+                    let _ = std::fs::remove_file(&job.local_path);
+                }
+            }
+            let _ = job.reply.send(Err(reason.clone()));
+        }
+    }
+
+    /// Streams a local file to Clipflow on the client's Tokio runtime, obtaining an ephemeral
+    /// `MediaImport` upload grant over Noise IK on demand so tokens never touch `AppSnapshot` or binaries.
+    pub fn start_media_upload(
+        &mut self,
+        local_path: PathBuf,
+        delete_local_after: bool,
+    ) -> tokio::sync::oneshot::Receiver<Result<crate::media_upload::UploadedMedia, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let Some(rt) = self.transport.as_ref().and_then(|t| t.runtime_handle()) else {
+            if delete_local_after {
+                let _ = std::fs::remove_file(&local_path);
+            }
+            let _ = tx.send(Err("호스트에 연결되지 않았습니다".into()));
+            return rx;
+        };
+
+        let now = std::time::Instant::now();
+        if let Some(ref cached) = self.cached_upload_grant
+            && cached.expires_at > now + std::time::Duration::from_secs(60)
+        {
+            Self::spawn_media_upload_on_rt(
+                &rt,
+                cached.target.clone(),
+                PendingMediaUpload { local_path, delete_local_after, reply: tx },
+            );
+            return rx;
+        }
+
+        if let Some(env_target) = crate::media_upload::UploadTarget::from_runtime_env() {
+            Self::spawn_media_upload_on_rt(
+                &rt,
+                env_target,
+                PendingMediaUpload { local_path, delete_local_after, reply: tx },
+            );
+            return rx;
+        }
+
+        self.pending_media_uploads.push(PendingMediaUpload { local_path, delete_local_after, reply: tx });
+        if self.pending_upload_grant_query.is_none() {
+            match self.send_query(Query::MediaUploadGrant) {
+                Ok(qid) => self.pending_upload_grant_query = Some(qid),
+                Err(_) => self.fail_pending_media_uploads("호스트에 연결되지 않았습니다".into()),
+            }
+        }
+        rx
+    }
 }
 
 #[cfg(test)]
@@ -2145,6 +2940,7 @@ mod tests {
     struct MockTransport {
         commands: RefCell<Vec<(CommandId, Command)>>,
         queries: RefCell<Vec<(Uuid, Query)>>,
+        runtime: Option<tokio::runtime::Handle>,
     }
 
     impl CommandTransport for MockTransport {
@@ -2158,6 +2954,10 @@ mod tests {
             let id = Uuid::now_v7();
             self.queries.borrow_mut().push((id, query));
             id
+        }
+
+        fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+            self.runtime.clone()
         }
     }
 
@@ -2422,6 +3222,7 @@ mod tests {
             risk: Risk::Medium,
             action_hash: "hash-123".into(),
             expires_at: 0,
+            warning: None,
         };
         app.on_event(&host_ev(5, sid, Some(tid), EventBody::ApprovalRequested(req.clone())));
         app.on_event(&host_ev(
@@ -2488,6 +3289,7 @@ mod tests {
                     name: "iPhone".into(),
                     paired_at: 100,
                     office_access: OfficeAccessLevel::Off,
+                    local_cli_control: false,
                 }],
             },
             QueryResult::Skills {
@@ -4029,6 +4831,7 @@ mod tests {
             latest_seq: 0,
             is_owner: true,
             office_access: OfficeAccessLevel::Manage,
+            local_cli_control: false,
         }));
         assert!(app.snapshot().is_owner);
         assert!(app.overview().is_owner);
@@ -4064,6 +4867,9 @@ mod tests {
                 representative_skill: Some("naver-blog".into()),
                 cron_expr: "0 9 * * *".into(),
                 enabled: true,
+                avatar_key: None,
+                subtasks: vec![],
+                favorite: None,
             },
             AppIntent::DeleteOfficeSchedule { schedule_id: "sched-1".into() },
             AppIntent::RunOfficeScheduleNow { schedule_id: "sched-1".into() },
@@ -4083,6 +4889,7 @@ mod tests {
             latest_seq: 1,
             is_owner: false,
             office_access: OfficeAccessLevel::Off,
+            local_cli_control: false,
         }));
         assert!(!app.snapshot().is_owner);
         assert!(!app.overview().is_owner);
@@ -4128,6 +4935,7 @@ mod tests {
             latest_seq: 5,
             is_owner: false,
             office_access: OfficeAccessLevel::ReadOnly,
+            local_cli_control: false,
         }));
         assert!(!app.is_owner());
         assert_eq!(app.office_access(), OfficeAccessLevel::ReadOnly);
@@ -4161,6 +4969,9 @@ mod tests {
                 representative_skill: Some("naver-blog".into()),
                 cron_expr: "0 9 * * 1".into(),
                 enabled: true,
+                avatar_key: None,
+                subtasks: vec![],
+                favorite: None,
             }),
             Err(FacadeError::OwnerOnlyForbidden)
         );
@@ -4307,6 +5118,9 @@ mod tests {
                 representative_skill: Some("naver-blog".into()),
                 cron_expr: "0 9 * * 1".into(),
                 enabled: true,
+                avatar_key: None,
+                subtasks: vec![],
+                favorite: None,
             }),
             Ok(DispatchAck::CommandSent(_))
         ));
@@ -4329,6 +5143,7 @@ mod tests {
             latest_seq: 6,
             is_owner: true,
             office_access: OfficeAccessLevel::Off,
+            local_cli_control: false,
         }));
         assert!(app.is_owner());
         assert_eq!(app.office_access(), OfficeAccessLevel::Manage);
@@ -4520,6 +5335,7 @@ mod tests {
             latest_seq: 1,
             is_owner: true,
             office_access: OfficeAccessLevel::Manage,
+            local_cli_control: false,
         }));
 
         let (parent_id, wf1_id, wf2_id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
@@ -4681,5 +5497,477 @@ mod tests {
                 session_id: parent_id, text: "3번째 문단 톤을 좀 더 부드럽게 고쳐줘".into()
             }
         }));
+    }
+
+    #[test]
+    fn extract_employee_manual_from_items_summarizes_and_redacts_secrets() {
+        let items = vec![
+            Item::User("매일 아침 AI 뉴스 3건 요약해줘".into()),
+            Item::Assistant("1. 뉴스 요약입니다.\n2. 핵심 포인트입니다.".into()),
+            Item::User("제목은 굵게 쓰고 API_KEY=secret1234 는 빼줘".into()),
+            Item::Assistant("수정된 톤의 최종 요약본입니다.".into()),
+        ];
+
+        let (name, manual) = extract_employee_manual_from_items(Some("AI 뉴스 브리퍼"), &items);
+        assert_eq!(name, "AI 뉴스 브리퍼");
+        assert!(manual.contains("[직원 역할 및 핵심 지침]\n매일 아침 AI 뉴스 3건 요약해줘"));
+        assert!(manual.contains("[대화 중 반영된 수정·선호 사항]"));
+        assert!(manual.contains("[보안상 제외된 민감 정보]"));
+        assert!(!manual.contains("secret1234"));
+        assert!(manual.contains("[기대 출력 형식·톤 참고]\n수정된 톤의 최종 요약본입니다."));
+
+        // Falls back to first user prompt when session title is None.
+        let (fallback_name, _) = extract_employee_manual_from_items(None, &items);
+        assert_eq!(fallback_name, "매일 아침 AI 뉴스 3건 요약해줘");
+    }
+
+    #[test]
+    fn hire_employee_from_chat_and_set_employee_favorite_roundtrip() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+        app.on_event(&ClientEvent::Host(HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 1,
+            is_owner: true,
+            office_access: OfficeAccessLevel::Manage,
+            local_cli_control: false,
+        }));
+
+        // Validation errors.
+        assert!(matches!(
+            app.dispatch(AppIntent::HireEmployeeFromChat {
+                room_id: "   ".into(),
+                room_name: "마케팅".into(),
+                employee_name: "블로그 작가".into(),
+                manual_prompt: "글 작성".into(),
+                cron_expr: String::new(),
+                run_on_schedule: false,
+                favorite: true,
+                avatar_key: Some("emp-writer".into()),
+                subtasks: vec![],
+            }),
+            Err(FacadeError::InvalidInput(_))
+        ));
+        assert_eq!(
+            app.dispatch(AppIntent::HireEmployeeFromChat {
+                room_id: "marketing-room".into(),
+                room_name: "마케팅".into(),
+                employee_name: "키유출".into(),
+                manual_prompt: "내 키는 sk-ant-api03-123456".into(),
+                cron_expr: String::new(),
+                run_on_schedule: false,
+                favorite: true,
+                avatar_key: Some("emp-writer".into()),
+                subtasks: vec![],
+            }),
+            Err(FacadeError::SecretInFavoriteForbidden)
+        );
+
+        // Hire on-demand employee with subtasks + avatar + favorite = true (kept distinct from PromptFavorite).
+        let subtask = EmployeeSubtaskWire {
+            id: "step-1".into(),
+            title: "뉴스 수집".into(),
+            prompt: "AI 뉴스 3건을 모은다".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            app.dispatch(AppIntent::HireEmployeeFromChat {
+                room_id: "marketing-room".into(),
+                room_name: "마케팅".into(),
+                employee_name: "뉴스 브리퍼".into(),
+                manual_prompt: "AI 뉴스 3건 요약".into(),
+                cron_expr: String::new(),
+                run_on_schedule: false,
+                favorite: true,
+                avatar_key: Some("emp-analyst".into()),
+                subtasks: vec![subtask.clone()],
+            }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+
+        let cmds = app.transport.as_ref().unwrap().commands.borrow();
+        assert_eq!(
+            cmds.last().unwrap().1,
+            Command::SaveOfficeSchedule {
+                schedule_id: None,
+                room_id: "marketing-room".into(),
+                name: "뉴스 브리퍼".into(),
+                prompt: "AI 뉴스 3건 요약".into(),
+                representative_skill: None,
+                cron_expr: "0 9 * * *".into(),
+                enabled: false,
+                avatar_key: Some("emp-analyst".into()),
+                subtasks: vec![subtask],
+                favorite: Some(true),
+            }
+        );
+        drop(cmds);
+
+        assert!(
+            !app.prompt_favorites().iter().any(|f| f.label.contains("뉴스 브리퍼")),
+            "employees must stay separate from PromptFavorite templates (`ORCH-18`)"
+        );
+    }
+
+    #[test]
+    fn employee_draft_and_session_alert_badges_respect_replay_and_user_ack() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        app.on_event(&ClientEvent::Connected);
+        app.on_event(&ClientEvent::Host(HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 10,
+            is_owner: true,
+            office_access: OfficeAccessLevel::Manage,
+            local_cli_control: false,
+        }));
+
+        let s1 = Uuid::now_v7();
+        let s2 = Uuid::now_v7();
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            seq: 5,
+            id: Uuid::now_v7(),
+            at: 1000,
+            session_id: s1,
+            task_id: None,
+            body: EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: PathBuf::from("/tmp/w1"),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: None,
+            },
+        })));
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            seq: 6,
+            id: Uuid::now_v7(),
+            at: 1001,
+            session_id: s2,
+            task_id: None,
+            body: EventBody::SessionCreated {
+                agent: AgentKind::Claude,
+                model: None,
+                workspace: PathBuf::from("/tmp/w2"),
+                parent_session_id: None,
+                hidden_from_sidebar: false,
+                office_room_id: Some("marketing-room".into()),
+            },
+        })));
+
+        // Replayed SessionAlert (seq <= latest_seq=10) MUST NOT emit OS notifications.
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            seq: 9,
+            id: Uuid::now_v7(),
+            at: 1002,
+            session_id: s1,
+            task_id: None,
+            body: EventBody::SessionAlert {
+                kind: SessionAlertKind::Completed,
+                title: "과거 알림".into(),
+                message: "리플레이".into(),
+                employee_id: None,
+                room_id: None,
+            },
+        })));
+        assert!(app.take_pending_os_notifications().is_empty(), "replay must not trigger OS notifications");
+        assert!(app.snapshot().alert_banners.is_empty());
+
+        // Select s1 so s2 is a background session.
+        assert_eq!(app.dispatch(AppIntent::SelectSession(s1)), Ok(DispatchAck::LocalStateChanged));
+
+        // Live NeedsInput alert on s2 (seq=11 > latest_seq=10) sets banner, badge, and OS notification.
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            seq: 11,
+            id: Uuid::now_v7(),
+            at: 1003,
+            session_id: s2,
+            task_id: None,
+            body: EventBody::SessionAlert {
+                kind: SessionAlertKind::NeedsInput,
+                title: "작가 질문".into(),
+                message: "어조를 선택해주세요".into(),
+                employee_id: Some("emp-1".into()),
+                room_id: Some("marketing-room".into()),
+            },
+        })));
+        assert_eq!(app.take_pending_os_notifications().len(), 1);
+        let snap1 = app.snapshot();
+        assert_eq!(snap1.alert_banners.len(), 1);
+        assert_eq!(
+            snap1.sessions.iter().find(|s| s.id == s2).unwrap().notification,
+            Some(SessionNotificationBadge::NeedsInput)
+        );
+
+        // Sending user reply in s2 clears NeedsInput badge and alert banner.
+        assert_eq!(app.dispatch(AppIntent::SelectSession(s2)), Ok(DispatchAck::LocalStateChanged));
+        assert!(matches!(
+            app.dispatch(AppIntent::SendMessage { text: "친근한 톤".into() }),
+            Ok(DispatchAck::CommandSent(_))
+        ));
+        assert_eq!(app.snapshot().sessions.iter().find(|s| s.id == s2).unwrap().notification, None);
+        assert!(app.snapshot().alert_banners.is_empty());
+
+        // Live Completed alert while viewing s1 sets CompletedUnread badge on s2 and clears when s2 is opened.
+        assert_eq!(app.dispatch(AppIntent::SelectSession(s1)), Ok(DispatchAck::LocalStateChanged));
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            seq: 12,
+            id: Uuid::now_v7(),
+            at: 1004,
+            session_id: s2,
+            task_id: None,
+            body: EventBody::SessionAlert {
+                kind: SessionAlertKind::Completed,
+                title: "작가 완료".into(),
+                message: "저장 완료".into(),
+                employee_id: Some("emp-1".into()),
+                room_id: Some("marketing-room".into()),
+            },
+        })));
+        assert_eq!(app.take_pending_os_notifications().len(), 1);
+        assert_eq!(
+            app.snapshot().sessions.iter().find(|s| s.id == s2).unwrap().notification,
+            Some(SessionNotificationBadge::CompletedUnread)
+        );
+        assert_eq!(app.dispatch(AppIntent::SelectSession(s2)), Ok(DispatchAck::LocalStateChanged));
+        assert_eq!(app.snapshot().sessions.iter().find(|s| s.id == s2).unwrap().notification, None);
+        assert!(app.snapshot().alert_banners.is_empty());
+
+        // Live ApprovalRequested + ApprovalResolved on regular chat session `s1` (currently viewing `s2`).
+        let aid = ApprovalId::now_v7();
+        let tid = TaskId::now_v7();
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            seq: 13,
+            id: Uuid::now_v7(),
+            at: 1005,
+            session_id: s1,
+            task_id: Some(tid),
+            body: EventBody::ApprovalRequested(ApprovalRequest {
+                approval_id: aid,
+                task_id: tid,
+                tool: "bash".into(),
+                input: serde_json::json!({ "command": "ls" }),
+                risk: Risk::Medium,
+                action_hash: "hash-approval".into(),
+                expires_at: 9_999_999,
+                warning: None,
+            }),
+        })));
+        let os_approval = app.take_pending_os_notifications();
+        assert_eq!(os_approval.len(), 1);
+        assert!(os_approval[0].title.contains("승인 요청"));
+        assert!(os_approval[0].body.contains("bash"));
+        assert_eq!(app.snapshot().alert_banners.last().map(|b| b.kind), Some(SessionAlertKind::NeedsApproval));
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            seq: 14,
+            id: Uuid::now_v7(),
+            at: 1006,
+            session_id: s1,
+            task_id: Some(tid),
+            body: EventBody::ApprovalResolved { approval_id: aid, resolution: Resolution::Approved },
+        })));
+        assert!(app.snapshot().alert_banners.is_empty());
+
+        // Live TaskStateChanged::Completed while viewing s2 emits OS notification and CompletedUnread badge on s1.
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            seq: 15,
+            id: Uuid::now_v7(),
+            at: 1007,
+            session_id: s1,
+            task_id: Some(tid),
+            body: EventBody::TaskStateChanged { state: TaskState::Completed },
+        })));
+        let os_done = app.take_pending_os_notifications();
+        assert_eq!(os_done.len(), 1);
+        assert!(os_done[0].title.contains("작업 완료"));
+        assert_eq!(
+            app.snapshot().sessions.iter().find(|s| s.id == s1).unwrap().notification,
+            Some(SessionNotificationBadge::CompletedUnread)
+        );
+
+        // Office employee sessions (`office_room_id.is_some()`, like `s2`) use SessionAlert instead of duplicating TaskStateChanged.
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            seq: 16,
+            id: Uuid::now_v7(),
+            at: 1008,
+            session_id: s2,
+            task_id: Some(TaskId::now_v7()),
+            body: EventBody::TaskStateChanged { state: TaskState::Completed },
+        })));
+        assert!(app.take_pending_os_notifications().is_empty());
+
+        // Disabling notifications suppresses OS notifications while preserving in-app banners.
+        let mut prefs = app.user_preferences().clone();
+        prefs.notifications_enabled = false;
+        assert_eq!(app.dispatch(AppIntent::UpdateUserPreferences(prefs)), Ok(DispatchAck::LocalStateChanged));
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            seq: 17,
+            id: Uuid::now_v7(),
+            at: 1009,
+            session_id: s1,
+            task_id: Some(tid),
+            body: EventBody::TaskStateChanged { state: TaskState::Failed { reason: "timeout".into() } },
+        })));
+        assert!(app.take_pending_os_notifications().is_empty());
+        assert_eq!(app.snapshot().alert_banners.last().map(|b| b.kind), Some(SessionAlertKind::Failed));
+        let mut prefs = app.user_preferences().clone();
+        prefs.notifications_enabled = true;
+        assert_eq!(app.dispatch(AppIntent::UpdateUserPreferences(prefs)), Ok(DispatchAck::LocalStateChanged));
+        assert_eq!(app.dispatch(AppIntent::SelectSession(s1)), Ok(DispatchAck::LocalStateChanged));
+
+        // RequestEmployeeDraftFromChat tracks loading -> QueryResult::EmployeeDraft -> ClearEmployeeDraft.
+        assert!(matches!(
+            app.dispatch(AppIntent::RequestEmployeeDraftFromChat { session_id: s1 }),
+            Ok(DispatchAck::QuerySent(_))
+        ));
+        let qid = app.transport.as_ref().unwrap().queries.borrow().last().unwrap().0;
+        assert!(app.snapshot().employee_draft.as_ref().unwrap().loading);
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: qid,
+            result: QueryResult::EmployeeDraft {
+                suggested_name: "브리퍼".into(),
+                summary_prompt: "요약".into(),
+                subtasks: vec![EmployeeSubtaskWire {
+                    id: "step-1".into(),
+                    title: "자료 정리".into(),
+                    prompt: "정리".into(),
+                    ..Default::default()
+                }],
+                used_ai: true,
+            },
+        }));
+        let draft = app.snapshot().employee_draft.unwrap();
+        assert!(!draft.loading);
+        assert_eq!(draft.suggested_name, "브리퍼");
+        assert_eq!(app.dispatch(AppIntent::ClearEmployeeDraft), Ok(DispatchAck::LocalStateChanged));
+        assert!(app.snapshot().employee_draft.is_none());
+    }
+
+    #[test]
+    fn local_cli_control_and_local_workspaces_gating_roundtrip() {
+        let mut app = AppFacade::new(Some(MockTransport::default()));
+        // State.local_cli_control defaults fail-closed to false before Welcome.
+        assert!(!app.snapshot().local_cli_control);
+        assert!(!app.overview().local_cli_control);
+
+        // Paired guest with local_cli_control=false cannot load workspaces or mutate device permissions.
+        app.on_event(&ClientEvent::Connected);
+        app.on_event(&ClientEvent::Host(HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 1,
+            is_owner: false,
+            office_access: OfficeAccessLevel::Off,
+            local_cli_control: false,
+        }));
+        assert!(!app.local_cli_control());
+        assert_eq!(app.dispatch(AppIntent::LoadLocalWorkspaces), Ok(DispatchAck::NoOp));
+        assert_eq!(
+            app.dispatch(AppIntent::SetDeviceLocalCliControl { id: "dev-1".into(), enabled: true }),
+            Err(FacadeError::OwnerOnlyForbidden)
+        );
+
+        // Live event enables local CLI control -> triggers ListLocalWorkspaces query.
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            seq: 0,
+            id: Uuid::now_v7(),
+            at: 2000,
+            session_id: Uuid::nil(),
+            task_id: None,
+            body: EventBody::DeviceLocalCliControlChanged { device_id: "dev-1".into(), enabled: true },
+        })));
+        assert!(app.local_cli_control());
+        assert!(
+            app.transport.as_ref().unwrap().queries.borrow().iter().any(|(_, q)| *q == Query::ListLocalWorkspaces),
+            "enabling local_cli_control must trigger ListLocalWorkspaces"
+        );
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: Uuid::nil(),
+            result: QueryResult::LocalWorkspaces {
+                recent: vec![LocalWorkspaceEntry {
+                    label: "my-app".into(),
+                    path: "/Users/owner/Desktop/my-app".into(),
+                    kind: "recent".into(),
+                }],
+                presets: vec![LocalWorkspaceEntry {
+                    label: "바탕화면".into(),
+                    path: "/Users/owner/Desktop".into(),
+                    kind: "preset".into(),
+                }],
+                home_dir: "/Users/owner".into(),
+            },
+        }));
+        assert_eq!(app.snapshot().local_workspaces.as_ref().unwrap().presets.len(), 1);
+
+        // Live revoke clears local_workspaces cache and turns off local_cli_control.
+        app.on_event(&ClientEvent::Host(HostMsg::Event(Event {
+            seq: 0,
+            id: Uuid::now_v7(),
+            at: 2001,
+            session_id: Uuid::nil(),
+            task_id: None,
+            body: EventBody::DeviceLocalCliControlChanged { device_id: "dev-1".into(), enabled: false },
+        })));
+        assert!(!app.local_cli_control());
+        assert!(app.snapshot().local_workspaces.is_none());
+
+        // Owner can dispatch SetDeviceLocalCliControl with trimmed ID validation.
+        app.on_event(&ClientEvent::Host(HostMsg::Welcome {
+            protocol: 1,
+            latest_seq: 2,
+            is_owner: true,
+            office_access: OfficeAccessLevel::Manage,
+            local_cli_control: false,
+        }));
+        assert!(app.local_cli_control());
+        assert!(matches!(
+            app.dispatch(AppIntent::SetDeviceLocalCliControl { id: "   ".into(), enabled: true }),
+            Err(FacadeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            app.dispatch(AppIntent::SetDeviceLocalCliControl { id: "  dev-iphone  ".into(), enabled: true }),
+            Ok(DispatchAck::QuerySent(_))
+        ));
+        assert_eq!(
+            app.transport.as_ref().unwrap().queries.borrow().last().map(|(_, q)| q.clone()),
+            Some(Query::SetDeviceLocalCliControl { id: "dev-iphone".into(), enabled: true })
+        );
+    }
+
+    #[tokio::test]
+    async fn media_upload_requests_grant_caches_target_and_keeps_token_out_of_snapshot() {
+        let transport = MockTransport { runtime: Some(tokio::runtime::Handle::current()), ..Default::default() };
+        let mut app = AppFacade::new(Some(transport));
+        app.on_event(&ClientEvent::Connected);
+
+        let rx = app.start_media_upload(PathBuf::from("/tmp/definitely_missing_test_file_for_grant.mp4"), false);
+        let qid = app
+            .transport
+            .as_ref()
+            .unwrap()
+            .queries
+            .borrow()
+            .iter()
+            .find_map(|(id, q)| matches!(q, Query::MediaUploadGrant).then_some(*id))
+            .expect("must dispatch Query::MediaUploadGrant");
+
+        // Grant arrives -> cached inside AppFacade (never exposed in AppSnapshot).
+        app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
+            query_id: qid,
+            result: QueryResult::MediaUploadGrant {
+                upload_url: "http://127.0.0.1:4100/api/uploads/stream".into(),
+                bearer_token: "cf_upl_secret_ephemeral".into(),
+                expires_in_secs: 900,
+            },
+        }));
+
+        let snap_debug = format!("{:?}", app.snapshot());
+        assert!(!snap_debug.contains("cf_upl_secret_ephemeral"));
+        let res = rx.await.unwrap();
+        assert!(res.is_err()); // missing local file fails cleanly on tokio runtime without panicking
+
+        // Subsequent upload uses the cached grant without re-querying MediaUploadGrant.
+        let prev_count = app.transport.as_ref().unwrap().queries.borrow().len();
+        let rx2 = app.start_media_upload(PathBuf::from("/tmp/definitely_missing_test_file_for_grant2.mp4"), false);
+        assert_eq!(app.transport.as_ref().unwrap().queries.borrow().len(), prev_count);
+        assert!(rx2.await.unwrap().is_err());
     }
 }

@@ -67,6 +67,7 @@ async fn reconnect_replays_only_missed_events() {
             latest_seq: 0,
             is_owner: true,
             office_access: pao_protocol::OfficeAccessLevel::Manage,
+            local_cli_control: true,
         }
     );
 
@@ -821,4 +822,202 @@ async fn browser_live_view_streams_only_while_watching_and_is_never_stored() {
     let (_, welcome) = connect(&url, "owner", PROTOCOL_VERSION, Some(u64::MAX)).await;
     let HostMsg::Welcome { latest_seq, .. } = welcome else { panic!("{welcome:?}") };
     assert_eq!(latest_seq, seq_before, "frames must not be written to the event log");
+}
+
+#[tokio::test]
+async fn orch19_ux13_local_cli_control_opt_in_subfolder_creation_and_immediate_revoke() {
+    let dir = std::env::temp_dir().join(format!("pao-orch19-ws-{}", Uuid::now_v7()));
+    let data_dir = dir.join("data");
+    let local_root = dir.join("local-projects");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&local_root).unwrap();
+    let canon_dir = dir.canonicalize().unwrap();
+    let canon_data = canon_dir.join("data");
+    let canon_local = canon_dir.join("local-projects");
+
+    let cfg = Config { approval_ttl_ms: 60_000, ..Config::new(canon_data.clone()) };
+    let engine = common::spawn_with_skills(cfg, pao_store::Store::open_in_memory().unwrap()).unwrap();
+
+    let code = pao_host::devices::new_pairing_code(&canon_data).unwrap();
+    let kp = pao_e2e::generate();
+    let dev = pao_host::devices::authorize(
+        &canon_data,
+        &kp.public,
+        &pao_e2e::DeviceHello { pair_code: Some(code), device_name: "Owner iPhone".into() },
+    )
+    .unwrap();
+    assert!(!dev.local_cli_control);
+
+    let sessions: pao_host::server::DeviceSessions = Default::default();
+    let dev_tok = "tok-iphone-1".to_string();
+    sessions
+        .write()
+        .unwrap()
+        .insert(dev_tok.clone(), pao_host::server::DeviceIdentity { id: dev.id.clone(), name: dev.name.clone() });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let gw = pao_host::server::Gateway::local(engine, "owner-secret".into(), canon_data.clone());
+    tokio::spawn(pao_host::server::serve_with_sessions(listener, gw, sessions.clone()));
+
+    let (mut owner, owner_welcome) = connect(&url, "owner-secret", PROTOCOL_VERSION, None).await;
+    assert!(matches!(owner_welcome, HostMsg::Welcome { is_owner: true, local_cli_control: true, .. }));
+
+    // 1. Default Fail-Closed: paired device starts with local_cli_control=false, cannot list or open Mac local folders.
+    let (mut phone, phone_welcome) = connect(&url, &dev_tok, PROTOCOL_VERSION, None).await;
+    assert!(matches!(phone_welcome, HostMsg::Welcome { is_owner: false, local_cli_control: false, .. }));
+
+    send(&mut phone, &ClientMsg::Query { query_id: Uuid::now_v7(), query: Query::ListLocalWorkspaces }).await;
+    let res = recv(&mut phone).await;
+    assert!(matches!(res, HostMsg::QueryResult { result: QueryResult::Error { .. }, .. }));
+
+    send(
+        &mut phone,
+        &ClientMsg::Command {
+            cmd_id: Uuid::now_v7(),
+            cmd: Command::CreateSession { agent: AgentKind::Mock, model: None, workspace: canon_local.join("new-app") },
+        },
+    )
+    .await;
+    let outcome = recv(&mut phone).await;
+    assert!(matches!(
+        outcome,
+        HostMsg::CommandResult { outcome: Outcome::Err { code: ErrorCode::Unauthorized, .. }, .. }
+    ));
+    assert!(!canon_local.join("new-app").exists());
+
+    // Device cannot grant itself local_cli_control.
+    send(
+        &mut phone,
+        &ClientMsg::Query {
+            query_id: Uuid::now_v7(),
+            query: Query::SetDeviceLocalCliControl { id: dev.id.clone(), enabled: true },
+        },
+    )
+    .await;
+    let deny_self = recv(&mut phone).await;
+    assert!(matches!(deny_self, HostMsg::QueryResult { result: QueryResult::Error { .. }, .. }));
+
+    // 2. Owner opts in device -> phone gets live event, can ListLocalWorkspaces, and auto-creates safe subfolder.
+    send(
+        &mut owner,
+        &ClientMsg::Query {
+            query_id: Uuid::now_v7(),
+            query: Query::SetDeviceLocalCliControl { id: dev.id.clone(), enabled: true },
+        },
+    )
+    .await;
+    let mut enabled_ok = false;
+    for _ in 0..4 {
+        match recv(&mut owner).await {
+            HostMsg::QueryResult { result: QueryResult::Done, .. } => {
+                enabled_ok = true;
+                break;
+            }
+            HostMsg::Event(Event {
+                body: EventBody::DeviceLocalCliControlChanged { device_id, enabled: true },
+                ..
+            }) if device_id == dev.id => {}
+            other => panic!("unexpected owner msg: {other:?}"),
+        }
+    }
+    assert!(enabled_ok);
+
+    // Phone receives live DeviceLocalCliControlChanged(true).
+    match recv(&mut phone).await {
+        HostMsg::Event(Event {
+            body: EventBody::DeviceLocalCliControlChanged { device_id, enabled: true }, ..
+        }) => {
+            assert_eq!(device_id, dev.id);
+        }
+        other => panic!("expected live enable event on phone, got {other:?}"),
+    }
+
+    send(&mut phone, &ClientMsg::Query { query_id: Uuid::now_v7(), query: Query::ListLocalWorkspaces }).await;
+    assert!(matches!(recv(&mut phone).await, HostMsg::QueryResult { result: QueryResult::LocalWorkspaces { .. }, .. }));
+
+    // Forbidden paths (e.g. ~/.pao, ~ home root, ..) stay blocked even when opted in.
+    for bad_ws in [canon_data.clone(), PathBuf::from("~"), canon_local.join("../data")] {
+        send(
+            &mut phone,
+            &ClientMsg::Command {
+                cmd_id: Uuid::now_v7(),
+                cmd: Command::CreateSession { agent: AgentKind::Mock, model: None, workspace: bad_ws },
+            },
+        )
+        .await;
+        assert!(matches!(
+            recv(&mut phone).await,
+            HostMsg::CommandResult { outcome: Outcome::Err { code: ErrorCode::Unauthorized, .. }, .. }
+        ));
+    }
+
+    // Valid new project subfolder auto-creates directory and starts session cleanly.
+    let new_proj = canon_local.join("brand-new-app");
+    send(
+        &mut phone,
+        &ClientMsg::Command {
+            cmd_id: Uuid::now_v7(),
+            cmd: Command::CreateSession { agent: AgentKind::Mock, model: None, workspace: new_proj.clone() },
+        },
+    )
+    .await;
+    let mut created_sid = None;
+    for _ in 0..4 {
+        match recv(&mut phone).await {
+            HostMsg::CommandResult { outcome: Outcome::Ok { session_id: Some(sid), .. }, .. } => {
+                created_sid = Some(sid);
+                break;
+            }
+            HostMsg::Event(_) => {}
+            other => panic!("unexpected phone create msg: {other:?}"),
+        }
+    }
+    assert!(created_sid.is_some());
+    assert!(new_proj.is_dir(), "new project subfolder should be auto-created");
+
+    // 3. Owner revokes local_cli_control -> active connection is kicked and token purged immediately.
+    send(
+        &mut owner,
+        &ClientMsg::Query {
+            query_id: Uuid::now_v7(),
+            query: Query::SetDeviceLocalCliControl { id: dev.id.clone(), enabled: false },
+        },
+    )
+    .await;
+    let mut disabled_ok = false;
+    for _ in 0..4 {
+        if matches!(recv(&mut owner).await, HostMsg::QueryResult { result: QueryResult::Done, .. }) {
+            disabled_ok = true;
+            break;
+        }
+    }
+    assert!(disabled_ok);
+
+    // Phone receives unauthorized kick or socket close.
+    let mut kicked = false;
+    for _ in 0..4 {
+        match tokio::time::timeout(Duration::from_secs(3), phone.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Ok(HostMsg::Error { code: ErrorCode::Unauthorized, .. }) =
+                    serde_json::from_str::<HostMsg>(txt.as_str())
+                {
+                    kicked = true;
+                    break;
+                }
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
+                kicked = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    assert!(kicked, "active device socket must be immediately terminated on permission revocation");
+    assert!(
+        !sessions.read().unwrap().contains_key(&dev_tok),
+        "ephemeral device session token must be purged on revocation"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
