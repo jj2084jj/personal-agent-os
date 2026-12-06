@@ -681,8 +681,11 @@ fn unsupported_quota(summary: &str, note: &str) -> ProviderQuotaStatusWire {
     }
 }
 
-fn direct_api_env_var(provider: ProviderKind) -> Option<&'static str> {
-    match provider {
+fn direct_api_env_var(profile: &ConnectionProfile) -> Option<&'static str> {
+    if profile.id == "raon-direct" {
+        return Some("RAON_API_KEY");
+    }
+    match profile.provider {
         ProviderKind::Anthropic => Some("ANTHROPIC_API_KEY"),
         ProviderKind::OpenAI => Some("OPENAI_API_KEY"),
         ProviderKind::Google => Some("GOOGLE_API_KEY"),
@@ -800,7 +803,7 @@ pub async fn probe_provider(profile: &ConnectionProfile, include_live_quota: boo
             }
         }
         RuntimeKind::DirectApi => {
-            let Some(env_name) = direct_api_env_var(profile.provider) else {
+            let Some(env_name) = direct_api_env_var(profile) else {
                 return ProviderProbeResult {
                     connected: false,
                     reason: Some("API 키 환경변수 미정의".into()),

@@ -1,6 +1,8 @@
 //! WebSocket gateway: auth + version handshake, backlog replay, live stream, commands.
 
-use crate::engine::{EngineHandle, OwnershipScope, is_forbidden_host_data_path, resolve_device_workspace};
+use crate::engine::{
+    EngineHandle, OwnershipScope, is_forbidden_host_data_path, resolve_device_workspace, resolve_local_cli_workspace,
+};
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
@@ -75,9 +77,22 @@ fn device_office_access(data_dir: &std::path::Path, role: &Role) -> OfficeAccess
     }
 }
 
+fn device_local_cli_control(data_dir: &std::path::Path, role: &Role) -> bool {
+    match role {
+        Role::Owner => true,
+        Role::Device(Some(identity)) => crate::devices::local_cli_control(data_dir, &identity.id),
+        Role::Device(None) => false,
+    }
+}
+
+fn kick_device_tokens(sessions: &DeviceSessions, device_id: &str) {
+    sessions.write().unwrap_or_else(|e| e.into_inner()).retain(|_, ident| ident.id != device_id);
+}
+
 struct Ctx {
     gateway: Gateway,
     device_sessions: DeviceSessions,
+    kicked_devices: tokio::sync::broadcast::Sender<String>,
     quota_cache: std::sync::Mutex<HashMap<String, ProviderQuotaStatusWire>>,
 }
 
@@ -90,9 +105,11 @@ pub async fn serve_with_sessions(
     gateway: Gateway,
     device_sessions: DeviceSessions,
 ) -> std::io::Result<()> {
+    let (kicked_devices, _) = tokio::sync::broadcast::channel(64);
     let app = Router::new().route("/ws", get(upgrade)).with_state(Arc::new(Ctx {
         gateway,
         device_sessions,
+        kicked_devices,
         quota_cache: std::sync::Mutex::new(HashMap::new()),
     }));
     axum::serve(listener, app).await
@@ -157,6 +174,7 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
         .await;
     }
     let scope = role.scope();
+    let mut kicked = ctx.kicked_devices.subscribe();
     let Some(mut sub) = ctx.gateway.engine.subscribe(resume_from.unwrap_or(0)).await else { return };
     if !send(
         &mut socket,
@@ -165,6 +183,7 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
             latest_seq: sub.latest_seq,
             is_owner: matches!(role, Role::Owner),
             office_access: device_office_access(&ctx.gateway.data_dir, &role),
+            local_cli_control: device_local_cli_control(&ctx.gateway.data_dir, &role),
         },
     )
     .await
@@ -195,8 +214,10 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
                 Ok(m) => {
                     let visible = match &m {
                         HostMsg::Event(ev) => match &ev.body {
-                            EventBody::DeviceOfficeAccessChanged { device_id, .. } => {
-                                matches!(&role, Role::Device(Some(identity)) if identity.id == *device_id)
+                            EventBody::DeviceOfficeAccessChanged { device_id, .. }
+                            | EventBody::DeviceLocalCliControlChanged { device_id, .. } => {
+                                matches!(&role, Role::Owner)
+                                    || matches!(&role, Role::Device(Some(identity)) if identity.id == *device_id)
                             }
                             EventBody::OfficeStateUpdated { .. } => {
                                 device_office_access(&ctx.gateway.data_dir, &role).can_read()
@@ -211,6 +232,14 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
                 // Too slow: drop the connection; the client reconnects with resume_from.
                 Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => return,
             },
+            revoked = kicked.recv() => {
+                if let Ok(revoked_id) = revoked
+                    && matches!(&role, Role::Device(Some(identity)) if identity.id == revoked_id)
+                {
+                    fail(socket, ErrorCode::Unauthorized, "device access revoked").await;
+                    return;
+                }
+            }
             incoming = socket.recv() => {
                 let Some(Ok(m)) = incoming else { return };
                 last_seen = Instant::now();
@@ -289,9 +318,19 @@ async fn dispatch_command(
         }
         (OwnershipScope::Device { device_id, .. }, Command::CreateSession { agent, model, workspace }) => {
             let strict = role.has_paired_identity();
-            let ws = match resolve_device_workspace(&gateway.data_dir, device_id, &workspace, strict) {
-                Ok(ws) => ws,
-                Err(e) => return e,
+            let ws = if device_local_cli_control(&gateway.data_dir, role)
+                && !workspace.as_os_str().is_empty()
+                && workspace != std::path::Path::new(".")
+            {
+                match resolve_local_cli_workspace(&gateway.data_dir, &workspace) {
+                    Ok(ws) => ws,
+                    Err(e) => return e,
+                }
+            } else {
+                match resolve_device_workspace(&gateway.data_dir, device_id, &workspace, strict) {
+                    Ok(ws) => ws,
+                    Err(e) => return e,
+                }
             };
             Command::CreateSession { agent, model, workspace: ws }
         }
@@ -303,9 +342,19 @@ async fn dispatch_command(
                 };
             }
             let strict = role.has_paired_identity();
-            let ws = match resolve_device_workspace(&gateway.data_dir, device_id, &workflow.workspace, strict) {
-                Ok(ws) => ws,
-                Err(e) => return e,
+            let ws = if device_local_cli_control(&gateway.data_dir, role)
+                && !workflow.workspace.as_os_str().is_empty()
+                && workflow.workspace != std::path::Path::new(".")
+            {
+                match resolve_local_cli_workspace(&gateway.data_dir, &workflow.workspace) {
+                    Ok(ws) => ws,
+                    Err(e) => return e,
+                }
+            } else {
+                match resolve_device_workspace(&gateway.data_dir, device_id, &workflow.workspace, strict) {
+                    Ok(ws) => ws,
+                    Err(e) => return e,
+                }
             };
             workflow.workspace = ws;
             Command::RunWorkflow { workflow }
@@ -334,6 +383,7 @@ async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScope, query: Q
                         name: d.name,
                         paired_at: d.paired_at,
                         office_access: d.office_access,
+                        local_cli_control: d.local_cli_control,
                     })
                     .collect(),
             },
@@ -352,6 +402,29 @@ async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScope, query: Q
                             access,
                         })
                         .await;
+                    QueryResult::Done
+                }
+                Err(e) => err(e),
+            }
+        }
+        Query::SetDeviceLocalCliControl { .. } if *role != Role::Owner => {
+            err("only the Mac owner can update device local CLI control permissions".into())
+        }
+        Query::SetDeviceLocalCliControl { id, enabled } => {
+            let target_id = id.trim();
+            match crate::devices::set_local_cli_control(&ctx.data_dir, target_id, enabled) {
+                Ok(_) => {
+                    ctx.engine
+                        .broadcast_live_event(EventBody::DeviceLocalCliControlChanged {
+                            device_id: target_id.to_string(),
+                            enabled,
+                        })
+                        .await;
+                    if !enabled {
+                        let _ = ctx.engine.terminate_device_sessions(target_id, true).await;
+                        kick_device_tokens(&state.device_sessions, target_id);
+                        let _ = state.kicked_devices.send(target_id.to_string());
+                    }
                     QueryResult::Done
                 }
                 Err(e) => err(e),
@@ -413,7 +486,13 @@ async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScope, query: Q
             }
         }
         Query::RevokeDevice { id } => match crate::devices::revoke(&ctx.data_dir, &id) {
-            Ok(true) => QueryResult::Done,
+            Ok(true) => {
+                let target_id = id.trim();
+                let _ = ctx.engine.terminate_device_sessions(target_id, false).await;
+                kick_device_tokens(&state.device_sessions, target_id);
+                let _ = state.kicked_devices.send(target_id.to_string());
+                QueryResult::Done
+            }
             Ok(false) => err("no such device".into()),
             Err(e) => err(e),
         },
@@ -574,6 +653,25 @@ async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScope, query: Q
                 }
             }
         }
+        Query::CompressSessionForEmployee { session_id } => {
+            if !device_office_access(&ctx.data_dir, role).can_manage() {
+                err("AI Office manage permission required".into())
+            } else {
+                match ctx.engine.compress_session_for_employee(session_id, scope.clone()).await {
+                    Ok(res) => res,
+                    Err(e) => err(e),
+                }
+            }
+        }
+        Query::ListLocalWorkspaces => {
+            if !device_local_cli_control(&ctx.data_dir, role) {
+                err("local CLI control permission required".into())
+            } else {
+                let (recent, presets, home_dir) = ctx.engine.list_local_workspaces().await;
+                QueryResult::LocalWorkspaces { recent, presets, home_dir }
+            }
+        }
+        Query::MediaUploadGrant => request_media_upload_grant(ctx).await,
     }
 }
 
@@ -585,8 +683,31 @@ async fn query_providers(state: &Ctx, scope: &OwnershipScope, include_live_quota
     let mut probes = tokio::task::JoinSet::new();
     for profile in &profiles {
         let p = profile.clone();
+        let data_dir = ctx.data_dir.clone();
         probes.spawn(async move {
-            let res = pao_agents::probe::probe_provider(&p, include_live_quota).await;
+            let mut res = pao_agents::probe::probe_provider(&p, include_live_quota).await;
+            if p.runtime == pao_agents::RuntimeKind::DirectApi
+                && !res.connected
+                && data_dir.join("vault.enc").exists()
+                && let Some(cred_ref) = p.credential_ref.as_deref()
+            {
+                let account = cred_ref.strip_prefix("keychain:").unwrap_or(cred_ref);
+                if pao_vault::get_secret(&data_dir, account).is_ok_and(|v| !v.trim().is_empty()) {
+                    res.connected = true;
+                    res.reason = Some("Vault(Keychain) 설정됨".into());
+                    if include_live_quota && res.quota.is_none() {
+                        res.quota = Some(ProviderQuotaStatusWire {
+                            supported: false,
+                            summary: "종량제 API (PAO 누적 표시)".into(),
+                            buckets: Vec::new(),
+                            pao_input_tokens: 0,
+                            pao_output_tokens: 0,
+                            pao_cost_micros: 0,
+                            note: Some("Direct API는 잔여 구독 쿼터 대신 PAO 누적 사용량을 표시합니다.".into()),
+                        });
+                    }
+                }
+            }
             (p.id, res)
         });
     }
@@ -818,4 +939,237 @@ async fn read_artifact(
     }
     out.truncated = bytes.len() > TEXT_LIMIT;
     Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClipflowMcpConfig {
+    url: String,
+    bearer: String,
+}
+
+fn parse_clipflow_mcp_config(raw: &str) -> Result<ClipflowMcpConfig, String> {
+    let root: serde_json::Value = serde_json::from_str(raw).map_err(|e| format!("invalid mcp_servers.json: {e}"))?;
+    let entry = root
+        .get("clipflow")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "clipflow entry not configured in mcp_servers.json".to_string())?;
+    let url = entry
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "clipflow.url missing in mcp_servers.json".to_string())?
+        .to_string();
+    let bearer = entry
+        .get("bearer")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "clipflow.bearer missing in mcp_servers.json".to_string())?
+        .to_string();
+    Ok(ClipflowMcpConfig { url, bearer })
+}
+
+fn derive_clipflow_endpoint(mcp_url: &str, new_suffix: &str) -> Result<url::Url, String> {
+    let mut parsed = url::Url::parse(mcp_url).map_err(|e| format!("invalid clipflow url: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("clipflow.url must be an http:// or https:// URL".into());
+    }
+    let path = parsed.path().trim_end_matches('/');
+    let base_prefix = path.strip_suffix("/api/mcp").unwrap_or(path);
+    parsed.set_path(&format!("{base_prefix}{new_suffix}"));
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+}
+
+fn derive_client_upload_url(
+    server_upload_url: Option<&str>,
+    mcp_url: &str,
+    override_url: Option<&str>,
+    relay_url: Option<&str>,
+) -> Result<String, String> {
+    if let Some(ov) = override_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = url::Url::parse(ov).map_err(|e| format!("invalid CLIPFLOW_UPLOAD_URL: {e}"))?;
+        return Ok(parsed.to_string());
+    }
+    let mut parsed = match server_upload_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => url::Url::parse(u).map_err(|e| format!("invalid upload_url from clipflow: {e}"))?,
+        None => derive_clipflow_endpoint(mcp_url, "/api/uploads/stream")?,
+    };
+    if let Some(host) = parsed.host_str()
+        && is_loopback_host(host)
+        && let Some(relay_raw) = relay_url.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(relay) = url::Url::parse(relay_raw)
+        && let Some(relay_host) = relay.host_str()
+        && !is_loopback_host(relay_host)
+    {
+        let _ = parsed.set_host(Some(relay_host));
+    }
+    Ok(parsed.to_string())
+}
+
+fn decode_http_chunked(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    loop {
+        let line_rel = raw[i..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&raw[i..i + line_rel]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let len = usize::from_str_radix(size_hex, 16).ok()?;
+        i += line_rel + 2;
+        if len == 0 {
+            return Some(out);
+        }
+        if raw.len() < i + len + 2 {
+            return None;
+        }
+        out.extend_from_slice(&raw[i..i + len]);
+        i += len + 2;
+    }
+}
+
+async fn request_media_upload_grant(ctx: &Gateway) -> QueryResult {
+    let mcp_path = ctx.data_dir.join("mcp_servers.json");
+    let raw = match tokio::fs::read_to_string(&mcp_path).await {
+        Ok(r) => r,
+        Err(e) => {
+            return QueryResult::Error {
+                message: format!("Clipflow 설정({})을 읽지 못했습니다: {e}", mcp_path.display()),
+            };
+        }
+    };
+    let mut cfg = match parse_clipflow_mcp_config(&raw) {
+        Ok(c) => c,
+        Err(e) => return QueryResult::Error { message: e },
+    };
+
+    let mint_url = match derive_clipflow_endpoint(&cfg.url, "/api/auth/upload-token") {
+        Ok(u) => u,
+        Err(e) => {
+            pao_vault::zeroize_string(&mut cfg.bearer);
+            return QueryResult::Error { message: e };
+        }
+    };
+    if mint_url.scheme() != "http" {
+        pao_vault::zeroize_string(&mut cfg.bearer);
+        return QueryResult::Error {
+            message: "내부 Clipflow 토큰 발급은 http:// 로컬 서버만 지원합니다".into()
+        };
+    }
+    let Some(host) = mint_url.host_str() else {
+        pao_vault::zeroize_string(&mut cfg.bearer);
+        return QueryResult::Error { message: "Clipflow URL에 호스트가 없습니다".into() };
+    };
+    let port = mint_url.port_or_known_default().unwrap_or(4100);
+    let host_hdr = if let Some(p) = mint_url.port() { format!("{host}:{p}") } else { host.to_string() };
+    let connect_host = host.trim_matches(|c| c == '[' || c == ']');
+    let connect_addr =
+        if connect_host.contains(':') { format!("[{connect_host}]:{port}") } else { format!("{connect_host}:{port}") };
+
+    let mut req_str = format!(
+        "POST {} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        mint_url.path(),
+        cfg.bearer
+    );
+    pao_vault::zeroize_string(&mut cfg.bearer);
+
+    let io_res = tokio::time::timeout(Duration::from_secs(5), async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut sock = tokio::net::TcpStream::connect(&connect_addr)
+            .await
+            .map_err(|e| format!("Clipflow 연결 실패 ({connect_addr}): {e}"))?;
+        let write_res = sock.write_all(req_str.as_bytes()).await;
+        pao_vault::zeroize_string(&mut req_str);
+        write_res.map_err(|e| format!("Clipflow 요청 실패: {e}"))?;
+        sock.flush().await.map_err(|e| format!("Clipflow flush 실패: {e}"))?;
+        let mut buf = Vec::with_capacity(2048);
+        sock.take(64 * 1024).read_to_end(&mut buf).await.map_err(|e| format!("Clipflow 응답 읽기 실패: {e}"))?;
+        Ok::<Vec<u8>, String>(buf)
+    })
+    .await;
+
+    let resp_bytes = match io_res {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => return QueryResult::Error { message: e },
+        Err(_) => return QueryResult::Error { message: "Clipflow 업로드 토큰 발급 시간 초과".into() },
+    };
+
+    let Some(hdr_end) = resp_bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return QueryResult::Error { message: "Clipflow에서 잘못된 HTTP 응답을 반환했습니다".into() };
+    };
+    let head = String::from_utf8_lossy(&resp_bytes[..hdr_end]);
+    let status =
+        head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0);
+    let raw_body = &resp_bytes[hdr_end + 4..];
+    let is_chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked")
+    });
+    let decoded_body =
+        if is_chunked { decode_http_chunked(raw_body).unwrap_or_else(|| raw_body.to_vec()) } else { raw_body.to_vec() };
+
+    if status != 200 && status != 201 {
+        let msg = String::from_utf8_lossy(&decoded_body).trim().to_string();
+        return QueryResult::Error { message: format!("Clipflow 업로드 권한 발급 실패 ({status}): {msg}") };
+    }
+
+    let json_val: serde_json::Value = match serde_json::from_slice(&decoded_body) {
+        Ok(v) => v,
+        Err(e) => return QueryResult::Error { message: format!("Clipflow 응답 JSON 파싱 실패: {e}") },
+    };
+    let Some(bearer_token) = json_val.get("upload_token").and_then(|v| v.as_str()).map(str::to_string) else {
+        return QueryResult::Error { message: "Clipflow 응답에 upload_token이 없습니다".into() };
+    };
+    let expires_in_secs = json_val.get("expires_in_secs").and_then(|v| v.as_u64()).unwrap_or(900);
+    let server_upload_url = json_val.get("upload_url").and_then(|v| v.as_str());
+    let override_url = std::env::var("CLIPFLOW_UPLOAD_URL").ok();
+    let env_relay_url = std::env::var("PAO_RELAY_URL").ok();
+    let relay_ref = ctx.relay_url.as_deref().or(env_relay_url.as_deref());
+
+    match derive_client_upload_url(server_upload_url, &cfg.url, override_url.as_deref(), relay_ref) {
+        Ok(upload_url) => QueryResult::MediaUploadGrant { upload_url, bearer_token, expires_in_secs },
+        Err(e) => QueryResult::Error { message: e },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_clipflow_mcp_config_ignores_unrelated_bearer_entries() {
+        let json = r#"{
+            "other_server": { "url": "https://other.example/mcp", "headers": { "Authorization": "Bearer secret_other" } },
+            "clipflow": { "url": "http://127.0.0.1:4100/api/mcp", "bearer": "cf_live_test_123" }
+        }"#;
+        let cfg = parse_clipflow_mcp_config(json).unwrap();
+        assert_eq!(cfg.url, "http://127.0.0.1:4100/api/mcp");
+        assert_eq!(cfg.bearer, "cf_live_test_123");
+    }
+
+    #[test]
+    fn derive_client_upload_url_rewrites_loopback_host_from_relay_and_handles_ipv6() {
+        let derived = derive_client_upload_url(
+            Some("http://127.0.0.1:4100/api/uploads/stream"),
+            "http://127.0.0.1:4100/api/mcp",
+            None,
+            Some("ws://192.168.0.200:8787"),
+        )
+        .unwrap();
+        assert_eq!(derived, "http://192.168.0.200:4100/api/uploads/stream");
+
+        let ipv6 = derive_client_upload_url(
+            Some("http://[::1]:4100/api/uploads/stream"),
+            "http://[::1]:4100/api/mcp",
+            None,
+            Some("ws://[fd7a:115c::1]:8787"),
+        )
+        .unwrap();
+        assert_eq!(ipv6, "http://[fd7a:115c::1]:4100/api/uploads/stream");
+    }
 }

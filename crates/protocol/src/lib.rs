@@ -110,6 +110,27 @@ pub enum Query {
         id: String,
         access: OfficeAccessLevel,
     },
+    /// Compresses a session's conversation into sequential employee subtask steps (`UX-11`).
+    CompressSessionForEmployee {
+        session_id: SessionId,
+    },
+    /// Owner only. Toggles remote Mac local CLI control permission for a paired device (`ORCH-19`).
+    SetDeviceLocalCliControl {
+        id: String,
+        enabled: bool,
+    },
+    /// Lists Owner-approved recent Mac projects and default base directories (`UX-13`).
+    ListLocalWorkspaces,
+    /// Requests a short-lived, Upload-only (`media:import`) grant for streaming media to Clipflow.
+    MediaUploadGrant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalWorkspaceEntry {
+    pub label: String,
+    pub path: String,
+    /// `"recent"` or `"preset"`.
+    pub kind: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -127,6 +148,9 @@ pub enum QueryResult {
     RoutingPreferences { preferences: RoutingPreferencesWire },
     UncertainPublishes { publishes: Vec<UncertainPublishWire> },
     OfficeState { snapshot: OfficeSnapshotWire },
+    EmployeeDraft { suggested_name: String, summary_prompt: String, subtasks: Vec<EmployeeSubtaskWire>, used_ai: bool },
+    LocalWorkspaces { recent: Vec<LocalWorkspaceEntry>, presets: Vec<LocalWorkspaceEntry>, home_dir: String },
+    MediaUploadGrant { upload_url: String, bearer_token: String, expires_in_secs: u64 },
     Error { message: String },
 }
 
@@ -360,6 +384,27 @@ pub struct OfficeFeedItemWire {
     pub at: DateTime<Utc>,
 }
 
+/// Sequential subtask step owned by an AI Office employee (`UX-11`, `ORCH-18`),
+/// with collaboration-ready fields (`assignee_employee_id`, `depends_on`, I/O contracts).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct EmployeeSubtaskWire {
+    pub id: String,
+    pub title: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_employee_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_contract: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_contract: Option<String>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OfficeScheduleWire {
     pub id: String,
@@ -373,6 +418,22 @@ pub struct OfficeScheduleWire {
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_status: Option<String>,
     pub last_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub avatar_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtasks: Vec<EmployeeSubtaskWire>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_running: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub completed_steps: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub total_steps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_step_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -426,6 +487,8 @@ pub struct DeviceInfo {
     pub paired_at: i64,
     #[serde(default, skip_serializing_if = "OfficeAccessLevel::is_off")]
     pub office_access: OfficeAccessLevel,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_cli_control: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -478,6 +541,8 @@ pub enum HostMsg {
         is_owner: bool,
         #[serde(default, skip_serializing_if = "OfficeAccessLevel::is_off")]
         office_access: OfficeAccessLevel,
+        #[serde(default, skip_serializing_if = "is_false")]
+        local_cli_control: bool,
     },
     Event(Event),
     /// Live text stream. Not persisted, no seq; the finished text arrives as `AgentMessage`.
@@ -611,6 +676,12 @@ pub enum Command {
         representative_skill: Option<String>,
         cron_expr: String,
         enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avatar_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        subtasks: Vec<EmployeeSubtaskWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        favorite: Option<bool>,
     },
     DeleteOfficeSchedule {
         schedule_id: String,
@@ -899,6 +970,30 @@ pub enum EventBody {
         device_id: String,
         access: OfficeAccessLevel,
     },
+    /// Records an Owner change to a paired device's remote local CLI control permission (`ORCH-19`).
+    DeviceLocalCliControlChanged {
+        device_id: String,
+        enabled: bool,
+    },
+    /// Alerts the user about background employee questions, approvals, completion, or failure (`UX-12`).
+    SessionAlert {
+        kind: SessionAlertKind,
+        title: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        employee_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAlertKind {
+    NeedsInput,
+    NeedsApproval,
+    Completed,
+    Failed,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -943,6 +1038,9 @@ pub struct ApprovalRequest {
     pub action_hash: String,
     /// Unix millis. Past this the host denies.
     pub expires_at: i64,
+    /// Optional security/risk warning displayed alongside the approval prompt (`ORCH-20`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

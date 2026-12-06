@@ -20,6 +20,16 @@ pub const AVATAR_PRESET_KEYS: &[(&str, &str)] = &[
     ("custom-2", "자동화 팀"),
 ];
 
+/// Preset `(avatar_key, display_label)` character archetypes for individual AI employees (`UX-11`).
+pub const EMPLOYEE_AVATAR_PRESETS: &[(&str, &str)] = &[
+    ("emp-writer", "문서 담당"),
+    ("emp-coder", "개발 담당"),
+    ("emp-browser", "웹 담당"),
+    ("emp-analyst", "분석 담당"),
+    ("emp-ops", "운영 담당"),
+    ("emp-scout", "리서치 담당"),
+];
+
 /// Visual archetype rendered at the pixel desk for an AI Office room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AvatarRole {
@@ -33,17 +43,26 @@ pub enum AvatarRole {
     Custom(u8),
 }
 
-/// Maps a persisted room `avatar_key` to its [`AvatarRole`] silhouette.
+/// Maps a persisted room or employee `avatar_key` to its [`AvatarRole`] silhouette.
 pub fn avatar_role_from_key(key: &str) -> AvatarRole {
     let normalized = key.trim().to_ascii_lowercase();
-    if normalized == "blog-room" || normalized == "blog" || normalized.starts_with("blog-") {
+    if matches!(normalized.as_str(), "blog-room" | "blog" | "emp-writer") || normalized.starts_with("blog-") {
         return AvatarRole::Blog;
     }
-    if normalized == "browser-room" || normalized == "browser" || normalized.starts_with("browser-") {
+    if matches!(normalized.as_str(), "browser-room" | "browser" | "emp-browser") || normalized.starts_with("browser-") {
         return AvatarRole::Browser;
     }
-    if normalized == "review-room" || normalized == "review" || normalized.starts_with("review-") {
+    if matches!(normalized.as_str(), "review-room" | "review" | "emp-analyst") || normalized.starts_with("review-") {
         return AvatarRole::Review;
+    }
+    if normalized == "emp-coder" {
+        return AvatarRole::Custom(0);
+    }
+    if normalized == "emp-ops" {
+        return AvatarRole::Custom(1);
+    }
+    if normalized == "emp-scout" {
+        return AvatarRole::Custom(2);
     }
     if let Some(rest) = normalized.strip_prefix("custom-")
         && let Ok(idx) = rest.parse::<u8>()
@@ -52,6 +71,24 @@ pub fn avatar_role_from_key(key: &str) -> AvatarRole {
     }
     let hash = normalized.bytes().fold(0u8, |acc, b| acc.wrapping_mul(31).wrapping_add(b));
     AvatarRole::Custom(hash % 3)
+}
+
+/// Renders a crisp 16x16 pixel-style vector character avatar for an AI employee (`UX-11`).
+pub fn pixel_employee_avatar(
+    key: &str,
+    is_running: bool,
+    needs_attention: bool,
+    size_px: f32,
+    t: &DesignTokens,
+) -> AnyElement {
+    let status = if needs_attention {
+        OfficeRoomStatus::AwaitingReview
+    } else if is_running {
+        OfficeRoomStatus::Working
+    } else {
+        OfficeRoomStatus::Idle
+    };
+    pixel_room_avatar(key, status, size_px, t)
 }
 
 /// Maps [`OfficeRoomStatus`] to the semantic `DesignTokens` status LED color.
@@ -275,6 +312,15 @@ mod tests {
             assert!(!label.is_empty());
             let _ = avatar_role_from_key(key);
         }
+        for (key, label) in EMPLOYEE_AVATAR_PRESETS {
+            assert!(!key.is_empty());
+            assert!(!label.is_empty());
+            let _ = avatar_role_from_key(key);
+        }
+        assert_eq!(avatar_role_from_key("emp-writer"), AvatarRole::Blog);
+        assert_eq!(avatar_role_from_key("emp-browser"), AvatarRole::Browser);
+        assert_eq!(avatar_role_from_key("emp-analyst"), AvatarRole::Review);
+        assert_eq!(avatar_role_from_key("emp-coder"), AvatarRole::Custom(0));
     }
 
     #[test]

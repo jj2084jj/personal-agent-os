@@ -448,6 +448,10 @@ impl ConnectionProfile {
             return pick_live_by_family(&live, families);
         }
 
+        if self.id == "raon-direct" {
+            return pick_live_exact(&live, &["raon-1-mini"]);
+        }
+
         if self.provider == ProviderKind::OpenAI
             || matches!(self.runtime, RuntimeKind::CodexCli | RuntimeKind::OpenCodeCli)
             || matches!(self.id.as_str(), "codex-cli" | "openai-direct" | "opencode-cli")
@@ -681,6 +685,7 @@ const DEFAULT_PRIORITY_ORDER: &[&str] = &[
     "anthropic-direct",
     "openai-direct",
     "google-direct",
+    "raon-direct",
     "local-api",
     "agy-cli",
     "codex-cli",
@@ -1194,7 +1199,32 @@ fn default_connection_profiles() -> Vec<ConnectionProfile> {
             credential_ref: Some("keychain:google-api-key".into()),
             enabled: true,
         },
-        // 9. Local Inference API — Zero external egress (`LocalOnly`) for private manuscripts.
+        // 9. Krafton Raon Direct API — OpenAI-compatible HTTP transport with deterministic USD pre-reservation.
+        ConnectionProfile {
+            id: "raon-direct".into(),
+            display_name: "Krafton Raon API".into(),
+            provider: ProviderKind::OpenAI,
+            runtime: RuntimeKind::DirectApi,
+            default_model: "raon-1-mini".into(),
+            models: vec![ModelCatalogEntry::candidate("raon-1-mini")],
+            billing_mode: BillingMode::MeteredUsd,
+            data_egress: DataEgressPolicy::ApprovedCloud,
+            capabilities: CapabilityFlags {
+                supports_tools: true,
+                supports_vision: false,
+                supports_structured_output: true,
+                host_approval_verified: true,
+                setting_isolation_verified: true,
+                sandbox_verified: true,
+                supports_cancel: true,
+            },
+            rollout_stage: RolloutStage::Full,
+            binary_or_endpoint: Some("https://raon-api.krafton.ai".into()),
+            fixed_args: vec![],
+            credential_ref: Some("keychain:raon-api-key".into()),
+            enabled: true,
+        },
+        // 10. Local Inference API — Zero external egress (`LocalOnly`) for private manuscripts.
         ConnectionProfile {
             id: "local-api".into(),
             display_name: "Local Host Inference API".into(),
@@ -1250,7 +1280,7 @@ mod tests {
     #[test]
     fn defaults_cover_all_providers_and_runtimes_with_claude_cli_verified() {
         let reg = ProviderRegistry::with_defaults();
-        assert_eq!(reg.len(), 9);
+        assert_eq!(reg.len(), 10);
 
         // Every ProviderKind and RuntimeKind variant is represented in defaults.
         for expected_provider in

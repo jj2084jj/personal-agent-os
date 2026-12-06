@@ -13,6 +13,10 @@ fn devices_lock() -> &'static Mutex<()> {
     DEVICES_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Device {
     pub id: String,
@@ -21,6 +25,8 @@ pub struct Device {
     pub paired_at: i64,
     #[serde(default, skip_serializing_if = "OfficeAccessLevel::is_off")]
     pub office_access: OfficeAccessLevel,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_cli_control: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -78,6 +84,32 @@ pub fn set_office_access(dir: &Path, device_id: &str, access: OfficeAccessLevel)
     Ok(all)
 }
 
+/// Returns whether `device_id` is opted-in to Mac local CLI control, failing closed to `false` (`ORCH-19`).
+pub fn local_cli_control(dir: &Path, device_id: &str) -> bool {
+    let id = device_id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    list(dir).ok().and_then(|all| all.into_iter().find(|d| d.id == id).map(|d| d.local_cli_control)).unwrap_or(false)
+}
+
+/// Updates a paired device's Mac local CLI control permission and persists `devices.json`
+/// atomically (`ORCH-19`).
+pub fn set_local_cli_control(dir: &Path, device_id: &str, enabled: bool) -> Result<Vec<Device>, String> {
+    let id = device_id.trim();
+    if id.is_empty() {
+        return Err("no such device".into());
+    }
+    let _guard = devices_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = list(dir)?;
+    let Some(device) = all.iter_mut().find(|d| d.id == id) else {
+        return Err("no such device".into());
+    };
+    device.local_cli_control = enabled;
+    pao_vault::write_json_atomic(&dir.join("devices.json"), &all)?;
+    Ok(all)
+}
+
 pub fn is_paired(dir: &Path, public: &[u8]) -> bool {
     let hex_pub = hex::encode(public);
     list(dir).is_ok_and(|all| all.iter().any(|d| d.public == hex_pub))
@@ -122,6 +154,7 @@ pub fn authorize(dir: &Path, public: &[u8], hello: &DeviceHello) -> Result<Devic
         public: hex_pub,
         paired_at: pao_store::now_ms(),
         office_access: OfficeAccessLevel::Off,
+        local_cli_control: false,
     };
     all.push(d.clone());
     pao_vault::write_json_atomic(&dir.join("devices.json"), &all)?;
@@ -207,6 +240,44 @@ mod tests {
         // Corrupt devices.json -> fail-closed Off.
         std::fs::write(dir.join("devices.json"), "{invalid json").unwrap();
         assert_eq!(office_access(&dir, &dev.id), OfficeAccessLevel::Off);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_cli_control_defaults_false_persists_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("pao-dev-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(!local_cli_control(&dir, "missing"));
+
+        std::fs::write(
+            dir.join("devices.json"),
+            r#"[{"id":"legacy123456","name":"Old Phone","public":"abcdef","paired_at":123}]"#,
+        )
+        .unwrap();
+        assert!(!local_cli_control(&dir, "legacy123456"));
+
+        let code = new_pairing_code(&dir).unwrap();
+        let key = pao_e2e::generate().public;
+        let dev =
+            authorize(&dir, &key, &DeviceHello { pair_code: Some(code), device_name: "My iPhone".into() }).unwrap();
+        assert!(!dev.local_cli_control);
+        assert!(!local_cli_control(&dir, &dev.id));
+
+        let updated = set_local_cli_control(&dir, &dev.id, true).unwrap();
+        assert!(updated.iter().find(|d| d.id == dev.id).unwrap().local_cli_control);
+        assert!(local_cli_control(&dir, &dev.id));
+
+        set_local_cli_control(&dir, &format!(" {} ", dev.id), false).unwrap();
+        assert!(!local_cli_control(&dir, &dev.id));
+
+        assert_eq!(set_local_cli_control(&dir, "unknown", true).unwrap_err(), "no such device");
+        assert_eq!(set_local_cli_control(&dir, " ", true).unwrap_err(), "no such device");
+        assert!(!local_cli_control(&dir, "unknown"));
+
+        std::fs::write(dir.join("devices.json"), "{broken").unwrap();
+        assert!(!local_cli_control(&dir, &dev.id));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

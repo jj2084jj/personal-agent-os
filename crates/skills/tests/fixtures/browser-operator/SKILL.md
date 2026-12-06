@@ -22,10 +22,11 @@ Ego 고정 템플릿(`mcp__pao__browser_*`)만을 통해 범용 웹 탐색·관�
 2. **관측 — `browser_snapshot`**
    - 클릭이나 입력 전에 반드시 `browser_snapshot`(필요 시 `full_page`)을 호출하여 조작 대상의 `@ref` 타깃을 확인합니다.
    - 스냅샷으로 확인하지 않은 셀렉터나 `@ref`를 추측해서 호출하지 않습니다.
-3. **조작 — `browser_click` / `browser_fill` / `browser_press`**
+3. **조작 — `browser_click` / `browser_fill` / `browser_press` / `browser_upload_file`**
    - `browser_click`: 확보한 `@ref` 타깃을 클릭하고, 반환되는 새 스냅샷으로 상태 변화를 검증합니다.
    - `browser_fill`: 일반 비민감 텍스트(검색어, 공개 폼 필드 등)만 입력합니다.
    - `browser_press`: `Enter`, `Escape`, `Tab` 등 단일 키 입력을 수행하고 반환 스냅샷을 확인합니다.
+   - `browser_upload_file`: 워크스페이스 내 로컬 이미지·미디어 파일(`path` 또는 `paths`)을 `<input type=file>` 또는 파일 선택창을 여는 버튼(예: 네이버 블로그 `사진` 버튼)에 OS 네이티브 대화상자 없이 직접 업로드합니다.
 4. **시각 증적 확보 — `browser_screenshot`**
    - 화면 레이아웃 검증, 작업 결과 확인, 또는 `image-inspector` 전달이 필요할 때 스크린샷을 저장합니다.
 5. **종료 — `browser_finish`**

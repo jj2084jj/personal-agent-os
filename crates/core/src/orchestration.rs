@@ -357,6 +357,7 @@ fn requires_origin_check(tool: &str) -> bool {
             | "mcp__pao__browser_click"
             | "mcp__pao__browser_fill"
             | "mcp__pao__browser_press"
+            | "mcp__pao__browser_upload_file"
             | "mcp__pao__browser_login"
             | "mcp__pao__blog_publish"
     )
@@ -691,6 +692,7 @@ fn default_profiles() -> Vec<AgentProfile> {
                 "mcp__pao__blog_draft_read",
                 "mcp__pao__blog_publish",
                 "mcp__pao__browser_screenshot",
+                "mcp__pao__browser_upload_file",
                 "mcp__pao__browser_handoff",
                 "mcp__pao__browser_resume",
                 "mcp__pao__skill_load",
@@ -736,6 +738,7 @@ fn default_profiles() -> Vec<AgentProfile> {
                 "Edit",
                 "mcp__pao__browser_click",
                 "mcp__pao__browser_fill",
+                "mcp__pao__browser_upload_file",
                 "mcp__pao__browser_login",
                 "mcp__pao__blog_publish",
             ],

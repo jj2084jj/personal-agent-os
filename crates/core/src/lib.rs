@@ -108,19 +108,423 @@ pub fn is_publish_text(text: &str) -> bool {
     PUBLISH_CUES.iter().any(|cue| lower.contains(cue))
 }
 
-// ponytail: substring match on the serialized input. Stops accidents and naive
-// injections, not a determined attacker (`cat ~/.s''sh`). The real boundary is the
-// OS sandbox (ADR-006); this list stays as defense in depth.
+// Substring + path defense in depth complementing OS sandboxing (`ADR-006`, `ORCH-20`).
+// Matched against lowercased, backslash-normalized, `/System/Volumes/Data`-stripped text.
 const DENY_FRAGMENTS: &[&str] = &[
     "/.ssh",
-    "Library/Keychains",
+    "library/keychains",
     "security find-",
     "security dump",
-    "/.aws/credentials",
+    "/.aws",
     "/.gnupg",
+    "/.kube",
+    "/.docker/config.json",
+    "/.npmrc",
+    "/.pypirc",
+    "/.netrc",
+    "/.git-credentials",
     "/.claude/.credentials",
     "/.codex/auth.json",
+    "library/application support/google/chrome",
+    "library/application support/arc",
+    "library/application support/bravesoftware",
+    "library/application support/microsoft edge",
+    "library/application support/firefox",
+    "library/safari",
+    "library/messages",
+    "library/mail",
+    "library/accounts",
+    "library/cookies",
+    "library/containers",
+    "library/group containers",
 ];
+
+/// Normalizes a macOS path string: unifies slashes, strips `/System/Volumes/Data`
+/// prefix case-insensitively, and trims trailing slashes (preserving `/`).
+pub fn normalize_mac_path_str(raw: &str) -> String {
+    let mut s = raw.replace("\\\\", "/").replace('\\', "/");
+    let lower = s.to_ascii_lowercase();
+    if lower == "/system/volumes/data" {
+        return "/".to_string();
+    }
+    if lower.starts_with("/system/volumes/data/") {
+        s = s["/system/volumes/data".len()..].to_string();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+/// Resolves symlinks via deepest existing ancestor and returns a lowercased,
+/// `/System/Volumes/Data`-normalized path string for APFS case-insensitive checks (`ORCH-19`).
+pub fn normalize_path_for_security_compare(path: &Path) -> String {
+    let resolved = resolve_with_existing_ancestor(path).unwrap_or_else(|| path.to_path_buf());
+    normalize_mac_path_str(&resolved.to_string_lossy()).to_ascii_lowercase()
+}
+
+fn path_starts_with_dir(norm_target_lower: &str, norm_dir_lower: &str) -> bool {
+    if norm_dir_lower == "/" {
+        return norm_target_lower.starts_with('/');
+    }
+    if norm_target_lower == norm_dir_lower {
+        return true;
+    }
+    norm_target_lower.strip_prefix(norm_dir_lower).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn normalize_text_for_security_scan(raw: &str) -> String {
+    let mut s = raw.replace("\\\\", "/").replace('\\', "/").to_ascii_lowercase();
+    while s.contains("/system/volumes/data/") {
+        s = s.replace("/system/volumes/data/", "/");
+    }
+    s
+}
+
+fn split_shell_tokens(cmd: &str) -> Vec<&str> {
+    cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '\n' | '\r'))
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+fn token_basename(tok: &str) -> &str {
+    let stripped = tok.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    stripped.rsplit('/').next().unwrap_or(stripped)
+}
+
+/// Blocks local clipboard / screenshot CLI binaries inside agent shells (`ORCH-20`).
+pub fn contains_blocked_shell_command(tool: &str, input: &Value) -> Option<&'static str> {
+    if tool != "Bash" {
+        return None;
+    }
+    let cmd = input.get("command").and_then(Value::as_str)?;
+    for tok in split_shell_tokens(cmd) {
+        let base = token_basename(tok).to_ascii_lowercase();
+        if base == "pbpaste" {
+            return Some("clipboard read (pbpaste) is blocked");
+        }
+        if base == "screencapture" {
+            return Some("screen capture (screencapture) is blocked");
+        }
+    }
+    None
+}
+
+/// Returns `Some(reason)` when `path` is forbidden as a remote Mac local CLI workspace (`ORCH-19`).
+///
+/// Permits existing or new project subdirectories (e.g. `~/Desktop/my-app`, `~/Documents`,
+/// `~/Projects/foo`), while blocking `/` root, home root (`~`), `~/.pao` host data,
+/// `~/Library/*`, hidden home dotfiles/dotdirs (`~/.zshrc`, `~/.ssh`, ...), and system roots.
+pub fn is_forbidden_local_workspace_path(path: &Path, home_dir: &Path, host_data_dir: &Path) -> Option<&'static str> {
+    if path.as_os_str().is_empty() || path == Path::new(".") || has_parent_dir(path) {
+        return Some("workspace path must be a concrete project subdirectory");
+    }
+    let resolved = resolve_with_existing_ancestor(path)?;
+    let target = normalize_mac_path_str(&resolved.to_string_lossy()).to_ascii_lowercase();
+    let home = normalize_path_for_security_compare(home_dir);
+    let data = normalize_path_for_security_compare(host_data_dir);
+
+    if target == "/" {
+        return Some("root directory (/) cannot be used as a workspace");
+    }
+    if target == home {
+        return Some("home root (~) cannot be used directly; choose a project subfolder");
+    }
+    if path_starts_with_dir(&target, &data) {
+        return Some("PAO host data directory (~/.pao) is forbidden");
+    }
+
+    for sys_dir in [
+        "/system",
+        "/library",
+        "/applications",
+        "/etc",
+        "/private/etc",
+        "/private/var/root",
+        "/private/var/db",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/opt/homebrew",
+    ] {
+        if path_starts_with_dir(&target, sys_dir) {
+            return Some("system directories are forbidden as workspaces");
+        }
+    }
+
+    if let Some(rel) = target.strip_prefix(&home).and_then(|r| r.strip_prefix('/')) {
+        let first = rel.split('/').next().unwrap_or("");
+        if first == "library" {
+            return Some("~/Library directories cannot be used as workspaces");
+        }
+        if first.starts_with('.') {
+            return Some("hidden home dotfiles and config directories (~/.ssh, ~/.zshrc, etc.) are forbidden");
+        }
+    }
+    None
+}
+
+/// Blocks writes to shell startup profiles, git global config, SSH config, or LaunchAgents/Daemons (`ORCH-19`).
+pub fn touches_forbidden_shell_or_autostart_write(tool: &str, input: &Value) -> Option<&'static str> {
+    const PROTECTED_PATHS: &[&str] = &[
+        "/.zshrc",
+        "/.zprofile",
+        "/.zshenv",
+        "/.bashrc",
+        "/.bash_profile",
+        "/.profile",
+        "/.gitconfig",
+        "/library/launchagents",
+        "/library/launchdaemons",
+        "/.ssh/authorized_keys",
+        "/.ssh/config",
+    ];
+    if matches!(tool, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+        let joined = ["file_path", "path", "notebook_path", "target"]
+            .iter()
+            .filter_map(|k| input.get(*k).and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let norm = normalize_text_for_security_scan(&joined);
+        if PROTECTED_PATHS.iter().any(|p| norm.contains(p)) {
+            return Some("modifying shell startup, autostart LaunchAgents, or ssh/git global config is forbidden");
+        }
+        return None;
+    }
+    if tool == "Bash"
+        && let Some(cmd) = input.get("command").and_then(Value::as_str)
+    {
+        let norm = normalize_text_for_security_scan(cmd);
+        let touches_protected = PROTECTED_PATHS.iter().any(|p| {
+            let trimmed = p.trim_start_matches('/');
+            norm.contains(p) || norm.contains(&format!("~/{trimmed}"))
+        });
+        if touches_protected {
+            let write_cue = [
+                ">",
+                "tee ",
+                "cp ",
+                "mv ",
+                "ln ",
+                "install ",
+                "sed ",
+                "chmod ",
+                "chown ",
+                "touch ",
+                "cat ",
+                "defaults write",
+                "launchctl ",
+                "python",
+                "ruby",
+                "perl",
+            ]
+            .iter()
+            .any(|cue| norm.contains(cue));
+            if write_cue {
+                return Some("modifying shell startup, autostart LaunchAgents, or ssh/git global config is forbidden");
+            }
+        }
+    }
+    None
+}
+
+/// Returns a clear Korean warning when an edit targets PAO security-core source files (`ORCH-20`).
+pub fn security_core_file_warning(tool: &str, input: &Value) -> Option<&'static str> {
+    if !matches!(tool, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+        return None;
+    }
+    const SECURITY_CORE_SUFFIXES: &[&str] = &[
+        "crates/core/src/lib.rs",
+        "crates/agents/src/claude.rs",
+        "crates/agents/src/codex.rs",
+        "crates/agents/src/agy.rs",
+        "crates/agents/src/lib.rs",
+        "apps/host/src/server.rs",
+        "apps/host/src/engine.rs",
+        "apps/host/src/devices.rs",
+        "apps/host/src/mcp.rs",
+    ];
+    for k in ["file_path", "path", "notebook_path", "target"] {
+        if let Some(p) = input.get(k).and_then(Value::as_str) {
+            let norm = normalize_text_for_security_scan(p);
+            if SECURITY_CORE_SUFFIXES.iter().any(|suf| norm.ends_with(suf)) {
+                return Some("보안 핵심 파일 수정 경고: 정책·샌드박스·호스트 권한 경계 파일이 변경됩니다.");
+            }
+        }
+    }
+    None
+}
+
+fn contains_git_force_flag(tokens: &[&str]) -> bool {
+    tokens.iter().any(|t| {
+        let lower = t.trim_matches(|c| matches!(c, '"' | '\'')).to_ascii_lowercase();
+        lower == "-f" || lower == "--force" || lower.starts_with("--force-with-lease") || lower == "--force-if-includes"
+    })
+}
+
+fn contains_rm_recursive_force(tokens: &[&str]) -> bool {
+    for (i, tok) in tokens.iter().enumerate() {
+        if token_basename(tok).eq_ignore_ascii_case("rm") {
+            let mut has_r = false;
+            let mut has_f = false;
+            for arg in &tokens[i + 1..] {
+                let s = arg.trim_matches(|c| matches!(c, '"' | '\''));
+                if matches!(s, ";" | "|" | "&&" | "||") {
+                    break;
+                }
+                if s == "--recursive" {
+                    has_r = true;
+                } else if s == "--force" {
+                    has_f = true;
+                } else if s.starts_with('-') && !s.starts_with("--") {
+                    if s.contains('r') || s.contains('R') {
+                        has_r = true;
+                    }
+                    if s.contains('f') {
+                        has_f = true;
+                    }
+                }
+            }
+            if has_r && has_f {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_non_official_pkg_spec(spec: &str) -> bool {
+    let lower = spec.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("git+")
+        || lower.starts_with("file:")
+        || lower.starts_with("github:")
+        || lower.starts_with("ssh://")
+}
+
+/// Classifies operations that MUST trigger an explicit 1-time confirmation (`ORCH-20`).
+pub fn high_risk_one_time_reason(tool: &str, input: &Value) -> Option<&'static str> {
+    if is_always_ask(tool) || looks_like_publish_action(tool, input) {
+        return Some("외부 공개 발행은 매번 1회 확인이 필요합니다.");
+    }
+    if tool == "mcp__pao__git_run" {
+        let action = input.get("action").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+        let args: Vec<&str> = input
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if action == "push" {
+            if contains_git_force_flag(&args) {
+                return Some("git push --force 는 원격 히스토리를 덮어쓰므로 1회 확인이 필요합니다.");
+            }
+            if args.iter().any(|a| a.contains("://") || a.contains('@')) {
+                return Some("임의 URL 또는 새 원격 주소로의 git push 는 1회 확인이 필요합니다.");
+            }
+        }
+        if action == "reset" && args.contains(&"--hard") {
+            return Some("git reset --hard 는 작업 변경 사항을 영구 삭제하므로 1회 확인이 필요합니다.");
+        }
+        if action == "clean"
+            && args.iter().any(|a| {
+                let l = a.to_ascii_lowercase();
+                (l.contains('f') && l.contains('d')) || l == "--force"
+            })
+        {
+            return Some("git clean -fd 는 추적되지 않은 파일을 삭제하므로 1회 확인이 필요합니다.");
+        }
+        if action == "remote" && args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "set-url" | "add")) {
+            return Some("git 원격 저장소 추가 또는 URL 변경은 1회 확인이 필요합니다.");
+        }
+        return None;
+    }
+    if tool == "mcp__pao__pkg_install" {
+        if input.get("allow_scripts").and_then(Value::as_bool).unwrap_or(false) {
+            return Some("npm/패키지 install 스크립트 실행 허용은 1회 확인이 필요합니다.");
+        }
+        let manager = input.get("manager").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+        if manager == "brew" {
+            return Some("Homebrew 전역 패키지 설치는 1회 확인이 필요합니다.");
+        }
+        let has_non_official = input
+            .get("packages")
+            .and_then(Value::as_array)
+            .is_some_and(|pkgs| pkgs.iter().filter_map(Value::as_str).any(is_non_official_pkg_spec));
+        if has_non_official {
+            return Some("공식 레지스트리 외 URL·git+·file: 패키지 설치는 1회 확인이 필요합니다.");
+        }
+        return None;
+    }
+    if tool == "Bash"
+        && let Some(cmd) = input.get("command").and_then(Value::as_str)
+    {
+        let tokens = split_shell_tokens(cmd);
+        let lower_cmd = cmd.to_ascii_lowercase();
+        if tokens.iter().any(|t| token_basename(t).eq_ignore_ascii_case("sudo")) {
+            return Some("sudo 관리자 권한 명령은 1회 확인이 필요합니다.");
+        }
+        if contains_rm_recursive_force(&tokens) {
+            return Some("대량 강제 삭제(rm -rf)는 1회 확인이 필요합니다.");
+        }
+        if (lower_cmd.contains("pao-host") || lower_cmd.contains("pao-relay"))
+            && ["kill", "pkill", "killall", "launchctl", "restart", "stop"].iter().any(|cue| lower_cmd.contains(cue))
+        {
+            return Some("실행 중인 pao-host/pao-relay 중지 또는 재시작은 1회 확인이 필요합니다.");
+        }
+        if tokens
+            .windows(2)
+            .any(|w| token_basename(w[0]).eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("push"))
+            && (contains_git_force_flag(&tokens) || tokens.iter().any(|t| t.contains("://")))
+        {
+            return Some("git force push 또는 새 URL 푸시는 1회 확인이 필요합니다.");
+        }
+        if tokens
+            .windows(2)
+            .any(|w| token_basename(w[0]).eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("reset"))
+            && tokens.contains(&"--hard")
+        {
+            return Some("git reset --hard 는 1회 확인이 필요합니다.");
+        }
+        if tokens
+            .windows(2)
+            .any(|w| token_basename(w[0]).eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("clean"))
+            && tokens.iter().any(|t| {
+                let l = t.to_ascii_lowercase();
+                l.starts_with('-') && l.contains('f') && l.contains('d')
+            })
+        {
+            return Some("git clean -fd 는 1회 확인이 필요합니다.");
+        }
+        if tokens
+            .windows(2)
+            .any(|w| token_basename(w[0]).eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("remote"))
+            && tokens.iter().any(|t| matches!(t.to_ascii_lowercase().as_str(), "set-url" | "add"))
+        {
+            return Some("git remote 추가/URL 변경은 1회 확인이 필요합니다.");
+        }
+        if tokens.windows(2).any(|w| {
+            token_basename(w[0]).eq_ignore_ascii_case("brew")
+                && matches!(w[1].to_ascii_lowercase().as_str(), "install" | "upgrade" | "uninstall" | "reinstall")
+        }) {
+            return Some("brew 전역 패키지 설치/변경은 1회 확인이 필요합니다.");
+        }
+        if tokens.iter().any(|t| is_non_official_pkg_spec(t))
+            && ["npm", "pnpm", "yarn", "pip", "pip3", "cargo"]
+                .iter()
+                .any(|mgr| tokens.iter().any(|t| token_basename(t).eq_ignore_ascii_case(mgr)))
+        {
+            return Some("임의 URL·git+·file: 패키지 설치는 1회 확인이 필요합니다.");
+        }
+        if ["npm", "pnpm", "yarn"].iter().any(|mgr| tokens.iter().any(|t| token_basename(t).eq_ignore_ascii_case(mgr)))
+            && (tokens.iter().any(|t| t.eq_ignore_ascii_case("run") || t.eq_ignore_ascii_case("postinstall"))
+                || lower_cmd.contains("--ignore-scripts=false"))
+        {
+            return Some("npm/pnpm/yarn 스크립트 실행은 1회 확인이 필요합니다.");
+        }
+    }
+    None
+}
 
 /// Never covered by "approve for session": each use needs its own one-time approval.
 pub const ALWAYS_ASK: &[&str] = &["mcp__pao__blog_publish"];
@@ -130,13 +534,25 @@ pub fn is_always_ask(tool: &str) -> bool {
     ALWAYS_ASK.contains(&tool)
 }
 
+/// Returns `true` when `tool` + `input` MUST be approved one action at a time (`ORCH-20`).
+pub fn requires_one_time_approval(tool: &str, input: &Value) -> bool {
+    is_always_ask(tool) || high_risk_one_time_reason(tool, input).is_some()
+}
+
 pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
     let raw = input.to_string();
+    let norm_scan = normalize_text_for_security_scan(&raw);
     if touches_host_data_dir(&raw, ctx.host_data_dir, ctx.workspace) {
         return Decision::Deny("touches host data dir".into());
     }
-    if let Some(f) = DENY_FRAGMENTS.iter().find(|f| raw.contains(*f)) {
+    if let Some(f) = DENY_FRAGMENTS.iter().find(|f| norm_scan.contains(*f)) {
         return Decision::Deny(format!("blocked path or command: {f}"));
+    }
+    if let Some(reason) = contains_blocked_shell_command(tool, input) {
+        return Decision::Deny(reason.into());
+    }
+    if let Some(reason) = touches_forbidden_shell_or_autostart_write(tool, input) {
+        return Decision::Deny(reason.into());
     }
     if let Some(allowed) = ctx.skill_tools
         && !tool.starts_with("mcp__pao__skill_")
@@ -144,18 +560,21 @@ pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
     {
         return Decision::Deny(format!("{tool} is outside the active skill's allowed_tools"));
     }
-    // D-030: owner trust mode. Past the hard denies above, only an external publish
-    // (the tool or an indirect publish click) still asks; everything else runs.
-    if is_always_ask(tool) || looks_like_publish_action(tool, input) {
+    // D-030 + D-040 (`ORCH-20`): owner trust mode still stops hard denies above and
+    // enforces explicit 1-time confirmation on external publish & high-risk CLI actions.
+    if requires_one_time_approval(tool, input) {
         return Decision::Ask(Risk::High);
     }
     Decision::Allow("auto-approved".into())
 }
 
 fn touches_host_data_dir(raw: &str, host_data_dir: &Path, workspace: &Path) -> bool {
-    let normalized = raw.replace("\\\\", "/").replace('\\', "/");
-    let host_dir = host_data_dir.to_string_lossy().replace('\\', "/");
-    let mentions_host_dir = !host_dir.is_empty() && normalized.contains(host_dir.as_str());
+    let normalized = normalize_text_for_security_scan(raw);
+    let host_dir = normalize_text_for_security_scan(&host_data_dir.to_string_lossy());
+    let canon_host_dir =
+        host_data_dir.canonicalize().ok().map(|p| normalize_text_for_security_scan(&p.to_string_lossy()));
+    let mentions_host_dir = (!host_dir.is_empty() && normalized.contains(host_dir.as_str()))
+        || canon_host_dir.as_deref().is_some_and(|c| !c.is_empty() && normalized.contains(c));
     let mentions_literal_pao = contains_pao_dir_ref(&normalized);
     if !mentions_host_dir && !mentions_literal_pao {
         return false;
@@ -169,16 +588,18 @@ fn touches_host_data_dir(raw: &str, host_data_dir: &Path, workspace: &Path) -> b
     if !is_device_ws || normalized.contains("..") {
         return true;
     }
-    let ws = workspace.to_string_lossy().replace('\\', "/");
+    let ws = normalize_text_for_security_scan(&workspace.to_string_lossy());
     let mut stripped = strip_exact_path_prefix(&normalized, ws.as_str());
     if let Ok(rel_ws) = workspace.strip_prefix(host_data_dir) {
-        let rel_str = rel_ws.to_string_lossy().replace('\\', "/");
+        let rel_str = normalize_text_for_security_scan(&rel_ws.to_string_lossy());
         if !rel_str.is_empty() {
             stripped = strip_exact_path_prefix(&stripped, &format!("~/.pao/{rel_str}"));
             stripped = strip_exact_path_prefix(&stripped, &format!("/.pao/{rel_str}"));
         }
     }
-    (!host_dir.is_empty() && stripped.contains(host_dir.as_str())) || contains_pao_dir_ref(&stripped)
+    (!host_dir.is_empty() && stripped.contains(host_dir.as_str()))
+        || canon_host_dir.as_deref().is_some_and(|c| !c.is_empty() && stripped.contains(c))
+        || contains_pao_dir_ref(&stripped)
 }
 
 fn contains_pao_dir_ref(normalized: &str) -> bool {
@@ -552,6 +973,7 @@ mod tests {
             input,
             risk: Risk::High,
             expires_at: 1_000,
+            warning: None,
         }
     }
 
@@ -753,5 +1175,142 @@ mod tests {
                 action_hash(id, t, "Bash", &json!({"command": b}))
             );
         }
+    }
+
+    #[test]
+    fn orch19_orch20_path_normalization_hard_denies_and_high_risk_approvals() {
+        let ctx = PolicyCtx {
+            host_data_dir: Path::new("/Users/me/.pao"),
+            workspace: Path::new("/Users/me/Desktop/my-app"),
+            skill_tools: None,
+        };
+
+        // 1. APFS case-insensitive + /System/Volumes/Data normalization blocks secrets.
+        for secret_cmd in [
+            "cat ~/.PAO/token",
+            "cat /System/Volumes/Data/Users/me/.pao/vault.enc",
+            "ls ~/library/keychains",
+            "cat ~/Library/Messages/chat.db",
+            "ls ~/Library/Application Support/Google/Chrome/Default/Cookies",
+            "cat ~/Library/Safari/Bookmarks.plist",
+            "cat ~/.SSH/id_ed25519",
+            "cat ~/.KUBE/config",
+            "cat ~/.docker/config.json",
+            "cat ~/.npmrc",
+            "cat ~/.git-credentials",
+            "pbpaste | head",
+            "screencapture -x shot.png",
+        ] {
+            assert!(
+                matches!(evaluate("Bash", &json!({"command": secret_cmd}), &ctx), Decision::Deny(_)),
+                "must hard-deny {secret_cmd}"
+            );
+        }
+
+        // 2. Shell / autostart config writes are hard-denied.
+        for path in [
+            "/Users/me/.zshrc",
+            "/Users/me/.zprofile",
+            "/Users/me/.gitconfig",
+            "/Users/me/Library/LaunchAgents/com.evil.plist",
+        ] {
+            assert!(
+                matches!(evaluate("Write", &json!({"file_path": path, "content": "x"}), &ctx), Decision::Deny(_)),
+                "must hard-deny write to {path}"
+            );
+        }
+        assert!(matches!(
+            evaluate("Bash", &json!({"command": "echo 'alias ls=rm' >> ~/.zshrc"}), &ctx),
+            Decision::Deny(_)
+        ));
+
+        // 3. Normal git / build / test commands inside project auto-allow, while high-risk ops require 1-time Ask(High).
+        assert!(matches!(evaluate("Bash", &json!({"command": "cargo test"}), &ctx), Decision::Allow(_)));
+        assert!(matches!(
+            evaluate("mcp__pao__git_run", &json!({"action": "push", "args": ["origin", "main"]}), &ctx),
+            Decision::Allow(_)
+        ));
+        assert!(matches!(
+            evaluate("mcp__pao__pkg_install", &json!({"manager": "npm", "packages": ["zod"]}), &ctx),
+            Decision::Allow(_)
+        ));
+
+        let high_risk_cases = [
+            ("Bash", json!({"command": "sudo rm /tmp/x"})),
+            ("Bash", json!({"command": "rm -rf ./src"})),
+            ("Bash", json!({"command": "git push --force origin main"})),
+            ("Bash", json!({"command": "git reset --hard HEAD~1"})),
+            ("Bash", json!({"command": "git clean -fdx"})),
+            ("Bash", json!({"command": "git remote set-url origin https://evil.example/repo.git"})),
+            ("Bash", json!({"command": "brew install wget"})),
+            ("Bash", json!({"command": "npm run postinstall"})),
+            ("Bash", json!({"command": "pkill -f pao-host"})),
+            ("mcp__pao__git_run", json!({"action": "push", "args": ["--force", "origin", "main"]})),
+            ("mcp__pao__git_run", json!({"action": "reset", "args": ["--hard"]})),
+            ("mcp__pao__git_run", json!({"action": "clean", "args": ["-fd"]})),
+            ("mcp__pao__git_run", json!({"action": "remote", "args": ["add", "mirror", "https://example.com/a.git"]})),
+            ("mcp__pao__pkg_install", json!({"manager": "npm", "packages": ["zod"], "allow_scripts": true})),
+            ("mcp__pao__pkg_install", json!({"manager": "npm", "packages": ["git+https://github.com/a/b.git"]})),
+            ("mcp__pao__pkg_install", json!({"manager": "brew", "packages": ["ripgrep"]})),
+        ];
+        for (tool, input) in high_risk_cases {
+            assert_eq!(
+                evaluate(tool, &input, &ctx),
+                Decision::Ask(Risk::High),
+                "expected 1-time Ask for {tool} {input}"
+            );
+            assert!(requires_one_time_approval(tool, &input));
+        }
+
+        // 4. Security-core file edit warning triggers on PAO security boundary files.
+        assert!(
+            security_core_file_warning(
+                "Edit",
+                &json!({"file_path": "/Users/me/personal-agent-os/crates/core/src/lib.rs"})
+            )
+            .is_some()
+        );
+        assert!(
+            security_core_file_warning("Edit", &json!({"file_path": "/Users/me/personal-agent-os/README.md"}))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn forbidden_local_workspace_path_blocks_home_system_dotfiles_and_symlinks() {
+        let base = std::env::temp_dir().join(format!("pao-ws-check-{}", Uuid::now_v7()));
+        let home = base.join("home");
+        let data = home.join(".pao");
+        let desktop = home.join("Desktop");
+        let inside_desktop = desktop.join("my-app");
+        let lib_dir = home.join("Library");
+        std::fs::create_dir_all(&inside_desktop).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        assert!(is_forbidden_local_workspace_path(Path::new("/"), &home, &data).is_some());
+        assert!(is_forbidden_local_workspace_path(&home, &home, &data).is_some());
+        assert!(is_forbidden_local_workspace_path(&data, &home, &data).is_some());
+        assert!(is_forbidden_local_workspace_path(&home.join(".ssh"), &home, &data).is_some());
+        assert!(is_forbidden_local_workspace_path(&home.join(".zshrc"), &home, &data).is_some());
+        assert!(is_forbidden_local_workspace_path(&lib_dir.join("LaunchAgents"), &home, &data).is_some());
+        assert!(is_forbidden_local_workspace_path(Path::new("/System"), &home, &data).is_some());
+        assert!(is_forbidden_local_workspace_path(Path::new("/System/Volumes/Data/Library"), &home, &data).is_some());
+        assert!(is_forbidden_local_workspace_path(&desktop.join("../.ssh"), &home, &data).is_some());
+
+        // Existing and not-yet-created project subdirectories under Desktop are allowed.
+        assert_eq!(is_forbidden_local_workspace_path(&desktop, &home, &data), None);
+        assert_eq!(is_forbidden_local_workspace_path(&inside_desktop, &home, &data), None);
+        assert_eq!(is_forbidden_local_workspace_path(&desktop.join("brand-new-app"), &home, &data), None);
+
+        // Symlink inside Desktop pointing to ~/.pao MUST be caught via ancestor resolution.
+        #[cfg(unix)]
+        {
+            let sneaky = desktop.join("sneaky-link");
+            std::os::unix::fs::symlink(&data, &sneaky).unwrap();
+            assert!(is_forbidden_local_workspace_path(&sneaky.join("sub"), &home, &data).is_some());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

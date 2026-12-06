@@ -10,6 +10,7 @@ udid="$1"
 : "${PAO_RELAY_URL:?set PAO_RELAY_URL}"
 echo "Running PAO UI UX regression gate..."
 cargo test -p pao-ui --lib --quiet
+cargo check --target aarch64-apple-ios -p pao-mobile --quiet
 invite="$(./target/release/pao-host pair | grep '^{')"
 out="target/ios-device"
 PAO_INVITE="$invite" PAO_WORKSPACE="${PAO_WORKSPACE:-}" \

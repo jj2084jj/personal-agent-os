@@ -4,8 +4,8 @@
 use crate::{Error, Result, Store, parse_uuid};
 use chrono::{DateTime, SecondsFormat, Utc};
 use pao_protocol::{
-    OfficeFeedItemWire, OfficeRoomStatus, OfficeRoomWire, OfficeScheduleWire, OfficeSnapshotWire, OfficeSubtaskWire,
-    OfficeTaskStatus, OfficeTaskWire, SessionId, SkillInfo, Uuid, WorkflowId,
+    EmployeeSubtaskWire, OfficeFeedItemWire, OfficeRoomStatus, OfficeRoomWire, OfficeScheduleWire, OfficeSnapshotWire,
+    OfficeSubtaskWire, OfficeTaskStatus, OfficeTaskWire, SessionId, SkillInfo, Uuid, WorkflowId,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,10 @@ const MAX_OFFICE_TITLE_CHARS: usize = 160;
 const MAX_OFFICE_DESC_CHARS: usize = 4000;
 const MAX_OFFICE_PROMPT_CHARS: usize = 8000;
 const MAX_OFFICE_ROOM_SKILLS: usize = 32;
+const MAX_EMPLOYEE_SUBTASKS: usize = 24;
+
+const SCHEDULE_COLUMNS: &str = "id, room_id, name, prompt, representative_skill, cron_expr, enabled, \
+    last_run_at, next_run_at, last_status, last_task_id, avatar_key, subtasks_json, favorite";
 
 const DEFAULT_ROOMS: &[(&str, &str, &str, &str)] = &[
     ("dev-room", "개발", "AI회사에 개발 직무를 담당한다.", "dev"),
@@ -38,8 +42,8 @@ pub struct WorkflowTaskUpsert {
     pub artifact_ids: Vec<String>,
 }
 
-/// Input payload for creating or updating a recurring AI Office schedule (`ORCH-14`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Input payload for creating or updating an AI Office employee / recurring schedule (`ORCH-14`, `UX-11`, `ORCH-18`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OfficeScheduleInput {
     pub schedule_id: Option<String>,
     pub room_id: String,
@@ -48,6 +52,9 @@ pub struct OfficeScheduleInput {
     pub representative_skill: Option<String>,
     pub cron_expr: String,
     pub enabled: bool,
+    pub avatar_key: Option<String>,
+    pub subtasks: Vec<EmployeeSubtaskWire>,
+    pub favorite: Option<bool>,
 }
 
 /// Input payload for saving a blog draft strictly scoped to `author_id`.
@@ -221,9 +228,81 @@ fn row_to_feed_item(r: &Row<'_>) -> Result<OfficeFeedItemWire> {
     })
 }
 
+pub(crate) fn ensure_office_schedules_columns(conn: &Connection) -> Result<()> {
+    let existing: HashSet<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(office_schedules)")?;
+        stmt.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<HashSet<String>>>()?
+    };
+    for (col, ddl) in [
+        ("avatar_key", "ALTER TABLE office_schedules ADD COLUMN avatar_key TEXT NOT NULL DEFAULT ''"),
+        ("subtasks_json", "ALTER TABLE office_schedules ADD COLUMN subtasks_json TEXT NOT NULL DEFAULT '[]'"),
+        ("favorite", "ALTER TABLE office_schedules ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !existing.contains(col) {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_employee_subtasks(raw: String, col: usize) -> Result<Vec<EmployeeSubtaskWire>> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw).map_err(|e| Error::FromSqlConversionFailure(col, Type::Text, Box::new(e)))
+}
+
+fn sanitize_employee_subtasks(subtasks: &[EmployeeSubtaskWire]) -> Result<Vec<EmployeeSubtaskWire>> {
+    if subtasks.len() > MAX_EMPLOYEE_SUBTASKS {
+        return Err(invalid_input(format!("employee subtasks exceed maximum count of {MAX_EMPLOYEE_SUBTASKS}")));
+    }
+    let mut out = Vec::with_capacity(subtasks.len());
+    for (idx, step) in subtasks.iter().enumerate() {
+        let title = step.title.trim();
+        let prompt = step.prompt.trim();
+        if title.is_empty() && prompt.is_empty() {
+            continue;
+        }
+        let eff_title = if title.is_empty() { prompt.chars().take(60).collect::<String>() } else { title.to_string() };
+        let eff_prompt = if prompt.is_empty() { eff_title.clone() } else { prompt.to_string() };
+        validate_max_chars(&eff_title, MAX_OFFICE_TITLE_CHARS, "employee subtask title")?;
+        validate_max_chars(&eff_prompt, MAX_OFFICE_PROMPT_CHARS, "employee subtask prompt")?;
+        let id = {
+            let trimmed = step.id.trim();
+            if trimmed.is_empty() { format!("step-{}", idx + 1) } else { validate_entity_id(trimmed, "subtask_id")? }
+        };
+        let assignee_employee_id = step
+            .assignee_employee_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| validate_entity_id(s, "assignee_employee_id"))
+            .transpose()?;
+        let depends_on = dedup_trimmed(&step.depends_on);
+        let input_contract =
+            step.input_contract.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let output_contract =
+            step.output_contract.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        out.push(EmployeeSubtaskWire {
+            id,
+            title: eff_title,
+            prompt: eff_prompt,
+            assignee_employee_id,
+            depends_on,
+            input_contract,
+            output_contract,
+        });
+    }
+    Ok(out)
+}
+
 fn row_to_schedule(r: &Row<'_>) -> Result<OfficeScheduleWire> {
     let last_run_at = r.get::<_, Option<String>>(7)?.map(|s| parse_utc(s, 7)).transpose()?;
     let next_run_at = r.get::<_, Option<String>>(8)?.map(|s| parse_utc(s, 8)).transpose()?;
+    let avatar_key: String = r.get(11)?;
+    let subtasks = parse_employee_subtasks(r.get(12)?, 12)?;
+    let total_steps = subtasks.len() as u32;
+    let favorite = r.get::<_, i64>(13)? != 0;
     Ok(OfficeScheduleWire {
         id: r.get(0)?,
         room_id: r.get(1)?,
@@ -236,6 +315,14 @@ fn row_to_schedule(r: &Row<'_>) -> Result<OfficeScheduleWire> {
         next_run_at,
         last_status: r.get(9)?,
         last_task_id: r.get(10)?,
+        avatar_key,
+        subtasks,
+        favorite,
+        is_running: false,
+        completed_steps: 0,
+        total_steps,
+        active_session_id: None,
+        active_step_title: None,
     })
 }
 
@@ -965,7 +1052,20 @@ impl Store {
     pub fn save_office_schedule(&self, input: &OfficeScheduleInput, now: DateTime<Utc>) -> Result<OfficeScheduleWire> {
         let room_id = input.room_id.trim();
         let name = input.name.trim();
-        let prompt = input.prompt.trim();
+        let subtasks = sanitize_employee_subtasks(&input.subtasks)?;
+        let prompt = {
+            let trimmed = input.prompt.trim();
+            if trimmed.is_empty() && !subtasks.is_empty() {
+                subtasks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("{}) {}", i + 1, s.title))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                trimmed.to_string()
+            }
+        };
         let cron_expr = input.cron_expr.trim();
         if name.is_empty() {
             return Err(invalid_input("office schedule name must not be empty"));
@@ -974,7 +1074,7 @@ impl Store {
         if prompt.is_empty() {
             return Err(invalid_input("office schedule prompt must not be empty"));
         }
-        validate_max_chars(prompt, MAX_OFFICE_PROMPT_CHARS, "office schedule prompt")?;
+        validate_max_chars(&prompt, MAX_OFFICE_PROMPT_CHARS, "office schedule prompt")?;
         pao_core::validate_cron_expr(cron_expr)
             .map_err(|err| invalid_input(format!("invalid cron expression `{cron_expr}`: {err}")))?;
 
@@ -995,6 +1095,7 @@ impl Store {
             Some(explicit) => validate_entity_id(explicit, "schedule_id")?,
             None => format!("sched-{}", Uuid::now_v7()),
         };
+        let subtasks_json = serde_json::to_string(&subtasks).expect("EmployeeSubtaskWire serializes");
 
         let tx = self.conn.unchecked_transaction()?;
         if !room_exists(&tx, room_id)? {
@@ -1003,23 +1104,40 @@ impl Store {
 
         let now_str = format_utc(now);
         let next_str = next_run_at.map(format_utc);
-        let exists: Option<i64> =
-            tx.query_row("SELECT 1 FROM office_schedules WHERE id = ?1", [&id], |r| r.get(0)).optional()?;
+        let existing: Option<(String, i64)> = tx
+            .query_row("SELECT avatar_key, favorite FROM office_schedules WHERE id = ?1", [&id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
 
-        if exists.is_some() {
+        let avatar_key = match &input.avatar_key {
+            Some(raw) => raw.trim().to_string(),
+            None => existing.as_ref().map(|(k, _)| k.clone()).unwrap_or_default(),
+        };
+        validate_max_chars(&avatar_key, 64, "employee avatar_key")?;
+        let favorite = match input.favorite {
+            Some(f) => i64::from(f),
+            None => existing.as_ref().map(|(_, fav)| *fav).unwrap_or(0),
+        };
+
+        if existing.is_some() {
             tx.execute(
                 "UPDATE office_schedules
                  SET room_id = ?1, name = ?2, prompt = ?3, representative_skill = ?4,
-                     cron_expr = ?5, enabled = ?6, next_run_at = ?7, updated_at = ?8
-                 WHERE id = ?9",
+                     cron_expr = ?5, enabled = ?6, next_run_at = ?7, avatar_key = ?8,
+                     subtasks_json = ?9, favorite = ?10, updated_at = ?11
+                 WHERE id = ?12",
                 params![
                     room_id,
                     name,
-                    prompt,
+                    &prompt,
                     &representative_skill,
                     cron_expr,
                     i64::from(input.enabled),
                     &next_str,
+                    &avatar_key,
+                    &subtasks_json,
+                    favorite,
                     &now_str,
                     &id,
                 ],
@@ -1028,46 +1146,36 @@ impl Store {
             tx.execute(
                 "INSERT INTO office_schedules (
                     id, room_id, name, prompt, representative_skill, cron_expr, enabled,
-                    last_run_at, next_run_at, last_status, last_task_id, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, NULL, NULL, ?9, ?10)",
+                    last_run_at, next_run_at, last_status, last_task_id, avatar_key, subtasks_json, favorite,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, NULL, NULL, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     &id,
                     room_id,
                     name,
-                    prompt,
+                    &prompt,
                     &representative_skill,
                     cron_expr,
                     i64::from(input.enabled),
                     &next_str,
+                    &avatar_key,
+                    &subtasks_json,
+                    favorite,
                     &now_str,
                     &now_str,
                 ],
             )?;
         }
 
-        let schedule = tx.query_row(
-            "SELECT id, room_id, name, prompt, representative_skill, cron_expr, enabled,
-                    last_run_at, next_run_at, last_status, last_task_id
-             FROM office_schedules
-             WHERE id = ?1",
-            [&id],
-            row_to_schedule,
-        )?;
+        let sql = format!("SELECT {SCHEDULE_COLUMNS} FROM office_schedules WHERE id = ?1");
+        let schedule = tx.query_row(&sql, [&id], row_to_schedule)?;
         tx.commit()?;
         Ok(schedule)
     }
 
     pub fn get_office_schedule(&self, schedule_id: &str) -> Result<Option<OfficeScheduleWire>> {
-        self.conn
-            .query_row(
-                "SELECT id, room_id, name, prompt, representative_skill, cron_expr, enabled,
-                        last_run_at, next_run_at, last_status, last_task_id
-                 FROM office_schedules
-                 WHERE id = ?1",
-                [schedule_id],
-                row_to_schedule,
-            )
-            .optional()
+        let sql = format!("SELECT {SCHEDULE_COLUMNS} FROM office_schedules WHERE id = ?1");
+        self.conn.query_row(&sql, [schedule_id], row_to_schedule).optional()
     }
 
     pub fn delete_office_schedule(&self, schedule_id: &str) -> Result<bool> {
@@ -1078,13 +1186,12 @@ impl Store {
     /// Returns enabled schedules whose `next_run_at <= now`, ordered earliest-due first.
     /// Returns an empty vector when no enabled schedules are due (`idle_llm_calls = 0`).
     pub fn due_office_schedules(&self, now: DateTime<Utc>) -> Result<Vec<OfficeScheduleWire>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, room_id, name, prompt, representative_skill, cron_expr, enabled,
-                    last_run_at, next_run_at, last_status, last_task_id
-             FROM office_schedules
+        let sql = format!(
+            "SELECT {SCHEDULE_COLUMNS} FROM office_schedules
              WHERE enabled = 1 AND next_run_at IS NOT NULL
-             ORDER BY next_run_at ASC, id ASC",
-        )?;
+             ORDER BY next_run_at ASC, id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_schedule)?.collect::<Result<Vec<_>>>()?;
         Ok(rows.into_iter().filter(|sched| sched.next_run_at.is_some_and(|next| next <= now)).collect())
     }
@@ -1222,12 +1329,8 @@ impl Store {
         };
 
         let schedules = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, room_id, name, prompt, representative_skill, cron_expr, enabled,
-                        last_run_at, next_run_at, last_status, last_task_id
-                 FROM office_schedules
-                 ORDER BY created_at ASC, id ASC",
-            )?;
+            let sql = format!("SELECT {SCHEDULE_COLUMNS} FROM office_schedules ORDER BY created_at ASC, id ASC");
+            let mut stmt = self.conn.prepare(&sql)?;
             stmt.query_map([], row_to_schedule)?.collect::<Result<Vec<_>>>()?
         };
 
@@ -1550,6 +1653,7 @@ mod tests {
                     representative_skill: None,
                     cron_expr: "0 9 * * 1".into(),
                     enabled: true,
+                    ..Default::default()
                 },
                 now,
             )
@@ -1684,6 +1788,7 @@ mod tests {
                     representative_skill: Some("blog-pm".into()),
                     cron_expr: bad_cron.into(),
                     enabled: true,
+                    ..Default::default()
                 },
                 t0,
             );
@@ -1701,6 +1806,7 @@ mod tests {
                     representative_skill: Some("blog-pm".into()),
                     cron_expr: "0 9 * * *".into(),
                     enabled: true,
+                    ..Default::default()
                 },
                 t0,
             )
@@ -1719,6 +1825,7 @@ mod tests {
                     representative_skill: None,
                     cron_expr: "* * * * *".into(),
                     enabled: false,
+                    ..Default::default()
                 },
                 t0,
             )
@@ -1894,6 +2001,7 @@ mod tests {
                         representative_skill: None,
                         cron_expr: "0 9 * * *".into(),
                         enabled: true,
+                        ..Default::default()
                     },
                     now,
                 )
@@ -1910,6 +2018,7 @@ mod tests {
                         representative_skill: None,
                         cron_expr: "0 9 * * *".into(),
                         enabled: true,
+                        ..Default::default()
                     },
                     now,
                 )
@@ -1926,6 +2035,7 @@ mod tests {
                         representative_skill: None,
                         cron_expr: "0 9 * * *".into(),
                         enabled: true,
+                        ..Default::default()
                     },
                     now,
                 )
@@ -1942,10 +2052,41 @@ mod tests {
                         representative_skill: Some("Invalid Skill!".into()),
                         cron_expr: "0 9 * * *".into(),
                         enabled: true,
+                        ..Default::default()
                     },
                     now,
                 )
                 .is_err()
         );
+        // Subtask-based employee saves without explicit prompt, preserves collaboration fields, and survives partial updates.
+        let emp = store
+            .save_office_schedule(
+                &OfficeScheduleInput {
+                    schedule_id: None,
+                    room_id: "dev-room".into(),
+                    name: "배포 담당 직원".into(),
+                    prompt: "".into(),
+                    representative_skill: None,
+                    cron_expr: "0 9 * * *".into(),
+                    enabled: false,
+                    avatar_key: Some("emp-coder".into()),
+                    subtasks: vec![EmployeeSubtaskWire {
+                        id: "s1".into(),
+                        title: "테스트 실행".into(),
+                        prompt: "cargo test를 실행한다".into(),
+                        assignee_employee_id: Some("emp-dev-1".into()),
+                        depends_on: vec![],
+                        input_contract: Some("branch".into()),
+                        output_contract: Some("test-report".into()),
+                    }],
+                    favorite: Some(true),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(emp.avatar_key, "emp-coder");
+        assert!(emp.favorite);
+        assert_eq!(emp.total_steps, 1);
+        assert_eq!(emp.subtasks[0].output_contract.as_deref(), Some("test-report"));
     }
 }

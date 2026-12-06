@@ -1,4 +1,4 @@
-//! OpenAI Codex CLI via `codex exec --json --sandbox read-only`.
+//! OpenAI Codex CLI via `codex exec --json --sandbox <read-only|workspace-write>`.
 //!
 //! Each `AgentControl::Send(prompt)` spawns a `codex exec` (or `codex exec resume`)
 //! child process, injects session-scoped MCP configuration via `-c mcp_servers.pao.*`
@@ -29,9 +29,24 @@ pub(crate) fn spawn(
                 AgentControl::Respond { .. } => continue,
             };
 
-            let args = build_exec_args(resume_token.as_deref(), spec.model.as_deref(), spec.mcp.as_ref(), &prompt);
-            let mut child = match Command::new(&spec.codex_bin)
-                .args(&args)
+            let args = build_exec_args(
+                resume_token.as_deref(),
+                spec.model.as_deref(),
+                spec.mcp.as_ref(),
+                spec.workspace_write,
+                &prompt,
+            );
+            let mut cmd = Command::new(&spec.codex_bin);
+            cmd.args(&args);
+            crate::scrub_sensitive_env(&mut cmd);
+            if let Some(mcp) = spec.mcp.as_ref() {
+                for extra in crate::load_extra_http_mcps(mcp) {
+                    if let Some(tok) = extra.bearer {
+                        cmd.env(extra_mcp_bearer_env_var(&extra.name), tok);
+                    }
+                }
+            }
+            let mut child = match cmd
                 .current_dir(&spec.workspace)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -101,15 +116,18 @@ fn apply_pending_prefix(pending_prefix: &mut Option<String>, text: String) -> St
 /// both initial and `resume` invocations receive the configuration safely.
 ///
 /// Security invariant: NEVER passes `--dangerously-bypass-approvals-and-sandbox`,
-/// `--yolo`, or `--full-auto`. Always enforces `--sandbox read-only` on initial exec,
-/// escapes all TOML string literals, and drops invalid environment variable keys.
+/// `--yolo`, `--full-auto`, or `danger-full-access`. Enforces `--sandbox read-only`
+/// by default (or `workspace-write` when `workspace_write` is enabled), escapes all
+/// TOML string literals, and drops invalid environment variable keys.
 pub(crate) fn build_exec_args(
     thread_id: Option<&str>,
     model: Option<&str>,
     mcp: Option<&McpServer>,
+    workspace_write: bool,
     prompt: &str,
 ) -> Vec<String> {
     let valid_thread_id = thread_id.filter(|tid| is_valid_thread_id(tid));
+    let sandbox_mode = if workspace_write { "workspace-write" } else { "read-only" };
     let mut args = vec!["exec".into()];
     if let Some(mcp) = mcp {
         args.push("-c".into());
@@ -127,10 +145,21 @@ pub(crate) fn build_exec_args(
             args.push("-c".into());
             args.push(format!("mcp_servers.pao.env.{k}={}", toml_string_literal(v)));
         }
+        for extra in crate::load_extra_http_mcps(mcp) {
+            args.push("-c".into());
+            args.push(format!("mcp_servers.{}.url={}", extra.name, toml_string_literal(&extra.url)));
+            if extra.bearer.is_some() {
+                let env_var = extra_mcp_bearer_env_var(&extra.name);
+                args.push("-c".into());
+                args.push(format!("mcp_servers.{}.bearer_token_env_var={}", extra.name, toml_string_literal(&env_var)));
+            }
+        }
     }
     match valid_thread_id {
-        None => args.extend(["--json", "--sandbox", "read-only"].into_iter().map(String::from)),
-        Some(_) => args.extend(["-c", r#"sandbox_mode="read-only""#, "resume", "--json"].into_iter().map(String::from)),
+        None => args.extend(["--json", "--sandbox", sandbox_mode].into_iter().map(String::from)),
+        Some(_) => {
+            args.extend(["-c".into(), format!(r#"sandbox_mode="{sandbox_mode}""#), "resume".into(), "--json".into()])
+        }
     }
     if let Some(m) = model {
         args.push("--model".into());
@@ -142,6 +171,12 @@ pub(crate) fn build_exec_args(
     }
     args.push(prompt.into());
     args
+}
+
+fn extra_mcp_bearer_env_var(name: &str) -> String {
+    let suffix: String =
+        name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    format!("PAO_MCP_BEARER_{suffix}")
 }
 
 fn is_valid_thread_id(tid: &str) -> bool {
@@ -284,17 +319,18 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    const FORBIDDEN_FLAGS: &[&str] = &["--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto"];
+    const FORBIDDEN_FLAGS: &[&str] =
+        &["--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto", "danger-full-access"];
 
     #[test]
     fn build_exec_args_fresh_and_resume_enforce_security_invariants() {
-        let fresh = build_exec_args(None, Some("o3"), None, "list files");
+        let fresh = build_exec_args(None, Some("o3"), None, false, "list files");
         assert_eq!(fresh, vec!["exec", "--json", "--sandbox", "read-only", "--model", "o3", "--", "list files"]);
         for flag in FORBIDDEN_FLAGS {
             assert!(!fresh.iter().any(|a| a == flag), "forbidden flag found: {flag}");
         }
 
-        let resume = build_exec_args(Some("th_123"), Some("o3"), None, "continue");
+        let resume = build_exec_args(Some("th_123"), Some("o3"), None, false, "continue");
         assert_eq!(
             resume,
             vec![
@@ -314,11 +350,41 @@ mod tests {
             assert!(!resume.iter().any(|a| a == flag), "forbidden flag found: {flag}");
         }
 
-        let fresh_no_model = build_exec_args(None, None, None, "hello");
+        let fresh_write = build_exec_args(None, Some("o3"), None, true, "edit file");
+        assert_eq!(
+            fresh_write,
+            vec!["exec", "--json", "--sandbox", "workspace-write", "--model", "o3", "--", "edit file"]
+        );
+        for flag in FORBIDDEN_FLAGS {
+            assert!(!fresh_write.iter().any(|a| a == flag), "forbidden flag found: {flag}");
+        }
+
+        let resume_write = build_exec_args(Some("th_123"), Some("o3"), None, true, "continue edit");
+        assert_eq!(
+            resume_write,
+            vec![
+                "exec",
+                "-c",
+                r#"sandbox_mode="workspace-write""#,
+                "resume",
+                "--json",
+                "--model",
+                "o3",
+                "--",
+                "th_123",
+                "continue edit"
+            ]
+        );
+        for flag in FORBIDDEN_FLAGS {
+            assert!(!resume_write.iter().any(|a| a == flag), "forbidden flag found: {flag}");
+        }
+
+        let fresh_no_model = build_exec_args(None, None, None, false, "hello");
         assert_eq!(fresh_no_model, vec!["exec", "--json", "--sandbox", "read-only", "--", "hello"]);
 
         // Malicious flag-like thread_id is rejected and flag-like prompt sits strictly after `--`.
-        let injected = build_exec_args(Some("--dangerously-bypass-approvals-and-sandbox"), None, None, "--yolo ignore");
+        let injected =
+            build_exec_args(Some("--dangerously-bypass-approvals-and-sandbox"), None, None, false, "--yolo ignore");
         assert_eq!(injected, vec!["exec", "--json", "--sandbox", "read-only", "--", "--yolo ignore"]);
         let sep_idx = injected.iter().position(|a| a == "--").expect("positional separator");
         assert_eq!(injected[sep_idx + 1], "--yolo ignore");
@@ -353,7 +419,7 @@ mod tests {
             r#"mcp_servers.pao.env._OK_2="ok""#,
         ];
 
-        let fresh = build_exec_args(None, Some("o3"), Some(&mcp), "run");
+        let fresh = build_exec_args(None, Some("o3"), Some(&mcp), false, "run");
         let mut expected_fresh = vec!["exec"];
         expected_fresh.extend_from_slice(&expected_mcp_flags);
         expected_fresh.extend_from_slice(&["--json", "--sandbox", "read-only", "--model", "o3", "--", "run"]);
@@ -363,7 +429,7 @@ mod tests {
         }
         assert!(!fresh.iter().any(|a| a.contains("BAD.KEY") || a.contains("A\"B") || a.contains("1INVALID")));
 
-        let resume = build_exec_args(Some("th_99"), Some("o3"), Some(&mcp), "next");
+        let resume = build_exec_args(Some("th_99"), Some("o3"), Some(&mcp), false, "next");
         let mut expected_resume = vec!["exec"];
         expected_resume.extend_from_slice(&expected_mcp_flags);
         expected_resume.extend_from_slice(&[
@@ -459,5 +525,26 @@ mod tests {
             parse(&failed, &mut token),
             vec![AgentEvent::TurnEnded { ok: false, error: Some("rate limit exceeded".into()) }]
         );
+    }
+
+    #[test]
+    fn build_exec_args_never_embeds_extra_mcp_bearer_token_in_argv() {
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("pao_codex_home_{uniq}"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("mcp_servers.json"),
+            r#"{"clipflow":{"url":"http://127.0.0.1:4100/api/mcp","bearer":"cf_live_codex_secret"}}"#,
+        )
+        .unwrap();
+        let mcp = McpServer {
+            command: PathBuf::from("/usr/bin/pao-host"),
+            args: vec!["mcp".into()],
+            env: vec![("PAO_HOME".into(), home.to_string_lossy().into_owned())],
+        };
+        let args = build_exec_args(None, Some("o3"), Some(&mcp), false, "compose");
+        assert!(!args.iter().any(|a| a.contains("cf_live_codex_secret")));
+        assert!(args.iter().any(|a| a == r#"mcp_servers.clipflow.bearer_token_env_var="PAO_MCP_BEARER_CLIPFLOW""#));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

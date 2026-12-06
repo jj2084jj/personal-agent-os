@@ -1,12 +1,56 @@
 //! Claude Code via `claude -p --input-format stream-json --output-format stream-json`.
 //! Message shapes are the ones measured in docs/FEASIBILITY.md §2.
 
-use crate::{AgentControl, AgentEvent, StartSpec};
+use crate::{AgentControl, AgentEvent, McpServer, StartSpec};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+struct TempMcpFileGuard(PathBuf);
+
+impl Drop for TempMcpFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn build_mcp_config_value(mcp: &McpServer) -> Value {
+    let env: serde_json::Map<String, Value> = mcp.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+    let mut servers = serde_json::Map::new();
+    servers.insert("pao".into(), json!({ "type": "stdio", "command": mcp.command, "args": mcp.args, "env": env }));
+    for extra in crate::load_extra_http_mcps(mcp) {
+        let mut entry = json!({ "type": "http", "url": extra.url });
+        if let Some(tok) = extra.bearer {
+            entry["headers"] = json!({ "Authorization": format!("Bearer {tok}") });
+        }
+        servers.insert(extra.name, entry);
+    }
+    json!({ "mcpServers": servers })
+}
+
+fn write_mcp_config_file(mcp: &McpServer) -> std::io::Result<TempMcpFileGuard> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let path = std::env::temp_dir().join(format!("pao-claude-mcp-{}-{nanos}-{seq}.json", std::process::id()));
+    let body = build_mcp_config_value(mcp).to_string();
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        f.write_all(body.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, body)?;
+    }
+    Ok(TempMcpFileGuard(path))
+}
 
 pub(crate) fn spawn(
     spec: StartSpec,
@@ -22,12 +66,9 @@ pub(crate) fn spawn(
         // auto-approve tools without asking the host. Same for hooks and MCP servers.
         .args(["--setting-sources", "", "--strict-mcp-config"])
         .args(["--settings", &sandbox_settings(&spec.deny_read).to_string()]);
-    if let Some(mcp) = &spec.mcp {
-        let env: serde_json::Map<String, Value> = mcp.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-        let config = json!({ "mcpServers": { "pao": {
-            "type": "stdio", "command": mcp.command, "args": mcp.args, "env": env,
-        } } });
-        cmd.args(["--mcp-config", &config.to_string()]);
+    let mcp_guard = spec.mcp.as_ref().map(write_mcp_config_file).transpose()?;
+    if let Some(guard) = &mcp_guard {
+        cmd.arg("--mcp-config").arg(&guard.0);
     }
     if let Some(p) = &spec.append_system_prompt {
         cmd.args(["--append-system-prompt", p]);
@@ -38,6 +79,7 @@ pub(crate) fn spawn(
     if let Some(r) = &spec.resume_token {
         cmd.args(["--resume", r]);
     }
+    crate::scrub_sensitive_env(&mut cmd);
     let mut child = cmd
         .current_dir(&spec.workspace)
         .stdin(Stdio::piped())
@@ -49,6 +91,7 @@ pub(crate) fn spawn(
     let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
 
     tokio::spawn(async move {
+        let _mcp_guard = mcp_guard;
         loop {
             tokio::select! {
                 ctrl = control.recv() => {
@@ -96,8 +139,7 @@ const ASK_TOOLS: &[&str] = &[
 ];
 
 fn sandbox_settings(deny_read: &[std::path::PathBuf]) -> Value {
-    let mut deny: Vec<String> =
-        ["~/.ssh", "~/.aws", "~/.gnupg", "~/Library/Keychains", "~/.claude", "~/.codex"].map(String::from).into();
+    let mut deny = crate::default_sandbox_deny_read();
     deny.extend(deny_read.iter().map(|p| p.display().to_string()));
     json!({
         "sandbox": {
@@ -107,7 +149,7 @@ fn sandbox_settings(deny_read: &[std::path::PathBuf]) -> Value {
             "filesystem": { "denyRead": deny },
             "network": {
                 "allowLocalBinding": true,
-                "allowAllUnixSockets": true
+                "allowAllUnixSockets": false
             }
         },
         // Without explicit ask rules Claude Code auto-allows "read-only" commands
@@ -261,5 +303,49 @@ mod tests {
         });
         assert_eq!(allow["response"]["response"]["updatedInput"], json!({"command":"ls"}));
         assert_eq!(allow["response"]["request_id"], "r1");
+    }
+
+    #[test]
+    fn sandbox_settings_blocks_unix_sockets_and_protects_browser_and_keychain_paths() {
+        let s = sandbox_settings(&[std::path::PathBuf::from("/Users/me/.pao")]);
+        assert_eq!(s["sandbox"]["enabled"], true);
+        assert_eq!(s["sandbox"]["allowUnsandboxedCommands"], false);
+        assert_eq!(s["sandbox"]["network"]["allowAllUnixSockets"], false);
+        let deny = s["sandbox"]["filesystem"]["denyRead"].as_array().unwrap();
+        assert!(deny.iter().any(|v| v == "/Users/me/.pao"));
+        assert!(deny.iter().any(|v| v == "~/Library/Keychains"));
+        assert!(deny.iter().any(|v| v == "~/Library/Messages"));
+        assert!(deny.iter().any(|v| v == "~/Library/Application Support/Google/Chrome"));
+    }
+
+    #[test]
+    fn mcp_config_file_keeps_bearer_token_out_of_argv_with_0600_mode() {
+        let uniq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("pao_claude_home_{uniq}"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("mcp_servers.json"),
+            r#"{"clipflow":{"url":"http://127.0.0.1:4100/api/mcp","bearer":"cf_live_secret_xyz"}}"#,
+        )
+        .unwrap();
+        let mcp = McpServer {
+            command: PathBuf::from("/usr/bin/pao-host"),
+            args: vec!["mcp".into()],
+            env: vec![("PAO_HOME".into(), home.to_string_lossy().into_owned())],
+        };
+        let guard = write_mcp_config_file(&mcp).expect("write temp mcp config");
+        let path = guard.0.clone();
+        assert!(!path.to_string_lossy().contains("cf_live_secret_xyz"));
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("Bearer cf_live_secret_xyz"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        drop(guard);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

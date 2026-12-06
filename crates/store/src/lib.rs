@@ -462,6 +462,9 @@ impl Store {
                 next_run_at TEXT,
                 last_status TEXT,
                 last_task_id TEXT,
+                avatar_key TEXT NOT NULL DEFAULT '',
+                subtasks_json TEXT NOT NULL DEFAULT '[]',
+                favorite INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
              );
@@ -481,6 +484,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS idx_blog_drafts_author_updated
                 ON blog_drafts (author_id, updated_at DESC);",
         )?;
+        office::ensure_office_schedules_columns(&conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
     }
