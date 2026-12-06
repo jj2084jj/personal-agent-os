@@ -274,10 +274,9 @@ async fn dispatch_command(
         }
         (OwnershipScope::Device { device_id, .. }, Command::CreateSession { agent, model, workspace }) => {
             let strict = role.has_paired_identity();
-            let is_own_device_ws =
-                device_id_from_workspace(&workspace, &gateway.data_dir).as_deref() == Some(device_id.as_str());
+            let is_device_ws = device_id_from_workspace(&workspace, &gateway.data_dir).is_some();
             let ws = if device_local_cli_control(&gateway.data_dir, role)
-                && !is_own_device_ws
+                && !is_device_ws
                 && !workspace.as_os_str().is_empty()
                 && workspace != std::path::Path::new(".")
             {
@@ -286,7 +285,8 @@ async fn dispatch_command(
                     Err(e) => return e,
                 }
             } else {
-                match resolve_device_workspace(&gateway.data_dir, device_id, &workspace, strict) {
+                let req_ws = if is_device_ws { std::path::Path::new("") } else { workspace.as_path() };
+                match resolve_device_workspace(&gateway.data_dir, device_id, req_ws, strict) {
                     Ok(ws) => ws,
                     Err(e) => return e,
                 }
@@ -301,10 +301,9 @@ async fn dispatch_command(
                 };
             }
             let strict = role.has_paired_identity();
-            let is_own_device_ws =
-                device_id_from_workspace(&workflow.workspace, &gateway.data_dir).as_deref() == Some(device_id.as_str());
+            let is_device_ws = device_id_from_workspace(&workflow.workspace, &gateway.data_dir).is_some();
             let ws = if device_local_cli_control(&gateway.data_dir, role)
-                && !is_own_device_ws
+                && !is_device_ws
                 && !workflow.workspace.as_os_str().is_empty()
                 && workflow.workspace != std::path::Path::new(".")
             {
@@ -313,7 +312,8 @@ async fn dispatch_command(
                     Err(e) => return e,
                 }
             } else {
-                match resolve_device_workspace(&gateway.data_dir, device_id, &workflow.workspace, strict) {
+                let req_ws = if is_device_ws { std::path::Path::new("") } else { workflow.workspace.as_path() };
+                match resolve_device_workspace(&gateway.data_dir, device_id, req_ws, strict) {
                     Ok(ws) => ws,
                     Err(e) => return e,
                 }
