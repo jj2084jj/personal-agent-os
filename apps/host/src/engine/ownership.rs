@@ -28,13 +28,16 @@ pub(crate) fn is_safe_device_id(id: &str) -> bool {
 }
 
 pub(crate) fn device_id_from_workspace(path: &Path, data_dir: &Path) -> Option<String> {
+    let expanded = expand_tilde_path(path, &host_home_dir());
     let canon_data = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
-    for base in [data_dir, canon_data.as_path()] {
-        let root = base.join("device-workspaces");
-        let Ok(rel) = path.strip_prefix(&root) else { continue };
-        let Some(Component::Normal(first)) = rel.components().next() else { continue };
-        if let Some(s) = first.to_str().filter(|s| is_safe_device_id(s)) {
-            return Some(s.to_string());
+    for candidate in [path, expanded.as_path()] {
+        for base in [data_dir, canon_data.as_path()] {
+            let root = base.join("device-workspaces");
+            let Ok(rel) = candidate.strip_prefix(&root) else { continue };
+            let Some(Component::Normal(first)) = rel.components().next() else { continue };
+            if let Some(s) = first.to_str().filter(|s| is_safe_device_id(s)) {
+                return Some(s.to_string());
+            }
         }
     }
     None

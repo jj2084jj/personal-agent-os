@@ -164,6 +164,9 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
                 let reply = match parse(m) {
                     Some(ClientMsg::Command { cmd_id, cmd }) => {
                         let outcome = dispatch_command(&ctx.gateway, &role, &scope, cmd_id, cmd).await;
+                        if let Outcome::Err { code, ref message } = outcome {
+                            tracing::warn!(?role, ?code, %message, "gateway command rejected");
+                        }
                         HostMsg::CommandResult { cmd_id, outcome }
                     }
                     Some(ClientMsg::Query { query: Query::BrowserFrameAck, .. }) => {
@@ -274,7 +277,9 @@ async fn dispatch_command(
         }
         (OwnershipScope::Device { device_id, .. }, Command::CreateSession { agent, model, workspace }) => {
             let strict = role.has_paired_identity();
-            let is_device_ws = device_id_from_workspace(&workspace, &gateway.data_dir).is_some();
+            let is_ephemeral_office_ws = workspace.to_string_lossy().contains("pao-office-schedules");
+            let is_device_ws =
+                device_id_from_workspace(&workspace, &gateway.data_dir).is_some() || is_ephemeral_office_ws;
             let ws = if device_local_cli_control(&gateway.data_dir, role)
                 && !is_device_ws
                 && !workspace.as_os_str().is_empty()
