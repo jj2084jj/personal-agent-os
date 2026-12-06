@@ -8,7 +8,9 @@ pub use auth::{DeviceIdentity, DeviceSessions};
 use auth::{Role, ct_eq, device_local_cli_control, device_office_access, lookup_device_session};
 use query::query_result;
 
-use crate::engine::{EngineHandle, OwnershipScope, resolve_device_workspace, resolve_local_cli_workspace};
+use crate::engine::{
+    EngineHandle, OwnershipScope, device_id_from_workspace, resolve_device_workspace, resolve_local_cli_workspace,
+};
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
@@ -137,48 +139,15 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
     {
         return;
     }
-    for ev in sub.backlog.drain(..) {
-        if !ctx.gateway.engine.can_access(&scope, ev.session_id) {
-            continue;
-        }
-        if !send(&mut socket, &HostMsg::Event(ev)).await {
-            return;
-        }
-    }
+    let mut backlog: std::collections::VecDeque<Event> =
+        sub.backlog.into_iter().filter(|ev| ctx.gateway.engine.can_access(&scope, ev.session_id)).collect();
 
     let mut last_seen = Instant::now();
     let mut idle = tokio::time::interval(Duration::from_secs(15));
     let mut watch: Option<crate::live_view::Watch> = None;
     loop {
         tokio::select! {
-            Some(frame) = async {
-                match watch.as_mut() {
-                    Some(w) => w.frames.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => if !send(&mut socket, &frame).await { return },
-            live = sub.live.recv() => match live {
-                Ok(m) => {
-                    let visible = match &m {
-                        HostMsg::Event(ev) => match &ev.body {
-                            EventBody::DeviceOfficeAccessChanged { device_id, .. }
-                            | EventBody::DeviceLocalCliControlChanged { device_id, .. } => {
-                                matches!(&role, Role::Owner)
-                                    || matches!(&role, Role::Device(Some(identity)) if identity.id == *device_id)
-                            }
-                            EventBody::OfficeStateUpdated { .. } => {
-                                device_office_access(&ctx.gateway.data_dir, &role).can_read()
-                            }
-                            _ => ctx.gateway.engine.can_access(&scope, ev.session_id),
-                        },
-                        HostMsg::Delta { session_id, .. } => ctx.gateway.engine.can_access(&scope, *session_id),
-                        _ => true,
-                    };
-                    if visible && !send(&mut socket, &m).await { return }
-                }
-                // Too slow: drop the connection; the client reconnects with resume_from.
-                Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => return,
-            },
+            biased;
             revoked = kicked.recv() => {
                 if let Ok(revoked_id) = revoked
                     && matches!(&role, Role::Device(Some(identity)) if identity.id == revoked_id)
@@ -216,6 +185,39 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
                 };
                 if !send(&mut socket, &reply).await { return }
             }
+            Some(ev) = std::future::ready(backlog.pop_front()), if !backlog.is_empty() => {
+                if !send(&mut socket, &HostMsg::Event(ev)).await {
+                    return;
+                }
+            }
+            Some(frame) = async {
+                match watch.as_mut() {
+                    Some(w) => w.frames.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if backlog.is_empty() => if !send(&mut socket, &frame).await { return },
+            live = sub.live.recv(), if backlog.is_empty() => match live {
+                Ok(m) => {
+                    let visible = match &m {
+                        HostMsg::Event(ev) => match &ev.body {
+                            EventBody::DeviceOfficeAccessChanged { device_id, .. }
+                            | EventBody::DeviceLocalCliControlChanged { device_id, .. } => {
+                                matches!(&role, Role::Owner)
+                                    || matches!(&role, Role::Device(Some(identity)) if identity.id == *device_id)
+                            }
+                            EventBody::OfficeStateUpdated { .. } => {
+                                device_office_access(&ctx.gateway.data_dir, &role).can_read()
+                            }
+                            _ => ctx.gateway.engine.can_access(&scope, ev.session_id),
+                        },
+                        HostMsg::Delta { session_id, .. } => ctx.gateway.engine.can_access(&scope, *session_id),
+                        _ => true,
+                    };
+                    if visible && !send(&mut socket, &m).await { return }
+                }
+                // Too slow: drop the connection; the client reconnects with resume_from.
+                Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => return,
+            },
             _ = idle.tick() => if last_seen.elapsed() > IDLE_LIMIT { return },
         }
     }
@@ -272,7 +274,10 @@ async fn dispatch_command(
         }
         (OwnershipScope::Device { device_id, .. }, Command::CreateSession { agent, model, workspace }) => {
             let strict = role.has_paired_identity();
+            let is_own_device_ws =
+                device_id_from_workspace(&workspace, &gateway.data_dir).as_deref() == Some(device_id.as_str());
             let ws = if device_local_cli_control(&gateway.data_dir, role)
+                && !is_own_device_ws
                 && !workspace.as_os_str().is_empty()
                 && workspace != std::path::Path::new(".")
             {
@@ -296,7 +301,10 @@ async fn dispatch_command(
                 };
             }
             let strict = role.has_paired_identity();
+            let is_own_device_ws =
+                device_id_from_workspace(&workflow.workspace, &gateway.data_dir).as_deref() == Some(device_id.as_str());
             let ws = if device_local_cli_control(&gateway.data_dir, role)
+                && !is_own_device_ws
                 && !workflow.workspace.as_os_str().is_empty()
                 && workflow.workspace != std::path::Path::new(".")
             {
