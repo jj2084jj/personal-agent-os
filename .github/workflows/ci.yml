@@ -58,12 +58,24 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Build & test Linux-compatible crates
         run: cargo test -p pao-protocol -p pao-core -p pao-e2e -p pao-relay
+
+      - name: Run orch-kit doctor & hard gate
+        run: |
+          npx --yes github:jj2084jj/orch-kit doctor .
+          npx --yes github:jj2084jj/orch-kit gate . --policy .orch-kit/gate-policy.json
 
   kb-gate:
     name: KB & Policy Integrity Gate
