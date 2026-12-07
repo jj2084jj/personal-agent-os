@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "requiredChecks": [
+    "rust:fmt",
+    "rust:core-test",
+    "kb:gate"
+  ],
+  "pinnedCommands": {
+    "rust:fmt": {
+      "dir": ".",
+      "command": "cargo fmt --all --check"
+    },
+    "rust:core-test": {
+      "dir": ".",
+      "command": "cargo test -p pao-core"
+    },
+    "kb:gate": {
+      "dir": ".",
+      "command": "./scripts/kb-gate.sh --test"
+    }
+  }
+}
