@@ -67,6 +67,7 @@
 
 - **Build-Plane 개발 워크플로우(6개 중복 역할)**: `orch-kit`의 `sk-*` 스킬을 우선 사용한다.
   - `sk-pm` (← `pao-pm`), `sk-dev` (← `pao-developer`), `sk-qa` (← `pao-qa`), `sk-verifier` (← `pao-verifier`), `sk-security` (← `pao-security-reviewer`), `sk-reflector` (← `pao-reflector`)
+  - PAO 코드를 수정·감사할 때는 [.agents/local-overrides/pao-invariants.md](.agents/local-overrides/pao-invariants.md)의 PAO 고유 아키텍처·보안 불변식을 함께 적용한다.
   - 기존 `pao-*` 스킬은 레거시 호환용으로 보존하며, 신규 작업에서는 `sk-*`를 기준으로 진행한다.
 - **PAO 전용 기획·정책·UI 스킬(비중복 4개)**: 기존 `pao-*` 스킬을 그대로 사용한다.
   - `pao-policy-writer`, `pao-prd-writer`, `pao-ui-spec-writer`, `pao-ux-auditor`
