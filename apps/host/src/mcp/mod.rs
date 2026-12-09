@@ -1,9 +1,12 @@
 //! `pao-host mcp`: stdio MCP server that agent runtimes start for each session.
 //! Exposes browser, account, blog, git, and package tools with fail-closed policy enforcement.
 
+mod api_tools;
 mod auth;
 mod blog_tools;
 mod exec_tools;
+mod guide_tools;
+mod image_tools;
 
 #[cfg(test)]
 use auth::resolve_author_id_from;
@@ -59,6 +62,8 @@ fn tools(block_always_ask: bool, has_skills: bool) -> Value {
           "inputSchema": s(json!({}), &[]) },
         { "name": "browser_login", "description": "Fill a registered account's username or password into a field. The secret is typed by the host only if the page origin is allowed; you never see it.",
           "inputSchema": s(json!({ "account_id": { "type": "string" }, "field": { "enum": ["username", "password"] }, "target": { "type": "string" } }), &["account_id", "field", "target"]) },
+        { "name": "account_http_get", "description": "Fetch an http(s) GET API endpoint using a registered account's secret (e.g. serviceKey or header) injected by the host after allowed_origins validation. The secret is never shown to you.",
+          "inputSchema": s(json!({ "account_id": { "type": "string" }, "url": { "type": "string" }, "secret_param": { "type": "string" }, "secret_header": { "type": "string" }, "secret_prefix": { "type": "string" }, "secret_raw": { "type": "boolean" }, "query": { "type": "object" } }), &["account_id", "url"]) },
         { "name": "browser_dialog", "description": "Accept or dismiss the page's open JavaScript dialog (alert/confirm/prompt). Any other browser action fails while one is open. Read the dialog text in the error first; a dialog that confirms publishing cannot be accepted here.",
           "inputSchema": s(json!({ "accept": { "type": "boolean" } }), &["accept"]) },
         { "name": "browser_handoff", "description": "Give the browser to the user for a step only they can do (login without a registered account, CAPTCHA, 2FA). Explain what they should do.",
@@ -100,6 +105,14 @@ fn tools(block_always_ask: bool, has_skills: bool) -> Value {
               "category": { "type": "string" },
               "revision_id": { "type": "string" }
           }), &["channel"]) },
+        { "name": "guide_list", "description": "List shared team guidelines and workspace guides stored in the host local SQLite DB (PAO_GUIDES_DB).",
+          "inputSchema": s(json!({ "scope": { "type": "string", "enum": ["team", "guide", "workspace"] } }), &[]) },
+        { "name": "guide_read", "description": "Read a shared team guideline or guide by key (e.g. 'team:마케팅' or 'guide:naver-blog-photo-layout').",
+          "inputSchema": s(json!({ "key": { "type": "string" } }), &["key"]) },
+        { "name": "guide_save", "description": "Create or update a shared team guideline or guide in the host local SQLite DB (PAO_GUIDES_DB) so Mac, iPhone, and AI employees stay in sync.",
+          "inputSchema": s(json!({ "key": { "type": "string" }, "scope": { "type": "string", "enum": ["team", "guide", "workspace"] }, "title": { "type": "string" }, "body": { "type": "string" } }), &["key", "body"]) },
+        { "name": "guide_delete", "description": "Delete a shared guide by key from the host local SQLite DB (PAO_GUIDES_DB).",
+          "inputSchema": s(json!({ "key": { "type": "string" } }), &["key"]) },
         { "name": "git_run", "description": "Run a guarded git operation in the workspace via PAO Host (hooks/fsmonitor disabled, dirty-tree check before pull/checkout, secret scan before push; force/reset/clean/remote-url require 1-time confirmation).",
           "inputSchema": s(json!({
               "action": { "type": "string", "enum": ["status", "diff", "log", "add", "commit", "pull", "push", "fetch", "branch", "checkout", "clone", "init", "remote"] },
@@ -112,6 +125,15 @@ fn tools(block_always_ask: bool, has_skills: bool) -> Value {
               "allow_scripts": { "type": "boolean" },
               "save_dev": { "type": "boolean" }
           }), &["manager", "packages"]) },
+        { "name": "generate_image", "description": "Generate an image via Google Gemini API using the owner's stored Vault key (`google-direct`) and save it directly to a workspace (or /tmp/clipflow-uploads) image path. Optionally resizes to exact width x height pixels. Never exposes the API key.",
+          "inputSchema": s(json!({
+              "prompt": { "type": "string" },
+              "output_path": { "type": "string" },
+              "aspect_ratio": { "type": "string", "enum": ["1:1", "4:3", "3:4", "16:9", "9:16", "3:2", "2:3", "4:5", "5:4"] },
+              "width": { "type": "integer" },
+              "height": { "type": "integer" },
+              "model": { "type": "string" }
+          }), &["prompt", "output_path"]) },
     ]);
     if !block_always_ask && has_skills {
         return all;
@@ -170,6 +192,10 @@ impl Server {
 
     pub(super) fn read_device_account_grants(&self) -> HashMap<String, Vec<String>> {
         pao_vault::read_json_or_default(&self.cfg.data_dir.join("device_accounts.json")).unwrap_or_default()
+    }
+
+    pub(super) fn device_has_account_access(&self, device_id: Option<&str>) -> bool {
+        device_id.is_some_and(|id| crate::devices::account_access(&self.cfg.data_dir, id))
     }
 
     async fn call(&mut self, name: &str, args: &Value) -> Result<String, String> {
@@ -233,9 +259,10 @@ impl Server {
                 let list = Registry::new(&self.cfg.data_dir).list()?;
                 let grants = self.read_device_account_grants();
                 let device_id = self.resolve_device_id();
+                let has_device_access = self.device_has_account_access(device_id.as_deref());
                 let views: Vec<AccountView> = list
                     .iter()
-                    .filter(|a| account_allowed_for_author(a, author, device_id.as_deref(), &grants))
+                    .filter(|a| account_allowed_for_author(a, author, device_id.as_deref(), &grants, has_device_access))
                     .map(AccountView::from)
                     .collect();
                 return Ok(serde_json::to_string_pretty(&views).expect("serializable"));
@@ -245,7 +272,8 @@ impl Server {
                 let account = Registry::new(&self.cfg.data_dir).get(&arg("account_id")?)?;
                 let grants = self.read_device_account_grants();
                 let device_id = self.resolve_device_id();
-                if !account_allowed_for_author(&account, author, device_id.as_deref(), &grants) {
+                let has_device_access = self.device_has_account_access(device_id.as_deref());
+                if !account_allowed_for_author(&account, author, device_id.as_deref(), &grants, has_device_access) {
                     return Err(format!("unauthorized: author `{author}` cannot access account `{}`", account.id));
                 }
                 let secret = match arg("field")?.as_str() {
@@ -255,6 +283,7 @@ impl Server {
                 };
                 Action::FillSecret { target: arg("target")?, origins: account.allowed_origins.clone(), secret }
             }
+            "account_http_get" => return self.call_account_http_get(args).await,
             // Reaching here means the host already validated and the user approved it;
             // the host starts the workflow itself when it records the approval.
             "workflow_run" => {
@@ -277,8 +306,13 @@ impl Server {
             "blog_draft_save" => return self.call_blog_draft_save(args),
             "blog_draft_read" => return self.call_blog_draft_read(args),
             "blog_publish" => return self.call_blog_publish(args),
+            "guide_list" => return self.call_guide_list(args),
+            "guide_read" => return self.call_guide_read(args),
+            "guide_save" => return self.call_guide_save(args),
+            "guide_delete" => return self.call_guide_delete(args),
             "git_run" => return self.call_git_run(args).await,
             "pkg_install" => return self.call_pkg_install(args).await,
+            "generate_image" => return self.call_generate_image(args).await,
             "browser_dialog" => {
                 let accept = args.get("accept").and_then(Value::as_bool).ok_or("missing argument: accept")?;
                 // Accepting a "publish?" confirm would publish without the owner's approval (D-030).

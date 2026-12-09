@@ -125,11 +125,15 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
     let scope = role.scope();
     let mut kicked = ctx.kicked_devices.subscribe();
     let Some(mut sub) = ctx.gateway.engine.subscribe(resume_from.unwrap_or(0)).await else { return };
+    let mut backlog: std::collections::VecDeque<Event> =
+        sub.backlog.into_iter().filter(|ev| ctx.gateway.engine.can_access(&scope, ev.session_id)).collect();
+    let visible_latest_seq =
+        backlog.back().map(|e| e.seq).unwrap_or_else(|| resume_from.unwrap_or(0).min(sub.latest_seq));
     if !send(
         &mut socket,
         &HostMsg::Welcome {
             protocol: version,
-            latest_seq: sub.latest_seq,
+            latest_seq: visible_latest_seq,
             is_owner: matches!(role, Role::Owner),
             office_access: device_office_access(&ctx.gateway.data_dir, &role),
             local_cli_control: device_local_cli_control(&ctx.gateway.data_dir, &role),
@@ -139,8 +143,6 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
     {
         return;
     }
-    let mut backlog: std::collections::VecDeque<Event> =
-        sub.backlog.into_iter().filter(|ev| ctx.gateway.engine.can_access(&scope, ev.session_id)).collect();
 
     let mut last_seen = Instant::now();
     let mut idle = tokio::time::interval(Duration::from_secs(15));
@@ -204,7 +206,8 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
                     let visible = match &m {
                         HostMsg::Event(ev) => match &ev.body {
                             EventBody::DeviceOfficeAccessChanged { device_id, .. }
-                            | EventBody::DeviceLocalCliControlChanged { device_id, .. } => {
+                            | EventBody::DeviceLocalCliControlChanged { device_id, .. }
+                            | EventBody::DeviceAccountAccessChanged { device_id, .. } => {
                                 matches!(&role, Role::Owner)
                                     || matches!(&role, Role::Device(Some(identity)) if identity.id == *device_id)
                             }
@@ -259,6 +262,7 @@ async fn dispatch_command(
             | Command::SaveOfficeSchedule { .. }
             | Command::DeleteOfficeSchedule { .. }
             | Command::RunOfficeScheduleNow { .. }
+            | Command::CancelEmployeeRun { .. }
             | Command::ProposeEmployeeImprovement { .. }
             | Command::ApplyEmployeeImprovement { .. }
             | Command::RollbackEmployeeRevision { .. }
@@ -277,11 +281,17 @@ async fn dispatch_command(
         }
         (OwnershipScope::Device { device_id, .. }, Command::CreateSession { agent, model, workspace }) => {
             let strict = role.has_paired_identity();
+            let ws_owner_device = device_id_from_workspace(&workspace, &gateway.data_dir);
+            if ws_owner_device.as_deref().is_some_and(|other| other != device_id) {
+                return Outcome::Err {
+                    code: ErrorCode::Unauthorized,
+                    message: "workspace belongs to another device".into(),
+                };
+            }
             let is_ephemeral_office_ws = workspace.to_string_lossy().contains("pao-office-schedules");
-            let is_device_ws =
-                device_id_from_workspace(&workspace, &gateway.data_dir).is_some() || is_ephemeral_office_ws;
+            let is_own_device_ws = ws_owner_device.is_some() || is_ephemeral_office_ws;
             let ws = if device_local_cli_control(&gateway.data_dir, role)
-                && !is_device_ws
+                && !is_own_device_ws
                 && !workspace.as_os_str().is_empty()
                 && workspace != std::path::Path::new(".")
             {
@@ -290,7 +300,7 @@ async fn dispatch_command(
                     Err(e) => return e,
                 }
             } else {
-                let req_ws = if is_device_ws { std::path::Path::new("") } else { workspace.as_path() };
+                let req_ws = if is_own_device_ws { std::path::Path::new("") } else { workspace.as_path() };
                 match resolve_device_workspace(&gateway.data_dir, device_id, req_ws, strict) {
                     Ok(ws) => ws,
                     Err(e) => return e,
@@ -306,9 +316,16 @@ async fn dispatch_command(
                 };
             }
             let strict = role.has_paired_identity();
-            let is_device_ws = device_id_from_workspace(&workflow.workspace, &gateway.data_dir).is_some();
+            let ws_owner_device = device_id_from_workspace(&workflow.workspace, &gateway.data_dir);
+            if ws_owner_device.as_deref().is_some_and(|other| other != device_id) {
+                return Outcome::Err {
+                    code: ErrorCode::Unauthorized,
+                    message: "workspace belongs to another device".into(),
+                };
+            }
+            let is_own_device_ws = ws_owner_device.is_some();
             let ws = if device_local_cli_control(&gateway.data_dir, role)
-                && !is_device_ws
+                && !is_own_device_ws
                 && !workflow.workspace.as_os_str().is_empty()
                 && workflow.workspace != std::path::Path::new(".")
             {
@@ -317,7 +334,7 @@ async fn dispatch_command(
                     Err(e) => return e,
                 }
             } else {
-                let req_ws = if is_device_ws { std::path::Path::new("") } else { workflow.workspace.as_path() };
+                let req_ws = if is_own_device_ws { std::path::Path::new("") } else { workflow.workspace.as_path() };
                 match resolve_device_workspace(&gateway.data_dir, device_id, req_ws, strict) {
                     Ok(ws) => ws,
                     Err(e) => return e,

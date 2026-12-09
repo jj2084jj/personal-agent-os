@@ -253,6 +253,7 @@ async fn auto_routing_cross_platform_fallback_runs_only_when_opt_in_enabled() {
         complex_plan_confirm: true,
         cross_platform_fallback: true,
         cross_platform_priority: vec!["codex-cli".into()],
+        ..RoutingPreferencesWire::default()
     };
     assert!(matches!(
         h.cmd(Command::UpdateRoutingPreferences { preferences: prefs.clone() }).await,

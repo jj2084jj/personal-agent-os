@@ -58,8 +58,9 @@ pub(super) fn account_allowed_for_author(
     author_id: &str,
     device_id: Option<&str>,
     grants: &HashMap<String, Vec<String>>,
+    device_has_account_access: bool,
 ) -> bool {
-    if author_id == "owner" {
+    if author_id == "owner" || device_has_account_access {
         return true;
     }
     let stripped = author_id.strip_prefix("device:").unwrap_or(author_id);

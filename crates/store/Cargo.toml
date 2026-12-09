@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
 pao-core = { version = "0.1.0", path = "../core" }
 pao-protocol = { version = "0.1.0", path = "../protocol" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }

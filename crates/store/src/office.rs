@@ -2,7 +2,7 @@
 //! recurring schedules (`ORCH-14`), and author-isolated blog drafts.
 
 use crate::{Error, Result, Store, parse_uuid};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use pao_protocol::{
     EmployeeSubtaskWire, OfficeFeedItemWire, OfficeRoomStatus, OfficeRoomWire, OfficeScheduleWire, OfficeSnapshotWire,
     OfficeSubtaskWire, OfficeTaskStatus, OfficeTaskWire, SessionId, SkillInfo, Uuid, WorkflowId,
@@ -1093,7 +1093,7 @@ impl Store {
             .map_err(|err| invalid_input(format!("invalid cron expression `{cron_expr}`: {err}")))?;
 
         let next_run_at = if input.enabled {
-            Some(pao_core::next_scheduled_run(cron_expr, now).map_err(invalid_input)?)
+            Some(pao_core::next_scheduled_run_in_tz(cron_expr, now, &Local).map_err(invalid_input)?)
         } else {
             None
         };
@@ -1230,7 +1230,7 @@ impl Store {
         };
 
         let next_run_at = if enabled != 0 {
-            Some(pao_core::next_scheduled_run(&cron_expr, now).map_err(invalid_input)?)
+            Some(pao_core::next_scheduled_run_in_tz(&cron_expr, now, &Local).map_err(invalid_input)?)
         } else {
             None
         };
@@ -1247,6 +1247,45 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Recomputes `next_run_at` in the host's local timezone for enabled schedules whose
+    /// stored `next_run_at` is missing or still in the future (migrating legacy UTC schedules
+    /// on startup without dropping already-due runs).
+    pub fn refresh_future_office_schedules(&self, now: DateTime<Utc>) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let rows: Vec<(String, String, Option<DateTime<Utc>>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, cron_expr, next_run_at FROM office_schedules WHERE enabled = 1",
+            )?;
+            stmt.query_map([], |r| {
+                let next = r.get::<_, Option<String>>(2)?.map(|s| parse_utc(s, 2)).transpose()?;
+                Ok((r.get(0)?, r.get(1)?, next))
+            })?
+            .collect::<Result<Vec<_>>>()?
+        };
+
+        let mut updated = 0usize;
+        let now_str = format_utc(now);
+        for (id, cron_expr, stored_next) in rows {
+            // Preserve already-due schedules so the scheduler fires them immediately.
+            if stored_next.is_some_and(|next| next <= now) {
+                continue;
+            }
+            let Ok(expected) = pao_core::next_scheduled_run_in_tz(&cron_expr, now, &Local) else {
+                continue;
+            };
+            if stored_next != Some(expected) {
+                let next_str = format_utc(expected);
+                tx.execute(
+                    "UPDATE office_schedules SET next_run_at = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![&next_str, &now_str, &id],
+                )?;
+                updated += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     // ========================================================================
@@ -1816,7 +1855,7 @@ mod tests {
             assert!(err.is_err(), "expected invalid cron `{bad_cron}` to fail");
         }
 
-        // Enabled schedule: daily at 09:00 UTC -> next run is 2026-12-05T09:00:00Z.
+        // Enabled schedule: daily at 09:00 local time.
         let enabled = store
             .save_office_schedule(
                 &OfficeScheduleInput {
@@ -1832,7 +1871,7 @@ mod tests {
                 t0,
             )
             .unwrap();
-        let expected_first = Utc.with_ymd_and_hms(2026, 12, 5, 9, 0, 0).unwrap();
+        let expected_first = pao_core::next_scheduled_run_in_tz("0 9 * * *", t0, &Local).unwrap();
         assert_eq!(enabled.next_run_at, Some(expected_first));
 
         // Disabled schedule: never due (`idle_llm_calls = 0`).
@@ -1853,16 +1892,16 @@ mod tests {
             .unwrap();
         assert!(disabled.next_run_at.is_none());
 
-        // Before 09:00 -> no due schedules.
-        let before = Utc.with_ymd_and_hms(2026, 12, 5, 8, 59, 59).unwrap();
+        // Before expected_first -> no due schedules.
+        let before = expected_first - chrono::Duration::seconds(1);
         assert!(store.due_office_schedules(before).unwrap().is_empty());
 
-        // At 09:00 -> exactly the enabled schedule is due.
+        // At expected_first -> exactly the enabled schedule is due.
         let due = store.due_office_schedules(expected_first).unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, enabled.id);
 
-        // Mark ran at 09:00 -> advances next_run_at to next day 09:00.
+        // Mark ran at expected_first -> advances next_run_at to next local 09:00.
         store.mark_office_schedule_ran(&enabled.id, expected_first, "ok", Some("task-123")).unwrap();
         assert!(store.due_office_schedules(expected_first).unwrap().is_empty());
 
@@ -1870,7 +1909,20 @@ mod tests {
         assert_eq!(reloaded.last_run_at, Some(expected_first));
         assert_eq!(reloaded.last_status.as_deref(), Some("ok"));
         assert_eq!(reloaded.last_task_id.as_deref(), Some("task-123"));
-        assert_eq!(reloaded.next_run_at, Some(Utc.with_ymd_and_hms(2026, 12, 6, 9, 0, 0).unwrap()));
+        let expected_second = pao_core::next_scheduled_run_in_tz("0 9 * * *", expected_first, &Local).unwrap();
+        assert_eq!(reloaded.next_run_at, Some(expected_second));
+
+        // Startup reconciliation repairs legacy wrong future next_run_at without dropping due runs.
+        let bogus_future = expected_first + chrono::Duration::hours(9);
+        store
+            .conn
+            .execute(
+                "UPDATE office_schedules SET next_run_at = ?1 WHERE id = ?2",
+                params![format_utc(bogus_future), &enabled.id],
+            )
+            .unwrap();
+        assert_eq!(store.refresh_future_office_schedules(expected_first).unwrap(), 1);
+        assert_eq!(store.get_office_schedule(&enabled.id).unwrap().unwrap().next_run_at, Some(expected_second));
 
         // Delete schedule.
         assert!(store.delete_office_schedule(&enabled.id).unwrap());

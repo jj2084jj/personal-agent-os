@@ -38,7 +38,7 @@ impl Engine {
         });
     }
 
-    fn resolve_compression_cli_runner(&mut self) -> Option<(PathBuf, Vec<String>, RuntimeKind)> {
+    pub(in crate::engine) fn resolve_compression_cli_runner(&mut self) -> Option<(PathBuf, Vec<String>, RuntimeKind)> {
         apply_provider_approvals(&self.cfg.data_dir, &mut self.providers);
         let candidates = [
             ("claude-cli", self.cfg.claude_bin.clone(), RuntimeKind::ClaudeCli, ModelTier::Fast),
@@ -110,14 +110,11 @@ fn extract_clean_user_text(raw: &str) -> String {
 }
 
 fn collect_session_turns_for_compression(store: &Store, session_id: SessionId) -> Vec<(String, String)> {
-    let Ok(events) = store.events_after(0) else {
+    let Ok(events) = store.session_events_after(session_id, 0) else {
         return Vec::new();
     };
     let mut turns = Vec::new();
     for ev in events {
-        if ev.session_id != session_id {
-            continue;
-        }
         match ev.body {
             EventBody::TaskCreated { text } => {
                 let clean = extract_clean_user_text(&text);
@@ -134,11 +131,29 @@ fn collect_session_turns_for_compression(store: &Store, session_id: SessionId) -
             _ => {}
         }
     }
-    const MAX_TURNS: usize = 20;
+    const MAX_TURNS: usize = 24;
     if turns.len() > MAX_TURNS {
         turns.drain(0..turns.len() - MAX_TURNS);
     }
     turns
+}
+
+fn build_compression_prompt(turns: &[(String, String)]) -> String {
+    let mut transcript = String::new();
+    for (role, body) in turns {
+        let excerpt: String = body.chars().take(900).collect();
+        transcript.push_str(&format!("{role}: {excerpt}\n"));
+    }
+    format!(
+        "다음 대화 세션의 내용을 분석해 나중에 AI 직원이 그대로 재사용할 수 있도록 체계적인 업무 매뉴얼과 순차 하위 작업으로 정리하세요.\n\
+         반드시 설명 없이 아래 JSON 객체 1개만 출력하세요:\n\
+         {{\"suggested_name\":\"역할이 드러나는 직원 이름(2~14자)\",\
+         \"summary_prompt\":\"[목표]\\n...\\n[작업 규칙·톤]\\n...\\n[입력/출력]\\n...\\n[주의사항]\\n...\",\
+         \"subtasks\":[{{\"title\":\"단계 제목\",\"prompt\":\"이 단계에서 수행할 구체적 지시문\",\"input_contract\":\"필요한 입력\",\"output_contract\":\"기대 결과물\"}}]}}\n\
+         - 잡담·시행착오는 제거하고 대화에서 확정된 요구사항, 스타일/톤, 수정 피드백, 금지사항을 빠짐없이 반영하세요.\n\
+         - 실제 실행 순서대로 2~6개의 명확한 하위 작업 단계로 나누세요.\n\n\
+         [대화 내용]\n{transcript}"
+    )
 }
 
 async fn try_ai_compress_session(
@@ -147,18 +162,7 @@ async fn try_ai_compress_session(
     runtime: RuntimeKind,
     turns: &[(String, String)],
 ) -> Option<QueryResult> {
-    let mut transcript = String::new();
-    for (role, body) in turns {
-        let excerpt: String = body.chars().take(500).collect();
-        transcript.push_str(&format!("{role}: {excerpt}\n"));
-    }
-    let prompt = format!(
-        "다음 대화를 바탕으로 나중에 AI 직원이 반복/즉시 실행할 최종 '순차 하위작업 리스트'로 압축하세요.\n\
-         반드시 설명 없이 아래 JSON 객체 1개만 출력하세요:\n\
-         {{\"suggested_name\":\"직원 이름(2~10자)\",\"summary_prompt\":\"전체 업무 한줄 요약\",\"subtasks\":[{{\"title\":\"단계 제목\",\"prompt\":\"실행할 구체 지시문\",\"input_contract\":null,\"output_contract\":null}}]}}\n\
-         - 불필요한 시행착오/잡담은 빼고 실제 순차 처리될 핵심 단계 2~6개만 남기세요.\n\n\
-         [대화 내용]\n{transcript}"
-    );
+    let prompt = build_compression_prompt(turns);
     let mut argv = argv_prefix.to_vec();
     match runtime {
         RuntimeKind::AgyCli => argv.push(format!("--print={prompt}")),
@@ -178,7 +182,7 @@ async fn try_ai_compress_session(
         let _ = std::fs::remove_dir_all(&scratch_dir);
         return None;
     };
-    let output = tokio::time::timeout(Duration::from_secs(18), child.wait_with_output()).await;
+    let output = tokio::time::timeout(Duration::from_secs(35), child.wait_with_output()).await;
     let _ = std::fs::remove_dir_all(&scratch_dir);
     let output = output.ok()?.ok()?;
     if !output.status.success() {
@@ -255,6 +259,80 @@ fn parse_employee_draft_json(raw: &str, used_ai: bool) -> Option<QueryResult> {
     Some(QueryResult::EmployeeDraft { suggested_name, summary_prompt, subtasks, used_ai })
 }
 
+fn clean_requirement_line(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | '>' | '#' | '.' | ')') || c.is_ascii_digit())
+        .trim();
+    if trimmed.chars().count() < 3 || trimmed.starts_with("```") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_structured_steps(user_msgs: &[String], assistant_msgs: &[String]) -> Vec<String> {
+    let mut steps: Vec<String> = Vec::new();
+    for msg in user_msgs {
+        for part in msg.split(['\n', '>']) {
+            if let Some(clean) = clean_requirement_line(part)
+                && !steps.iter().any(|s| s == &clean)
+            {
+                steps.push(clean);
+            }
+        }
+    }
+    if steps.len() < 2 {
+        for msg in assistant_msgs.iter().rev().take(3) {
+            for line in msg.lines() {
+                let t = line.trim();
+                let looks_like_step = t.starts_with("- ")
+                    || t.starts_with("* ")
+                    || t.starts_with("1.")
+                    || t.starts_with("2.")
+                    || t.starts_with("3.");
+                if looks_like_step
+                    && let Some(clean) = clean_requirement_line(t)
+                    && !steps.iter().any(|s| s == &clean)
+                {
+                    steps.push(clean);
+                    if steps.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if steps.is_empty() {
+        steps.push("대화에서 요청된 목표와 입력 자료 확인".to_string());
+        steps.push("핵심 작업 수행 및 결과 정리".to_string());
+    } else if steps.len() == 1 {
+        let single = steps.remove(0);
+        steps.push(format!("{single} — 입력 자료 및 조건 파악"));
+        steps.push(format!("{single} — 본 작업 실행 및 결과 정리"));
+    }
+    steps.truncate(6);
+    steps
+}
+
+fn synthesize_local_manual(goal: &str, requirements: &[String], constraints: &[String]) -> String {
+    let mut sections = Vec::new();
+    sections.push(format!("[목표]\n- {goal}"));
+    if !requirements.is_empty() {
+        let body = requirements
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format!("{}. {r}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("[작업 절차]\n{body}"));
+    }
+    if !constraints.is_empty() {
+        let body = constraints.iter().map(|c| format!("- {c}")).collect::<Vec<_>>().join("\n");
+        sections.push(format!("[주의사항·반영된 피드백]\n{body}"));
+    }
+    sections.join("\n\n")
+}
+
 fn compress_conversation_locally(turns: &[(String, String)]) -> QueryResult {
     let user_msgs: Vec<String> = turns
         .iter()
@@ -262,47 +340,44 @@ fn compress_conversation_locally(turns: &[(String, String)]) -> QueryResult {
         .map(|(_, body)| body.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    let suggested_name = user_msgs
-        .first()
-        .map(|first| {
-            let line = first.lines().next().unwrap_or(first).trim();
-            let mut s: String = line.chars().take(18).collect();
-            if line.chars().count() > 18 {
-                s.push('…');
-            }
-            s
-        })
+    let assistant_msgs: Vec<String> = turns
+        .iter()
+        .filter(|(role, _)| role == "Assistant")
+        .map(|(_, body)| body.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "새 담당 직원".to_string());
+        .collect();
 
-    let mut candidate_steps: Vec<String> = Vec::new();
-    for msg in &user_msgs {
-        for part in msg.split(['\n', '>']) {
-            let trimmed =
-                part.trim().trim_start_matches(['-', '*', '•', '1', '2', '3', '4', '5', '6', '.', ')']).trim();
-            if !trimmed.is_empty() && trimmed.chars().count() >= 2 && !candidate_steps.iter().any(|s| s == trimmed) {
-                candidate_steps.push(trimmed.to_string());
-            }
+    let goal = user_msgs
+        .first()
+        .and_then(|m| m.lines().find_map(clean_requirement_line))
+        .unwrap_or_else(|| "대화에서 요청된 업무 수행".to_string());
+
+    let suggested_name = {
+        let mut s: String = goal.chars().take(18).collect();
+        if goal.chars().count() > 18 {
+            s.push('…');
         }
-    }
-    if candidate_steps.is_empty() {
-        candidate_steps.push("대화에서 요청된 목표와 조건 확인".to_string());
-        candidate_steps.push("핵심 작업 수행 및 결과 정리".to_string());
-    } else if candidate_steps.len() == 1 {
-        let single = candidate_steps.remove(0);
-        candidate_steps.push(format!("{single} — 자료·조건 파악"));
-        candidate_steps.push(format!("{single} — 실행 및 결과 보고"));
-    }
-    let subtasks: Vec<EmployeeSubtaskWire> = candidate_steps
-        .into_iter()
-        .take(6)
+        if s.is_empty() { "새 담당 직원".to_string() } else { s }
+    };
+
+    let steps = extract_structured_steps(&user_msgs, &assistant_msgs);
+    let constraints: Vec<String> = user_msgs
+        .iter()
+        .skip(1)
+        .filter_map(|m| m.lines().find_map(clean_requirement_line))
+        .filter(|c| !steps.iter().any(|s| s == c))
+        .take(4)
+        .collect();
+
+    let subtasks: Vec<EmployeeSubtaskWire> = steps
+        .iter()
         .enumerate()
         .map(|(idx, step_text)| {
             let title: String = step_text.chars().take(40).collect();
             EmployeeSubtaskWire {
                 id: format!("step-{}", idx + 1),
                 title,
-                prompt: step_text,
+                prompt: step_text.clone(),
                 assignee_employee_id: None,
                 depends_on: if idx == 0 { vec![] } else { vec![format!("step-{idx}")] },
                 input_contract: None,
@@ -311,7 +386,6 @@ fn compress_conversation_locally(turns: &[(String, String)]) -> QueryResult {
             }
         })
         .collect();
-    let summary_prompt =
-        subtasks.iter().enumerate().map(|(i, s)| format!("{}) {}", i + 1, s.title)).collect::<Vec<_>>().join("\n");
+    let summary_prompt = synthesize_local_manual(&goal, &steps, &constraints);
     QueryResult::EmployeeDraft { suggested_name, summary_prompt, subtasks, used_ai: false }
 }

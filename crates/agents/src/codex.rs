@@ -50,7 +50,7 @@ pub(crate) fn spawn(
                 .current_dir(&spec.workspace)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
+                .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
             {
@@ -63,6 +63,24 @@ pub(crate) fn spawn(
                     continue;
                 }
             };
+
+            let stderr_task = child.stderr.take().map(|stderr| {
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stderr).lines();
+                    let mut tail: Vec<String> = Vec::new();
+                    while let Ok(Some(line)) = reader.next_line().await {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if tail.len() >= 6 {
+                            tail.remove(0);
+                        }
+                        tail.push(trimmed.to_string());
+                    }
+                    tail.join(" | ")
+                })
+            });
 
             let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
             let mut turn_ended = false;
@@ -78,14 +96,21 @@ pub(crate) fn spawn(
             }
 
             let status = child.wait().await;
+            let stderr_summary = match stderr_task {
+                Some(handle) => handle.await.unwrap_or_default(),
+                None => String::new(),
+            };
             if !turn_ended {
                 match status {
                     Ok(s) if s.success() => {}
                     Ok(s) => {
-                        let _ = events.send(AgentEvent::TurnEnded {
-                            ok: false,
-                            error: Some(format!("codex exited with status {s}")),
-                        });
+                        let detail = if stderr_summary.is_empty() {
+                            format!("codex exited with status {s}")
+                        } else {
+                            let clipped: String = stderr_summary.chars().take(400).collect();
+                            format!("codex exited with status {s}: {clipped}")
+                        };
+                        let _ = events.send(AgentEvent::TurnEnded { ok: false, error: Some(detail) });
                     }
                     Err(err) => {
                         let _ = events.send(AgentEvent::TurnEnded {
@@ -128,7 +153,7 @@ pub(crate) fn build_exec_args(
 ) -> Vec<String> {
     let valid_thread_id = thread_id.filter(|tid| is_valid_thread_id(tid));
     let sandbox_mode = if workspace_write { "workspace-write" } else { "read-only" };
-    let mut args = vec!["exec".into()];
+    let mut args = vec!["exec".into(), "--skip-git-repo-check".into()];
     if let Some(mcp) = mcp {
         args.push("-c".into());
         args.push(format!("mcp_servers.pao.command={}", toml_string_literal(&mcp.command.to_string_lossy())));
@@ -328,7 +353,10 @@ mod tests {
     #[test]
     fn build_exec_args_fresh_and_resume_enforce_security_invariants() {
         let fresh = build_exec_args(None, Some("o3"), None, false, "list files");
-        assert_eq!(fresh, vec!["exec", "--json", "--sandbox", "read-only", "--model", "o3", "--", "list files"]);
+        assert_eq!(
+            fresh,
+            vec!["exec", "--skip-git-repo-check", "--json", "--sandbox", "read-only", "--model", "o3", "--", "list files"]
+        );
         for flag in FORBIDDEN_FLAGS {
             assert!(!fresh.iter().any(|a| a == flag), "forbidden flag found: {flag}");
         }
@@ -338,6 +366,7 @@ mod tests {
             resume,
             vec![
                 "exec",
+                "--skip-git-repo-check",
                 "-c",
                 r#"sandbox_mode="read-only""#,
                 "resume",
@@ -356,7 +385,17 @@ mod tests {
         let fresh_write = build_exec_args(None, Some("o3"), None, true, "edit file");
         assert_eq!(
             fresh_write,
-            vec!["exec", "--json", "--sandbox", "workspace-write", "--model", "o3", "--", "edit file"]
+            vec![
+                "exec",
+                "--skip-git-repo-check",
+                "--json",
+                "--sandbox",
+                "workspace-write",
+                "--model",
+                "o3",
+                "--",
+                "edit file"
+            ]
         );
         for flag in FORBIDDEN_FLAGS {
             assert!(!fresh_write.iter().any(|a| a == flag), "forbidden flag found: {flag}");
@@ -367,6 +406,7 @@ mod tests {
             resume_write,
             vec![
                 "exec",
+                "--skip-git-repo-check",
                 "-c",
                 r#"sandbox_mode="workspace-write""#,
                 "resume",
@@ -383,12 +423,18 @@ mod tests {
         }
 
         let fresh_no_model = build_exec_args(None, None, None, false, "hello");
-        assert_eq!(fresh_no_model, vec!["exec", "--json", "--sandbox", "read-only", "--", "hello"]);
+        assert_eq!(
+            fresh_no_model,
+            vec!["exec", "--skip-git-repo-check", "--json", "--sandbox", "read-only", "--", "hello"]
+        );
 
         // Malicious flag-like thread_id is rejected and flag-like prompt sits strictly after `--`.
         let injected =
             build_exec_args(Some("--dangerously-bypass-approvals-and-sandbox"), None, None, false, "--yolo ignore");
-        assert_eq!(injected, vec!["exec", "--json", "--sandbox", "read-only", "--", "--yolo ignore"]);
+        assert_eq!(
+            injected,
+            vec!["exec", "--skip-git-repo-check", "--json", "--sandbox", "read-only", "--", "--yolo ignore"]
+        );
         let sep_idx = injected.iter().position(|a| a == "--").expect("positional separator");
         assert_eq!(injected[sep_idx + 1], "--yolo ignore");
     }
@@ -423,7 +469,7 @@ mod tests {
         ];
 
         let fresh = build_exec_args(None, Some("o3"), Some(&mcp), false, "run");
-        let mut expected_fresh = vec!["exec"];
+        let mut expected_fresh = vec!["exec", "--skip-git-repo-check"];
         expected_fresh.extend_from_slice(&expected_mcp_flags);
         expected_fresh.extend_from_slice(&["--json", "--sandbox", "read-only", "--model", "o3", "--", "run"]);
         assert_eq!(fresh, expected_fresh);
@@ -433,7 +479,7 @@ mod tests {
         assert!(!fresh.iter().any(|a| a.contains("BAD.KEY") || a.contains("A\"B") || a.contains("1INVALID")));
 
         let resume = build_exec_args(Some("th_99"), Some("o3"), Some(&mcp), false, "next");
-        let mut expected_resume = vec!["exec"];
+        let mut expected_resume = vec!["exec", "--skip-git-repo-check"];
         expected_resume.extend_from_slice(&expected_mcp_flags);
         expected_resume.extend_from_slice(&[
             "-c",

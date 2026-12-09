@@ -700,23 +700,38 @@ pub async fn probe_provider(profile: &ConnectionProfile, include_live_quota: boo
             if !binary_exists_in_path("claude") {
                 return ProviderProbeResult { connected: false, reason: Some("CLI 미설치".into()), quota: None };
             }
-            let Some(out) = run_fixed_cli("claude", &["auth", "status"]).await else {
-                return ProviderProbeResult {
-                    connected: false,
-                    reason: Some("Claude CLI 인증 상태 확인 실패".into()),
-                    quota: None,
-                };
-            };
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let (logged_in, reason) = parse_claude_auth_status(&stdout);
-            if logged_in {
-                let quota = Some(unsupported_quota(
+            let claude_quota = || {
+                Some(unsupported_quota(
                     "공식 잔여량 미지원 (PAO 누적 표시)",
                     "Claude CLI는 공식 잔여량 조회를 지원하지 않습니다. PAO 누적 사용량을 표시합니다.",
-                ));
-                ProviderProbeResult { connected: true, reason, quota }
-            } else {
-                ProviderProbeResult { connected: false, reason, quota: None }
+                ))
+            };
+            if let Some(out) = run_fixed_cli("claude", &["auth", "status"]).await {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if serde_json::from_str::<ClaudeAuthMinimal>(stdout.trim()).is_ok() {
+                    let (logged_in, reason) = parse_claude_auth_status(&stdout);
+                    return if logged_in {
+                        ProviderProbeResult { connected: true, reason, quota: claude_quota() }
+                    } else {
+                        ProviderProbeResult { connected: false, reason, quota: None }
+                    };
+                }
+            }
+            // Fallback for older Claude Code CLI builds (e.g. v2.1.x) that do not implement
+            // `claude auth status` and instead treat `auth` as an interactive prompt until timeout.
+            if let Some(ver) = run_fixed_cli("claude", &["--version"]).await
+                && ver.status.success()
+            {
+                return ProviderProbeResult {
+                    connected: true,
+                    reason: Some("CLI 설치 확인 (구버전 auth status 미지원)".into()),
+                    quota: claude_quota(),
+                };
+            }
+            ProviderProbeResult {
+                connected: false,
+                reason: Some("Claude CLI 인증 상태 확인 실패".into()),
+                quota: None,
             }
         }
         RuntimeKind::AgyCli => {

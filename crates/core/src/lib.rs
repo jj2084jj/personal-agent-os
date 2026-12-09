@@ -12,12 +12,12 @@ pub use approval::{ApprovalError, action_hash, verify_approval};
 pub use coordinator::DecisionGateReason;
 pub use orchestration::{
     FastRouteCategory, LocalTaskClassification, ModelTier, PlannedAutoStep, TaskComplexity, build_auto_workflow_plan,
-    classify_task_locally, next_scheduled_run, parse_fast_classifier_response, route_from_fast_category,
-    validate_cron_expr,
+    classify_task_locally, next_scheduled_run, next_scheduled_run_in_tz, parse_fast_classifier_response,
+    route_from_fast_category, validate_cron_expr,
 };
 pub use path_guard::{
-    check_https_origin, extract_origin, is_forbidden_local_workspace_path, normalize_mac_path_str,
-    normalize_path_for_security_compare, resolves_inside_dir,
+    check_https_origin, extract_origin, is_forbidden_local_workspace_path, is_protected_self_repo_path,
+    normalize_mac_path_str, normalize_path_for_security_compare, resolves_inside_dir,
 };
 pub use policy::{
     ALWAYS_ASK, Decision, PolicyCtx, contains_blocked_shell_command, evaluate, high_risk_one_time_reason,

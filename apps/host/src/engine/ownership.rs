@@ -145,14 +145,22 @@ pub(crate) fn resolve_local_cli_workspace(data_dir: &Path, requested: &Path) -> 
     Ok(canon)
 }
 
-pub(super) fn can_access_map(owners: &SessionOwners, scope: &OwnershipScope, session_id: SessionId) -> bool {
+pub(super) fn can_access_map(
+    owners: &SessionOwners,
+    data_dir: &Path,
+    scope: &OwnershipScope,
+    session_id: SessionId,
+) -> bool {
     match scope {
         OwnershipScope::Owner => true,
         OwnershipScope::Device { device_id, .. } => {
             let map = owners.read().unwrap_or_else(|e| e.into_inner());
             match map.get(&session_id) {
                 Some(OwnershipScope::Device { device_id: id, .. }) => id == device_id,
-                _ => false,
+                Some(OwnershipScope::Owner) | None => {
+                    crate::devices::local_cli_control(data_dir, device_id)
+                        || crate::devices::office_access(data_dir, device_id) == OfficeAccessLevel::Manage
+                }
             }
         }
     }
@@ -190,7 +198,7 @@ impl Engine {
     }
 
     pub(super) fn has_access(&self, scope: &OwnershipScope, session_id: SessionId) -> bool {
-        can_access_map(&self.owners, scope, session_id)
+        can_access_map(&self.owners, &self.cfg.data_dir, scope, session_id)
     }
 
     pub(super) fn require_session_access(&self, scope: &OwnershipScope, session_id: SessionId) -> Result<(), Outcome> {

@@ -292,3 +292,39 @@ pub fn check_https_origin(o: &str) -> Result<(), String> {
     }
     Err(format!("origin must be https://host: {o}"))
 }
+
+/// Returns `true` when `path` points inside the protected PAO self-repository (`personal-agent-os`),
+/// preventing AI employees/agents from self-modifying, deleting, or committing to PAO itself.
+pub fn is_protected_self_repo_path(path: &Path) -> bool {
+    let norm_str = normalize_path_for_security_compare(path);
+    let normalized = Path::new(&norm_str);
+    if let Ok(env_dir) = std::env::var("PAO_SELF_REPO_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let protected_str = normalize_path_for_security_compare(Path::new(trimmed));
+            if norm_str == protected_str
+                || norm_str.strip_prefix(&protected_str).is_some_and(|rest| rest.starts_with('/'))
+            {
+                return true;
+            }
+        }
+    }
+    for ancestor in normalized.ancestors() {
+        if ancestor
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("personal-agent-os"))
+        {
+            return true;
+        }
+        let cargo_toml = ancestor.join("Cargo.toml");
+        if cargo_toml.is_file()
+            && let Ok(text) = std::fs::read_to_string(&cargo_toml)
+            && text.contains("apps/host")
+            && text.contains("crates/ui")
+        {
+            return true;
+        }
+    }
+    false
+}

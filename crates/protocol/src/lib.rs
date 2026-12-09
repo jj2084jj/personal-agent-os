@@ -72,6 +72,12 @@ pub enum Query {
     DeleteAccount {
         id: String,
     },
+    /// Owner only. Stores or clears a Direct API key in the encrypted vault (`anthropic-direct`,
+    /// `google-direct`, `raon-direct`, `openai-direct`). Empty `api_key` deletes the stored key.
+    SaveProviderApiKey {
+        profile_id: String,
+        api_key: String,
+    },
     /// Owner only. Install a skill from a local directory.
     InstallSkill {
         path: PathBuf,
@@ -116,6 +122,11 @@ pub enum Query {
     },
     /// Owner only. Toggles remote Mac local CLI control permission for a paired device (`ORCH-19`).
     SetDeviceLocalCliControl {
+        id: String,
+        enabled: bool,
+    },
+    /// Owner only. Toggles access to registered host accounts (`AI관리 > 계정`) for a paired device.
+    SetDeviceAccountAccess {
         id: String,
         enabled: bool,
     },
@@ -301,7 +312,14 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Owner-configured runtime auto-routing preferences (`ORCH-09`, `ORCH-10`).
+/// Default cumulative character threshold before automatic ~70% session compaction triggers.
+pub const DEFAULT_AUTO_COMPACT_THRESHOLD_CHARS: u32 = 24_000;
+
+fn default_auto_compact_threshold_chars() -> u32 {
+    DEFAULT_AUTO_COMPACT_THRESHOLD_CHARS
+}
+
+/// Owner-configured runtime auto-routing & session compaction preferences (`ORCH-09`, `ORCH-10`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingPreferencesWire {
     /// When `true` (default), complex multi-step tasks propose a plan card for approval first.
@@ -313,11 +331,23 @@ pub struct RoutingPreferencesWire {
     /// Explicit priority list of approved profile IDs allowed for cross-platform fallback.
     #[serde(default)]
     pub cross_platform_priority: Vec<String>,
+    /// Automatically compact long sessions into a structured core state + recent turns (~70% reduction).
+    #[serde(default = "default_true")]
+    pub auto_compact_enabled: bool,
+    /// Cumulative character threshold that triggers automatic session compaction.
+    #[serde(default = "default_auto_compact_threshold_chars")]
+    pub auto_compact_threshold_chars: u32,
 }
 
 impl Default for RoutingPreferencesWire {
     fn default() -> Self {
-        Self { complex_plan_confirm: true, cross_platform_fallback: false, cross_platform_priority: Vec::new() }
+        Self {
+            complex_plan_confirm: true,
+            cross_platform_fallback: false,
+            cross_platform_priority: Vec::new(),
+            auto_compact_enabled: true,
+            auto_compact_threshold_chars: DEFAULT_AUTO_COMPACT_THRESHOLD_CHARS,
+        }
     }
 }
 
@@ -629,6 +659,8 @@ pub struct DeviceInfo {
     pub office_access: OfficeAccessLevel,
     #[serde(default, skip_serializing_if = "is_false")]
     pub local_cli_control: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub account_access: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -832,6 +864,11 @@ pub enum Command {
         extra_prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<SessionId>,
+    },
+    /// Explicitly terminates an active or paused AI Office employee run on `session_id`
+    /// so the user can return to normal chat without employee reply interception.
+    CancelEmployeeRun {
+        session_id: SessionId,
     },
     ProposeEmployeeImprovement {
         schedule_id: String,
@@ -1149,6 +1186,11 @@ pub enum EventBody {
         device_id: String,
         enabled: bool,
     },
+    /// Records an Owner change to a paired device's registered account access permission.
+    DeviceAccountAccessChanged {
+        device_id: String,
+        enabled: bool,
+    },
     /// Alerts the user about background employee questions, approvals, completion, or failure (`UX-12`).
     SessionAlert {
         kind: SessionAlertKind,
@@ -1158,6 +1200,16 @@ pub enum EventBody {
         employee_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room_id: Option<String>,
+    },
+    /// Records automatic rolling context compaction for a long session (structured core state + recent turns).
+    SessionCompacted {
+        compacted_messages: u32,
+        retained_messages: u32,
+        original_chars: u32,
+        compacted_chars: u32,
+        summary: String,
+        #[serde(default)]
+        used_ai: bool,
     },
 }
 

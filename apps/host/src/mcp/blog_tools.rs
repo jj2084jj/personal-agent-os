@@ -138,10 +138,11 @@ impl Server {
             let accounts = Registry::new(&self.cfg.data_dir).list().unwrap_or_default();
             let grants = self.read_device_account_grants();
             let device_id = self.resolve_device_id();
+            let has_device_access = self.device_has_account_access(device_id.as_deref());
             let authorized = accounts.iter().any(|a| {
                 a.service.eq_ignore_ascii_case(&channel)
                     && a.alias == account_alias
-                    && account_allowed_for_author(a, &author_id, device_id.as_deref(), &grants)
+                    && account_allowed_for_author(a, &author_id, device_id.as_deref(), &grants, has_device_access)
             });
             if !authorized {
                 return Err(format!(

@@ -27,6 +27,7 @@ pub(super) async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScop
                         paired_at: d.paired_at,
                         office_access: d.office_access,
                         local_cli_control: d.local_cli_control,
+                        account_access: d.account_access,
                     })
                     .collect(),
             },
@@ -73,11 +74,30 @@ pub(super) async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScop
                 Err(e) => err(e),
             }
         }
+        Query::SetDeviceAccountAccess { .. } if *role != Role::Owner => {
+            err("only the Mac owner can update device account access permissions".into())
+        }
+        Query::SetDeviceAccountAccess { id, enabled } => {
+            let target_id = id.trim();
+            match crate::devices::set_account_access(&ctx.data_dir, target_id, enabled) {
+                Ok(_) => {
+                    ctx.engine
+                        .broadcast_live_event(EventBody::DeviceAccountAccessChanged {
+                            device_id: target_id.to_string(),
+                            enabled,
+                        })
+                        .await;
+                    QueryResult::Done
+                }
+                Err(e) => err(e),
+            }
+        }
         Query::CreateInvite | Query::RevokeDevice { .. } if *role != Role::Owner => {
             err("only the Mac itself can pair or revoke devices".into())
         }
         Query::SaveAccount { .. }
         | Query::DeleteAccount { .. }
+        | Query::SaveProviderApiKey { .. }
         | Query::InstallSkill { .. }
         | Query::SetSkillEnabled { .. }
             if *role != Role::Owner =>
@@ -106,6 +126,29 @@ pub(super) async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScop
         Query::DeleteAccount { id } => match pao_vault::Registry::new(&ctx.data_dir).remove(&id) {
             Ok(()) => QueryResult::Done,
             Err(e) => err(e),
+        },
+        Query::SaveProviderApiKey { profile_id, api_key } => {
+            let reg = crate::engine::load_provider_registry(&ctx.data_dir);
+            let Some(profile) = reg.get(profile_id.trim()) else {
+                return err(format!("unknown provider profile: `{profile_id}`"));
+            };
+            if profile.runtime != pao_agents::RuntimeKind::DirectApi {
+                return err(format!("provider `{profile_id}` does not use a Direct API key"));
+            }
+            let Some(cred_ref) = profile.credential_ref.as_deref() else {
+                return err(format!("provider `{profile_id}` has no credential slot"));
+            };
+            let account = cred_ref.strip_prefix("keychain:").unwrap_or(cred_ref);
+            let trimmed = api_key.trim();
+            let res = if trimmed.is_empty() {
+                pao_vault::delete_secret(&ctx.data_dir, account)
+            } else {
+                pao_vault::set_secret(&ctx.data_dir, account, trimmed)
+            };
+            match res {
+                Ok(()) => QueryResult::Done,
+                Err(e) => err(e),
+            }
         },
         Query::CreateInvite => {
             let Some(relay) = ctx.relay_url.clone() else {
@@ -161,6 +204,9 @@ pub(super) async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScop
                         .filter(|a| match scope {
                             OwnershipScope::Owner => true,
                             OwnershipScope::Device { device_id, author_id } => {
+                                if crate::devices::account_access(&ctx.data_dir, device_id) {
+                                    return true;
+                                }
                                 let by_author =
                                     grants.get(author_id).is_some_and(|ids| ids.iter().any(|id| id == &a.id));
                                 let by_device =

@@ -27,6 +27,8 @@ impl Engine {
         let profile_id = self.sessions[&session_id].profile_id.clone();
         let agent = self.sessions[&session_id].agent;
         let needs_handoff = self.sessions[&session_id].pending_handoff;
+        let api = self.resolve_direct_api_config(&profile_id);
+        let has_perm_hook = api.is_some() || supports_permission_hook(agent);
         let mcp = self.cfg.mcp.clone().map(|(bin, ego)| {
             let mut env = vec![
                 ("PAO_HOME".into(), self.cfg.data_dir.display().to_string()),
@@ -35,7 +37,7 @@ impl Engine {
             ];
             // Runtimes without host pre-execution permission hooks (e.g. Codex CLI) MUST NOT
             // expose or execute `ALWAYS_ASK` MCP tools (`blog_publish`, `browser_login`, `browser_resume`).
-            if !supports_permission_hook(agent) {
+            if !has_perm_hook {
                 env.push(("PAO_MCP_BLOCK_ALWAYS_ASK".into(), "1".into()));
             }
             pao_agents::McpServer {
@@ -44,11 +46,10 @@ impl Engine {
                 env,
             }
         });
-        let api = self.resolve_direct_api_config(&profile_id);
         let handoff_messages =
             if needs_handoff || api.is_some() { self.build_handoff_messages(session_id) } else { vec![] };
         let deny_read = self.session_deny_read(session_id, &workspace);
-        let lacks_mcp_capability = api.is_some() || !pao_agents::supports_inline_mcp(agent);
+        let lacks_mcp_capability = api.is_none() && !pao_agents::supports_inline_mcp(agent);
         let has_inline_mcp = !lacks_mcp_capability && self.cfg.mcp.is_some();
         let skill_index = self.skills.index();
         let handoff_prompt = (needs_handoff && api.is_none() && !handoff_messages.is_empty())
@@ -59,10 +60,14 @@ impl Engine {
             &skill_index,
             handoff_prompt.as_deref(),
         ));
+        let is_office_employee = self.employee_runs.contains_key(&session_id)
+            || workspace.to_string_lossy().contains("pao-office-schedules");
         let can_write_workspace = match self.owner_of(session_id) {
             OwnershipScope::Owner => true,
             OwnershipScope::Device { device_id, .. } => {
-                crate::devices::local_cli_control(&self.cfg.data_dir, &device_id)
+                is_office_employee
+                    || crate::devices::local_cli_control(&self.cfg.data_dir, &device_id)
+                    || crate::devices::office_access(&self.cfg.data_dir, &device_id).can_manage()
             }
         };
         let role_allows_write = self.sessions[&session_id]
@@ -104,13 +109,17 @@ impl Engine {
 
     pub(super) fn session_deny_read(&self, session_id: SessionId, workspace: &Path) -> Vec<PathBuf> {
         let is_confined_device_ws = device_id_from_workspace(workspace, &self.cfg.data_dir).is_some();
-        let owner_or_local_cli = match self.owner_of(session_id) {
-            OwnershipScope::Owner => !is_confined_device_ws,
+        let is_office_employee = self.employee_runs.contains_key(&session_id)
+            || workspace.to_string_lossy().contains("pao-office-schedules");
+        let is_trusted_scope = match self.owner_of(session_id) {
+            OwnershipScope::Owner => true,
             OwnershipScope::Device { device_id, .. } => {
-                !is_confined_device_ws && crate::devices::local_cli_control(&self.cfg.data_dir, &device_id)
+                is_office_employee
+                    || crate::devices::local_cli_control(&self.cfg.data_dir, &device_id)
+                    || crate::devices::office_access(&self.cfg.data_dir, &device_id).can_manage()
             }
         };
-        if owner_or_local_cli {
+        if is_trusted_scope && !is_confined_device_ws {
             let mut deny = vec![self.cfg.data_dir.clone()];
             if let Ok(canon) = self.cfg.data_dir.canonicalize()
                 && canon != self.cfg.data_dir
@@ -119,7 +128,14 @@ impl Engine {
             }
             return deny;
         }
-        let mut deny = vec![PathBuf::from("~/Documents"), PathBuf::from("~/Desktop"), PathBuf::from("~/Downloads")];
+        // Only untrusted/guest paired devices deny ~/Documents, ~/Desktop, ~/Downloads.
+        // Trusted personal mobile devices (`office_access == Manage` or `local_cli_control`)
+        // and AI Office employee sessions can read ~/Downloads while still protecting `~/.pao`.
+        let mut deny = if is_trusted_scope {
+            Vec::new()
+        } else {
+            vec![PathBuf::from("~/Documents"), PathBuf::from("~/Desktop"), PathBuf::from("~/Downloads")]
+        };
         for name in [
             "token",
             "events.db",
@@ -343,6 +359,9 @@ impl Engine {
                     };
                     self.set_state(t, state)?;
                     self.advance_employee_run_on_turn_ended(session_id, t, ok, error.as_deref())?;
+                    if ok {
+                        self.maybe_spawn_session_compaction(session_id);
+                    }
                 }
             }
             AgentEvent::Exited { code } => {
@@ -360,11 +379,115 @@ impl Engine {
                     self.abandon_pending(t)?;
                     self.set_state(t, TaskState::Interrupted)?;
                 }
-                let _ = self.cleanup_employee_run_on_session(session_id, "에이전트 프로세스가 종료되었습니다.");
+                let is_paused_employee =
+                    self.employee_runs.get(&session_id).is_some_and(|run| run.awaiting_user_input);
+                if !is_paused_employee {
+                    let _ = self.cleanup_employee_run_on_session(session_id, "에이전트 프로세스가 종료되었습니다.");
+                }
                 self.emit(session_id, None, EventBody::AgentExited { code })?;
             }
         }
         Ok(())
+    }
+
+    fn evaluate_dev_and_self_repo_guard(&self, session_id: SessionId, tool: &str, input: &Value) -> Option<String> {
+        // 1. Dev-team exclusive permissions: non-dev AI employees cannot run Git/GitHub or package install tools.
+        if let Some(run) = self.employee_runs.get(&session_id) {
+            let is_dev_room =
+                run.active_room_id == "dev-room" || run.active_room_id.to_ascii_lowercase().contains("dev");
+            if !is_dev_room && matches!(tool, "mcp__pao__git_run" | "mcp__pao__pkg_install") {
+                return Some(
+                    "개발팀 전용 권한: Git/GitHub 및 패키지 관리 도구는 개발팀 직원만 사용할 수 있습니다".into(),
+                );
+            }
+        }
+
+        // 2. Hard self-repo guard: `personal-agent-os` is strictly read-only for agents/employees.
+        let workspace = &self.sessions[&session_id].workspace;
+        match tool {
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+                let raw_path = input
+                    .get("file_path")
+                    .or_else(|| input.get("notebook_path"))
+                    .or_else(|| input.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target = match raw_path {
+                    Some(p) => {
+                        let pb = PathBuf::from(p);
+                        if pb.is_absolute() { pb } else { workspace.join(pb) }
+                    }
+                    None => workspace.clone(),
+                };
+                if pao_core::is_protected_self_repo_path(&target) {
+                    return Some(
+                        "본체 프로젝트(personal-agent-os)는 파일 생성·수정·삭제가 금지되어 있습니다 (읽기 전용)"
+                            .into(),
+                    );
+                }
+            }
+            "mcp__pao__git_run" => {
+                if pao_core::is_protected_self_repo_path(workspace) {
+                    let action = input
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if !matches!(action.as_str(), "status" | "diff" | "log" | "branch") {
+                        return Some(
+                            "본체 프로젝트(personal-agent-os)에서는 읽기 전용 git 명령(status/diff/log/branch)만 허용됩니다"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            "mcp__pao__pkg_install" => {
+                if pao_core::is_protected_self_repo_path(workspace) {
+                    return Some("본체 프로젝트(personal-agent-os)에서는 패키지 설치가 금지되어 있습니다".into());
+                }
+            }
+            "Bash" | "command_execution" => {
+                let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
+                let cmd_lower = cmd.to_ascii_lowercase();
+                if pao_core::is_protected_self_repo_path(workspace) || cmd_lower.contains("personal-agent-os") {
+                    const MUTATING_PATTERNS: &[&str] = &[
+                        "rm ",
+                        "rm\t",
+                        "mv ",
+                        "cp ",
+                        ">",
+                        "tee ",
+                        "sed -i",
+                        "perl -i",
+                        "chmod ",
+                        "chown ",
+                        "touch ",
+                        "mkdir ",
+                        "rmdir ",
+                        "git add",
+                        "git commit",
+                        "git push",
+                        "git pull",
+                        "git checkout",
+                        "git reset",
+                        "git clean",
+                        "git merge",
+                        "git rebase",
+                        "git apply",
+                        "cargo fix",
+                    ];
+                    if MUTATING_PATTERNS.iter().any(|pat| cmd_lower.contains(pat)) {
+                        return Some(
+                            "본체 프로젝트(personal-agent-os)에서는 파일 변경·삭제 및 Git 변경 명령이 금지되어 있습니다 (읽기 전용)"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
     }
 
     pub(super) fn on_approval_request(
@@ -406,6 +529,10 @@ impl Engine {
                 None => pao_core::evaluate(&tool, &input, &ctx),
             }
         };
+        // Dev-team exclusive permissions + hard protection against modifying PAO itself (`personal-agent-os`).
+        if let Some(deny_reason) = self.evaluate_dev_and_self_repo_guard(session_id, &tool, &input) {
+            decision = Decision::Deny(deny_reason);
+        }
         let security_warning = pao_core::security_core_file_warning(&tool, &input);
         let is_owner = matches!(self.owner_of(session_id), OwnershipScope::Owner);
         if matches!(decision, Decision::Allow(_)) && security_warning.is_some() && !is_owner {
@@ -537,35 +664,45 @@ impl Engine {
         Ok(())
     }
 
-    /// Collects recent user/assistant turns from `events.db` for cross-provider handoff (`ADR-028`).
+    /// Collects structured compacted state (if any) + recent user/assistant turns from `events.db` (`ADR-028`).
     pub(super) fn build_handoff_messages(&self, session_id: SessionId) -> Vec<ChatMessage> {
         const MAX_MESSAGES: usize = 16;
         const MAX_CHARS: usize = 12_000;
-        let Ok(events) = self.store.events_after(0) else {
+        let (compacted_summary, after_seq) = self
+            .sessions
+            .get(&session_id)
+            .map(|s| (s.compacted_summary.clone(), s.compacted_through_seq))
+            .unwrap_or((None, 0));
+        let Ok(events) = self.store.session_events_after(session_id, after_seq) else {
             return Vec::new();
         };
         let mut raw = Vec::new();
         for ev in events {
-            if ev.session_id != session_id {
-                continue;
-            }
             match ev.body {
                 EventBody::TaskCreated { text } => raw.push(ChatMessage { role: "user".into(), content: text }),
                 EventBody::AgentMessage { text } => raw.push(ChatMessage { role: "assistant".into(), content: text }),
                 _ => {}
             }
         }
-        let mut out = Vec::new();
-        let mut total_chars = 0usize;
+        let mut recent = Vec::new();
+        let mut total_chars = compacted_summary.as_deref().map(|s| s.chars().count()).unwrap_or(0);
         for msg in raw.into_iter().rev().take(MAX_MESSAGES) {
             let len = msg.content.chars().count();
-            if total_chars + len > MAX_CHARS && !out.is_empty() {
+            if total_chars + len > MAX_CHARS && !recent.is_empty() {
                 break;
             }
             total_chars += len;
-            out.push(msg);
+            recent.push(msg);
         }
-        out.reverse();
+        recent.reverse();
+        let mut out = Vec::with_capacity(recent.len() + usize::from(compacted_summary.is_some()));
+        if let Some(summary) = compacted_summary.filter(|s| !s.trim().is_empty()) {
+            out.push(ChatMessage {
+                role: "assistant".into(),
+                content: format!("[압축된 핵심 상태 — 중간 대화 포함]\n{summary}"),
+            });
+        }
+        out.extend(recent);
         out
     }
 
@@ -644,8 +781,9 @@ pub fn build_agent_system_prompt(
     if has_inline_mcp {
         system_parts.push(
             "For Git operations (`git pull`, `git push`, `status`, `diff`, `log`, `commit`, `clone`) use `mcp__pao__git_run`, \
-             and for package installation (`npm`, `pnpm`, `yarn`, `cargo`, `pip`) use `mcp__pao__pkg_install` so host security \
-             checks, secret redaction, and sandbox isolation apply cleanly.\n\
+             for package installation (`npm`, `pnpm`, `yarn`, `cargo`, `pip`) use `mcp__pao__pkg_install`, and \
+             for AI image generation (blog thumbnails, card visuals, illustrations) use `mcp__pao__generate_image` \
+             (which uses the host's Gemini Vault key and saves/resizes directly into the workspace without exposing keys or needing browser downloads).\n\
              For browser analysis, ALWAYS inspect pages via DOM/accessibility code (`mcp__pao__browser_snapshot`) first. \
              Do NOT call `mcp__pao__browser_screenshot` just to read text, check navigation, or locate elements; \
              only take a screenshot when visual layout, uploaded images, or canvas rendering cannot be verified from the DOM."
@@ -672,6 +810,10 @@ pub fn build_agent_system_prompt(
         );
     }
     system_parts.push(RUNTIME_NO_SILENT_ABANDON_INVARIANT.to_string());
+    system_parts.push(
+        "[응답 스타일] 사용자에게 보고할 때는 간결한 한국어 요약 위주로 답하고, 사용자가 명시적으로 요청하지 않은 코드 블록·원본 명령어·내부 도구명(mcp__pao__*)은 출력하지 마세요."
+            .to_string(),
+    );
     if let Some(handoff) = handoff_prompt.filter(|h| !h.trim().is_empty()) {
         system_parts.push(handoff.to_string());
     }

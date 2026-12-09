@@ -15,7 +15,7 @@ impl Engine {
         steps_total: u32,
         failure_summary: Option<String>,
     ) {
-        let Ok(events) = self.store.events_after(0) else {
+        let Ok(events) = self.store.session_events_after(session_id, 0) else {
             return;
         };
         let mut tool_calls = 0u32;
@@ -30,9 +30,6 @@ impl Engine {
         let mut decision_latencies: Vec<i64> = Vec::new();
 
         for ev in events {
-            if ev.session_id != session_id {
-                continue;
-            }
             first_at = Some(first_at.map_or(ev.at, |cur| cur.min(ev.at)));
             last_at = Some(last_at.map_or(ev.at, |cur| cur.max(ev.at)));
             match ev.body {

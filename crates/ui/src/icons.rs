@@ -59,6 +59,8 @@ pub enum LucideIcon {
     FileText,
     /// Live activity feed (`activity`).
     Activity,
+    /// Duplicate / copy employee or item (`copy`).
+    Copy,
 }
 
 /// Renders a Lucide vector icon scaled to `size` (in logical pixels) using `color`.
@@ -244,6 +246,10 @@ pub fn lucide_icon(icon: LucideIcon, size: f32, color: Hsla) -> impl IntoElement
                         false,
                     );
                 }
+                LucideIcon::Copy => {
+                    draw_polyline(&[(9.0, 9.0), (20.0, 9.0), (20.0, 20.0), (9.0, 20.0)], true);
+                    draw_polyline(&[(5.0, 15.0), (4.0, 15.0), (4.0, 4.0), (15.0, 4.0), (15.0, 5.0)], false);
+                }
             }
         },
     )
@@ -270,6 +276,7 @@ mod tests {
             LucideIcon::Edit3,
             LucideIcon::FileText,
             LucideIcon::Activity,
+            LucideIcon::Copy,
         ];
         for (i, a) in office_icons.iter().enumerate() {
             for (j, b) in office_icons.iter().enumerate() {

@@ -70,11 +70,19 @@ fn load_team_guideline_from_base(base_dir: &Path, room_name: &str) -> Option<Str
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn enrich_prompt_with_team_guideline(room_name: &str, prompt: &str) -> String {
+fn enrich_prompt_with_team_guideline(data_dir: &Path, room_name: &str, prompt: &str) -> String {
     let cwd = std::env::current_dir().ok();
-    let guideline = cwd.as_deref().and_then(|dir| load_team_guideline_from_base(dir, room_name));
+    let legacy = cwd.as_deref().and_then(|dir| load_team_guideline_from_base(dir, room_name));
+    let guideline = match pao_store::GuideStore::open_for_data_dir(data_dir) {
+        Ok(store) => store
+            .load_or_seed_team_guideline(room_name, legacy.as_deref())
+            .ok()
+            .flatten()
+            .or(legacy),
+        Err(_) => legacy,
+    };
     match guideline {
-        Some(text) => format!("[소속 팀 지침 (ai-company/{}/readme.md)]\n{text}\n\n{prompt}", room_name.trim()),
+        Some(text) => format!("[소속 팀 지침 (team:{})]\n{text}\n\n{prompt}", room_name.trim()),
         None => prompt.to_string(),
     }
 }
@@ -529,6 +537,18 @@ impl Engine {
                 let Some(sched) = self.store.get_office_schedule(&schedule_id).map_err(office_store_err)? else {
                     return Err(err(ErrorCode::NotFound, format!("office schedule not found: {schedule_id}")));
                 };
+                let cleaned_extra =
+                    extra_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                if let Some(paused_sid) = session_id.filter(|sid| {
+                    self.employee_runs
+                        .get(sid)
+                        .is_some_and(|run| run.schedule_id == sched.id && run.awaiting_user_input)
+                        && self.has_access(scope, *sid)
+                }) {
+                    let reply = cleaned_extra.unwrap_or_else(|| "이전 대화 내용을 참고해 이어서 진행해 주세요.".into());
+                    let task_id = Uuid::now_v7();
+                    return self.resume_employee_run_with_user_reply(paused_sid, task_id, reply);
+                }
                 if self.is_schedule_running(&sched.id) {
                     return Err(err(
                         ErrorCode::InvalidState,
@@ -545,8 +565,6 @@ impl Engine {
                         "another scheduled AI Office workflow is already running",
                     ));
                 }
-                let cleaned_extra =
-                    extra_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
                 let feed_msg = match cleaned_extra.as_deref() {
                     Some(extra) => format!("직원/정기 작업 즉시 실행: {} — {}", sched.name, truncate_bubble(extra)),
                     None => format!("직원/정기 작업 즉시 실행: {}", sched.name),
@@ -578,6 +596,29 @@ impl Engine {
             }
             if let Err(outcome) = self.trigger_office_schedule(sched.clone(), None, None, OwnershipScope::Owner) {
                 tracing::warn!(schedule_id = %sched.id, ?outcome, "due office schedule failed to launch");
+                let now = now_utc();
+                let still_due = self
+                    .store
+                    .get_office_schedule(&sched.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.next_run_at)
+                    .is_some_and(|next| next <= now);
+                if still_due {
+                    let reason = match &outcome {
+                        Outcome::Err { message, .. } => message.clone(),
+                        Outcome::Ok { .. } => "schedule launch failed".into(),
+                    };
+                    let _ = self.store.mark_office_schedule_ran(&sched.id, now, "failed", None);
+                    let _ = self.store.append_office_feed(
+                        &sched.room_id,
+                        "",
+                        "scheduler",
+                        &format!("정기 작업 실행 실패: {} ({})", sched.name, truncate_bubble(&reason)),
+                        "warn",
+                    );
+                    let _ = self.emit_office_state();
+                }
             }
         }
         Ok(())
@@ -585,12 +626,23 @@ impl Engine {
 
     pub(super) fn trigger_office_schedule(
         &mut self,
-        schedule: OfficeScheduleWire,
+        mut schedule: OfficeScheduleWire,
         extra_prompt: Option<String>,
         target_session_id: Option<SessionId>,
         scope: OwnershipScope,
     ) -> Res {
         self.ensure_office_rooms_seeded().map_err(office_store_err)?;
+        if schedule.subtasks.is_empty()
+            && target_session_id.is_some()
+            && schedule.representative_skill.as_deref().map(str::trim).unwrap_or("").is_empty()
+        {
+            schedule.subtasks.push(EmployeeSubtaskWire {
+                id: "step-1".into(),
+                title: schedule.name.clone(),
+                prompt: schedule.prompt.clone(),
+                ..Default::default()
+            });
+        }
         if !schedule.subtasks.is_empty() {
             return self.trigger_employee_subtask_run(schedule, extra_prompt, target_session_id, scope);
         }
@@ -616,7 +668,7 @@ impl Engine {
             Some(extra) => format!("{}\n\n[사용자 추가 지시사항]\n{extra}", schedule.prompt),
             None => schedule.prompt.clone(),
         };
-        let effective_prompt = enrich_prompt_with_team_guideline(&room_name, &base_prompt);
+        let effective_prompt = enrich_prompt_with_team_guideline(&self.cfg.data_dir, &room_name, &base_prompt);
         let default_agent = self.select_employee_agent();
         let steps = self.build_office_workflow_steps(
             &schedule.name,

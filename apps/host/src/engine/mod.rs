@@ -21,6 +21,7 @@ use std::time::Duration;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+mod compaction;
 mod office;
 mod ownership;
 mod plan_mode;
@@ -131,6 +132,7 @@ enum Msg {
         generation: u64,
         ev: AgentEvent,
     },
+    SessionCompactionReady(compaction::CompactionOutcome),
     Tick,
     Shutdown,
 }
@@ -145,6 +147,7 @@ pub struct Subscription {
 pub struct EngineHandle {
     tx: mpsc::UnboundedSender<Msg>,
     owners: SessionOwners,
+    data_dir: PathBuf,
     memory: HostMemory,
 }
 
@@ -164,14 +167,14 @@ impl EngineHandle {
     }
 
     pub(crate) fn can_access(&self, scope: &OwnershipScope, session_id: SessionId) -> bool {
-        can_access_map(&self.owners, scope, session_id)
+        can_access_map(&self.owners, &self.data_dir, scope, session_id)
     }
 
     /// ego task space name → session, for every session this scope may watch (`UX-10@1`).
     pub(crate) fn browser_spaces(&self, scope: &OwnershipScope) -> crate::live_view::Spaces {
         let ids: Vec<SessionId> = self.owners.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
         ids.into_iter()
-            .filter(|id| can_access_map(&self.owners, scope, *id))
+            .filter(|id| can_access_map(&self.owners, &self.data_dir, scope, *id))
             .map(|id| (pao_browser::live::space_name(&id.to_string()), id))
             .collect()
     }
@@ -319,6 +322,12 @@ struct Session {
     plan_execution_tier: Option<ModelTier>,
     /// Execution role (`role_id`, `role_label`) selected for post-approval single-session execution.
     plan_execution_role: Option<(String, String)>,
+    /// Rolling structured core state block produced by auto-compaction.
+    compacted_summary: Option<String>,
+    /// Highest event seq folded into `compacted_summary`.
+    compacted_through_seq: u64,
+    /// Guard preventing overlapping background compaction tasks for this session.
+    compacting: bool,
     closed: bool,
 }
 
@@ -360,6 +369,8 @@ pub struct Engine {
     last_message: HashMap<TaskId, String>,
     /// Per-command idempotency cache binding each `CommandId` to its issuing `OwnershipScope` (`F-07`).
     commands: HashMap<CommandId, (OwnershipScope, Outcome)>,
+    /// FIFO eviction order for `commands` so long-running hosts stay memory-bounded.
+    command_order: std::collections::VecDeque<CommandId>,
     /// Live AI Office room status + speech bubble overlays (`UX-07`).
     office_bubbles: HashMap<String, (OfficeRoomStatus, String)>,
     /// In-flight tool calls that may produce artifacts once `ToolFinished { ok: true }` arrives.
@@ -412,6 +423,7 @@ impl Engine {
             employee_runs: HashMap::new(),
             last_message: HashMap::new(),
             commands: HashMap::new(),
+            command_order: std::collections::VecDeque::new(),
             office_bubbles: HashMap::new(),
             pending_tool_artifacts: HashMap::new(),
             task_artifacts: HashMap::new(),
@@ -424,6 +436,11 @@ impl Engine {
         }
         e.recover()?;
         e.ensure_office_rooms_seeded()?;
+        if let Ok(repaired) = e.store.refresh_future_office_schedules(DateTime::<Utc>::from(std::time::SystemTime::now()))
+            && repaired > 0
+        {
+            tracing::info!(repaired, "recomputed future office schedule next_run_at in local timezone");
+        }
 
         let ticker = tx.clone();
         tokio::spawn(async move {
@@ -432,6 +449,7 @@ impl Engine {
                 t.tick().await;
             }
         });
+        let data_dir = e.cfg.data_dir.clone();
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 if matches!(msg, Msg::Shutdown) {
@@ -442,7 +460,7 @@ impl Engine {
                 }
             }
         });
-        Ok(EngineHandle { tx, owners, memory })
+        Ok(EngineHandle { tx, owners, data_dir, memory })
     }
 
     fn recover(&mut self) -> pao_store::Result<()> {
@@ -494,6 +512,9 @@ impl Engine {
                         plan_title: None,
                         plan_execution_tier: None,
                         plan_execution_role: None,
+                        compacted_summary: None,
+                        compacted_through_seq: 0,
+                        compacting: false,
                         closed: false,
                     },
                 );
@@ -540,6 +561,14 @@ impl Engine {
                     s.resume_token = None;
                     s.skill_tools = None;
                     s.pending_handoff = *handoff_messages > 0;
+                }
+            }
+            EventBody::SessionCompacted { summary, .. } => {
+                if let Some(s) = self.sessions.get_mut(&ev.session_id) {
+                    s.compacted_summary = Some(summary.clone());
+                    s.compacted_through_seq = ev.seq;
+                    s.resume_token = None;
+                    s.pending_handoff = true;
                 }
             }
             EventBody::RouteAssigned { attribution } => {
@@ -603,8 +632,57 @@ impl Engine {
         self.emit(session_id, Some(task_id), EventBody::TaskStateChanged { state: to.clone() })?;
         if terminal || to == TaskState::Interrupted {
             self.workflow_task_ended(task_id, &to)?;
+            self.prune_finished_task_caches(task_id);
         }
         Ok(())
+    }
+
+    /// Bounds long-running in-memory maps (`pending_tool_artifacts`, `last_message`,
+    /// `task_cost`, `task_artifacts`, finished `workflows`) to prevent unbounded RAM growth.
+    fn prune_finished_task_caches(&mut self, finished_task_id: TaskId) {
+        const MAX_RETAINED_TASKS: usize = 512;
+        const MAX_FINISHED_WORKFLOWS: usize = 64;
+        self.pending_tool_artifacts.retain(|(tid, _), _| *tid != finished_task_id);
+        if self.last_message.len() > MAX_RETAINED_TASKS {
+            let to_drop: Vec<TaskId> = self
+                .last_message
+                .keys()
+                .copied()
+                .filter(|tid| *tid != finished_task_id && self.tasks.get(tid).is_some_and(|(_, st)| st.is_terminal()))
+                .take(self.last_message.len() - MAX_RETAINED_TASKS)
+                .collect();
+            for tid in to_drop {
+                self.last_message.remove(&tid);
+                self.task_cost.remove(&tid);
+                self.task_artifacts.remove(&tid);
+            }
+        }
+        let finished_wf_count = self.workflows.values().filter(|w| w.finished).count();
+        if finished_wf_count > MAX_FINISHED_WORKFLOWS {
+            let drop_wf: Vec<WorkflowId> = self
+                .workflows
+                .iter()
+                .filter(|(_, w)| w.finished)
+                .map(|(id, _)| *id)
+                .take(finished_wf_count - MAX_FINISHED_WORKFLOWS)
+                .collect();
+            for wid in drop_wf {
+                self.workflows.remove(&wid);
+            }
+        }
+    }
+
+    fn cache_command_outcome(&mut self, cmd_id: CommandId, scope: OwnershipScope, outcome: Outcome) {
+        const MAX_CACHED_COMMANDS: usize = 1_000;
+        if !self.commands.contains_key(&cmd_id) {
+            self.command_order.push_back(cmd_id);
+        }
+        self.commands.insert(cmd_id, (scope, outcome));
+        while self.command_order.len() > MAX_CACHED_COMMANDS {
+            if let Some(oldest) = self.command_order.pop_front() {
+                self.commands.remove(&oldest);
+            }
+        }
     }
 
     async fn handle(&mut self, msg: Msg) -> pao_store::Result<()> {
@@ -619,7 +697,7 @@ impl Engine {
                     None => {
                         let o = self.command_scoped(cmd, &scope).await.unwrap_or_else(|e| e);
                         self.store.save_command(cmd_id, &o)?;
-                        self.commands.insert(cmd_id, (scope, o.clone()));
+                        self.cache_command_outcome(cmd_id, scope, o.clone());
                         o
                     }
                 };
@@ -655,6 +733,9 @@ impl Engine {
                 if self.sessions.get(&session_id).is_some_and(|s| s.generation == generation) {
                     self.agent_event(session_id, ev)?;
                 }
+            }
+            Msg::SessionCompactionReady(out) => {
+                self.apply_session_compaction_ready(out)?;
             }
             Msg::Tick => {
                 self.expire_approvals()?;
@@ -803,6 +884,14 @@ impl Engine {
                 }
                 self.cancel(session_id, task_id).map_err(db)?;
                 Ok(Outcome::Ok { session_id: Some(session_id), task_id: Some(task_id) })
+            }
+            Command::CancelEmployeeRun { session_id } => {
+                self.require_session_access(scope, session_id)?;
+                if let Some(live_tid) = self.live_task(session_id) {
+                    self.cancel(session_id, live_tid).map_err(db)?;
+                }
+                self.cleanup_employee_run_on_session(session_id, "사용자가 직원 작업을 종료했습니다.").map_err(db)?;
+                Ok(Outcome::Ok { session_id: Some(session_id), task_id: None })
             }
             Command::CloseSession { session_id } => {
                 self.require_session_access(scope, session_id)?;
@@ -1605,6 +1694,9 @@ impl Engine {
     fn cancel(&mut self, session_id: SessionId, task_id: TaskId) -> pao_store::Result<()> {
         if let Some(s) = self.sessions.get_mut(&session_id) {
             s.agent_handle = None;
+            s.generation += 1;
+            s.resume_token = None;
+            s.pending_handoff = true;
             s.skill_tools = None;
             s.active_fallback_queue.clear();
             s.active_prompt_text = None;

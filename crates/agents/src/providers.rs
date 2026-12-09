@@ -473,7 +473,9 @@ impl ConnectionProfile {
         {
             let preferred: &[&str] = match tier {
                 ModelTier::Reasoning | ModelTier::Coding => &["gemini-2.5-pro"],
-                ModelTier::Balanced | ModelTier::Fast | ModelTier::Vision => &["gemini-2.5-flash"],
+                ModelTier::Balanced | ModelTier::Fast | ModelTier::Vision => {
+                    &["gemini-3.5-flash-lite", "gemini-2.5-flash"]
+                }
                 ModelTier::Local => return None,
             };
             return pick_live_exact(&live, preferred);
@@ -1177,10 +1179,10 @@ fn default_connection_profiles() -> Vec<ConnectionProfile> {
             display_name: "Google Gemini Direct API".into(),
             provider: ProviderKind::Google,
             runtime: RuntimeKind::DirectApi,
-            default_model: "gemini-2.5-pro".into(),
+            default_model: "gemini-3.5-flash-lite".into(),
             models: vec![
+                ModelCatalogEntry::candidate("gemini-3.5-flash-lite"),
                 ModelCatalogEntry::candidate("gemini-2.5-pro"),
-                ModelCatalogEntry::candidate("gemini-2.5-flash"),
             ],
             billing_mode: BillingMode::MeteredUsd,
             data_egress: DataEgressPolicy::ApprovedCloud,
@@ -1604,7 +1606,7 @@ mod tests {
 
         let gemini = reg.get("google-direct").expect("google-direct");
         assert_eq!(gemini.model_for_tier(ModelTier::Reasoning).as_deref(), Some("gemini-2.5-pro"));
-        assert_eq!(gemini.model_for_tier(ModelTier::Fast).as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!(gemini.model_for_tier(ModelTier::Fast).as_deref(), Some("gemini-3.5-flash-lite"));
 
         let local = reg.get("local-api").expect("local-api");
         assert_eq!(local.model_for_tier(ModelTier::Coding).as_deref(), Some("qwen2.5-coder:14b"));
@@ -1617,7 +1619,7 @@ mod tests {
 
         // Marking all catalog models Failed returns None.
         reg.record_model_turn_result("google-direct", "gemini-2.5-pro", Err("err".into())).unwrap();
-        reg.record_model_turn_result("google-direct", "gemini-2.5-flash", Err("err".into())).unwrap();
+        reg.record_model_turn_result("google-direct", "gemini-3.5-flash-lite", Err("err".into())).unwrap();
         let gemini = reg.get("google-direct").expect("google-direct");
         assert_eq!(gemini.model_for_tier(ModelTier::Reasoning), None);
         assert_eq!(gemini.model_for_tier(ModelTier::Fast), None);
@@ -1652,16 +1654,16 @@ mod tests {
             vec![(ModelTier::Reasoning, "gpt-4.1".to_string()), (ModelTier::Fast, "gpt-4.1-mini".to_string())]
         );
 
-        // When top tier fails on google-direct, downgrade chain yields Balanced -> gemini-2.5-flash.
+        // When top tier fails on google-direct, downgrade chain yields Balanced -> gemini-3.5-flash-lite.
         reg.record_model_turn_result("google-direct", "gemini-2.5-pro", Err("quota".into())).unwrap();
         let gemini = reg.get("google-direct").expect("google-direct");
         assert_eq!(
             gemini.tier_fallback_models(ModelTier::Reasoning),
-            vec![(ModelTier::Balanced, "gemini-2.5-flash".to_string())]
+            vec![(ModelTier::Balanced, "gemini-3.5-flash-lite".to_string())]
         );
 
         // All models failed yields empty fallback list.
-        reg.record_model_turn_result("google-direct", "gemini-2.5-flash", Err("quota".into())).unwrap();
+        reg.record_model_turn_result("google-direct", "gemini-3.5-flash-lite", Err("quota".into())).unwrap();
         let gemini = reg.get("google-direct").expect("google-direct");
         assert!(gemini.tier_fallback_models(ModelTier::Reasoning).is_empty());
     }

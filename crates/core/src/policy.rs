@@ -429,6 +429,7 @@ pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
     }
     if let Some(allowed) = ctx.skill_tools
         && !tool.starts_with("mcp__pao__skill_")
+        && tool != "mcp__pao__generate_image"
         && !tool_matches(allowed, tool)
     {
         return Decision::Deny(format!("{tool} is outside the active skill's allowed_tools"));

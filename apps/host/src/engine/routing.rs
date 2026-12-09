@@ -334,6 +334,7 @@ pub(super) fn sanitize_routing_preferences(mut prefs: RoutingPreferencesWire) ->
         .map(|s| s.trim().to_string())
         .filter(|s| pao_core::is_valid_slug(s, 64) && seen.insert(s.clone()))
         .collect();
+    prefs.auto_compact_threshold_chars = compaction::clamp_compaction_threshold(prefs.auto_compact_threshold_chars);
     prefs
 }
 

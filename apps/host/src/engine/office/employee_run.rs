@@ -9,21 +9,41 @@ impl Engine {
             let raw = path.to_string_lossy();
             path.is_file() || pao_agents::probe::binary_exists_in_path(&raw)
         };
-        if has_bin(&self.cfg.agy_bin) {
+        let is_full_enabled = |id: &str| {
+            self.providers
+                .get(id)
+                .is_some_and(|p| p.enabled && matches!(p.rollout_stage, pao_agents::RolloutStage::Full))
+        };
+        let claude_ready = || has_bin(&self.cfg.claude_bin) && is_full_enabled("claude-cli");
+        let agy_ready = || has_bin(&self.cfg.agy_bin) && is_full_enabled("agy-cli");
+        let codex_ready = || has_bin(&self.cfg.codex_bin) && is_full_enabled("codex-cli");
+
+        // Honor the user's configured priority platform first when its CLI is gate-ready (`Full`),
+        // then fall back safely across gate-ready CLIs (`claude` -> `agy` -> `codex`).
+        if let Some(pref) = self.routing_preferences.cross_platform_priority.first().map(String::as_str) {
+            match pref {
+                "claude-cli" if claude_ready() => return AgentKind::Claude,
+                "agy-cli" if agy_ready() => return AgentKind::Agy,
+                "codex-cli" if codex_ready() => return AgentKind::Codex,
+                _ => {}
+            }
+        }
+        if claude_ready() {
+            return AgentKind::Claude;
+        }
+        if agy_ready() {
             return AgentKind::Agy;
+        }
+        if codex_ready() {
+            return AgentKind::Codex;
         }
         if has_bin(&self.cfg.claude_bin) {
             return AgentKind::Claude;
         }
-        if has_bin(&self.cfg.codex_bin)
-            && self
-                .providers
-                .get("codex-cli")
-                .is_some_and(|p| p.enabled && matches!(p.rollout_stage, pao_agents::RolloutStage::Full))
-        {
-            return AgentKind::Codex;
+        if has_bin(&self.cfg.agy_bin) {
+            return AgentKind::Agy;
         }
-        AgentKind::Agy
+        AgentKind::Claude
     }
 
     pub(in crate::engine) fn trigger_employee_subtask_run(
@@ -40,14 +60,22 @@ impl Engine {
         }
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
 
-        // Reuse the user's current chat session when provided and eligible, so the user keeps
-        // their exact conversation, agent, and selected model without spawning a separate session.
+        // Reuse the user's current chat session when provided and eligible (no live/active task),
+        // so the user keeps their exact conversation, agent, and selected model without spawning
+        // a separate session. Note: `current_task` holds the last task even after completion/cancel,
+        // so we must check `live_task(sid).is_none()` rather than `current_task.is_none()`.
         let reuse_sid = target_session_id.filter(|&sid| {
-            self.sessions.get(&sid).is_some_and(|s| !s.closed && s.current_task.is_none())
+            self.sessions.get(&sid).is_some_and(|s| !s.closed)
+                && self.live_task(sid).is_none()
                 && self.has_access(&scope, sid)
         });
         let emp_sid = if let Some(sid) = reuse_sid {
             self.employee_runs.remove(&sid);
+            if let Some(s) = self.sessions.get_mut(&sid)
+                && s.agent_handle.is_none()
+            {
+                s.pending_handoff = true;
+            }
             sid
         } else {
             let inherited = target_session_id
@@ -112,12 +140,24 @@ impl Engine {
             subtask_ids.push(sub.id);
         }
 
+        let employee_manual = {
+            let trimmed = schedule.prompt.trim();
+            if trimmed.is_empty()
+                || (schedule.subtasks.len() == 1 && schedule.subtasks[0].prompt.trim() == trimmed)
+            {
+                String::new()
+            } else {
+                trimmed.to_string()
+            }
+        };
         self.employee_runs.insert(
             emp_sid,
             EmployeeRun {
                 schedule_id: schedule.id.clone(),
                 employee_name: schedule.name.clone(),
+                employee_manual,
                 room_id: schedule.room_id.clone(),
+                active_room_id: schedule.room_id.clone(),
                 office_task_id: office_task.id.clone(),
                 subtask_ids,
                 steps: schedule.subtasks.clone(),
@@ -156,28 +196,84 @@ impl Engine {
 
     pub(in crate::engine) fn start_employee_step_turn(&mut self, session_id: SessionId, step_idx: usize) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
-        let Some((emp_name, room_id, step, total, prev_context)) =
+        let Some((base_schedule_id, emp_name, emp_manual, room_id, step, total, prev_context)) =
             self.employee_runs.get(&session_id).and_then(|run| {
                 let step = run.steps.get(step_idx)?.clone();
                 let prev_task = self.sessions.get(&session_id).and_then(|s| s.current_task);
                 let prev = prev_task.and_then(|t| self.last_message.get(&t).cloned());
-                Some((run.employee_name.clone(), run.room_id.clone(), step, run.steps.len(), prev))
+                Some((
+                    run.schedule_id.clone(),
+                    run.employee_name.clone(),
+                    run.employee_manual.clone(),
+                    run.room_id.clone(),
+                    step,
+                    run.steps.len(),
+                    prev,
+                ))
             })
         else {
             return Err(err(ErrorCode::NotFound, "employee run or step not found"));
         };
 
         self.validate_session_ready_for_task(session_id)?;
-        let room_name = self.store.get_office_room(&room_id).ok().flatten().map(|r| r.name).unwrap_or_default();
-        let body = enrich_prompt_with_team_guideline(&room_name, &step.prompt);
+
+        // Cross-employee / cross-team handoff: when a step specifies `assignee_employee_id`,
+        // load that employee's manual & team guideline and update `active_room_id` for tool guards.
+        let delegated = step
+            .assignee_employee_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != base_schedule_id)
+            .and_then(|target_id| self.store.get_office_schedule(target_id).ok().flatten());
+        let (active_name, active_manual, active_room_id, handoff_banner) = if let Some(assignee) = delegated {
+            let target_room_name = self
+                .store
+                .get_office_room(&assignee.room_id)
+                .ok()
+                .flatten()
+                .map(|r| r.name)
+                .unwrap_or_else(|| assignee.room_id.clone());
+            let banner = format!("{emp_name} -> {} ({target_room_name})", assignee.name);
+            self.set_office_room_bubble(
+                &assignee.room_id,
+                OfficeRoomStatus::Working,
+                format!("{}: {} ({}/{total})", assignee.name, step.title, step_idx + 1),
+            );
+            let _ = self.store.append_office_feed(
+                &assignee.room_id,
+                "",
+                &assignee.name,
+                &format!("바통 터치 수신: {banner} · {}", step.title),
+                "info",
+            );
+            let _ = self.emit_office_state();
+            (assignee.name, assignee.prompt.trim().to_string(), assignee.room_id, Some(banner))
+        } else {
+            (emp_name.clone(), emp_manual, room_id, None)
+        };
+
+        if let Some(run) = self.employee_runs.get_mut(&session_id) {
+            run.active_room_id = active_room_id.clone();
+        }
+
+        let room_name =
+            self.store.get_office_room(&active_room_id).ok().flatten().map(|r| r.name).unwrap_or_default();
+        let step_with_manual = if active_manual.is_empty() {
+            step.prompt.clone()
+        } else {
+            format!("[직원 업무 매뉴얼 ({active_name})]\n{active_manual}\n\n[이번 단계 지침]\n{}", step.prompt)
+        };
+        let body = enrich_prompt_with_team_guideline(&self.cfg.data_dir, &room_name, &step_with_manual);
+        let header_title = match &handoff_banner {
+            Some(b) => format!("{b} — {}/{total}: {}", step_idx + 1, step.title),
+            None => format!("{active_name} — {}/{total}: {}", step_idx + 1, step.title),
+        };
         let mut wire_prompt = format!(
-            "[AI 직원 순차 업무: {emp_name} — {}/{total}: {}]\n{body}\n\n\
+            "[AI 직원 순차 업무: {header_title}]\n{body}\n\n\
              [실행 규칙]\n\
              - 이번 단계({}/{total})만 완료하고 결과를 간결히 보고하세요.\n\
              - 진행을 위해 소유자의 답변·선택·결정이 꼭 필요하면 임의로 추측하지 말고 질문과 선택지를 작성한 뒤 응답 마지막 줄에 `[PAO_NEED_USER_INPUT]` 표식을 남기세요.\n\
              - 최종 외부 발행(mcp__pao__blog_publish)은 절대 자동 실행하지 마세요.",
-            step_idx + 1,
-            step.title,
             step_idx + 1,
         );
         if let Some(check) = step.verification_check.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -193,7 +289,10 @@ impl Engine {
         }
 
         let task_id = Uuid::now_v7();
-        let display_text = format!("[{emp_name} {}/{total}] {}", step_idx + 1, step.title);
+        let display_text = match &handoff_banner {
+            Some(b) => format!("[{b} {}/{total}] {}", step_idx + 1, step.title),
+            None => format!("[{active_name} {}/{total}] {}", step_idx + 1, step.title),
+        };
         self.emit(session_id, Some(task_id), EventBody::TaskCreated { text: display_text }).map_err(db)?;
         self.dispatch_existing_task_turn(session_id, task_id, wire_prompt, None, false)
     }
@@ -255,7 +354,9 @@ impl Engine {
         }
         if !ok {
             let reason = error.unwrap_or("단계 실행 실패").to_string();
-            return self.cleanup_employee_run_on_session(session_id, &reason);
+            // Keep the employee paused at the failed step so switching provider/model
+            // lets the user resume right from this step instead of restarting from 1/N.
+            return self.pause_employee_run_on_session(session_id, &format!("단계 실패로 일시 중지됨: {reason}"));
         }
 
         let last_msg = self.last_message.get(&task_id).cloned().unwrap_or_default();
@@ -510,7 +611,9 @@ impl Engine {
 pub(in crate::engine) struct EmployeeRun {
     pub(in crate::engine) schedule_id: String,
     pub(in crate::engine) employee_name: String,
+    pub(in crate::engine) employee_manual: String,
     pub(in crate::engine) room_id: String,
+    pub(in crate::engine) active_room_id: String,
     pub(in crate::engine) office_task_id: String,
     pub(in crate::engine) subtask_ids: Vec<String>,
     pub(in crate::engine) steps: Vec<EmployeeSubtaskWire>,

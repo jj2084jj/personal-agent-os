@@ -20,6 +20,14 @@ impl Server {
         if !ALLOWED_ACTIONS.contains(&action.as_str()) {
             return Err(format!("unsupported git action: {action}"));
         }
+        if pao_core::is_protected_self_repo_path(&self.cfg.workspace)
+            && !matches!(action.as_str(), "status" | "diff" | "log" | "branch")
+        {
+            return Err(
+                "self-repo guard: personal-agent-os 프로젝트에서는 읽기 전용 git 명령(status/diff/log/branch)만 허용됩니다"
+                    .into(),
+            );
+        }
         let extra_args: Vec<String> = args
             .get("args")
             .and_then(Value::as_array)
@@ -70,6 +78,9 @@ impl Server {
     }
 
     pub(super) async fn call_pkg_install(&self, args: &Value) -> Result<String, String> {
+        if pao_core::is_protected_self_repo_path(&self.cfg.workspace) {
+            return Err("self-repo guard: personal-agent-os 프로젝트에서는 패키지 설치가 차단됩니다".into());
+        }
         let manager = args
             .get("manager")
             .and_then(Value::as_str)
