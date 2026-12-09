@@ -3,6 +3,7 @@
 //! Visual styling binds exclusively to `DesignTokens` (`tokens.rs` ↔ root `DESIGN.md` Coinbase).
 
 pub mod avatars;
+mod chat_format;
 pub mod icons;
 pub mod input;
 pub mod markdown;
@@ -184,7 +185,6 @@ pub(crate) struct SubtaskDraftRow {
     pub id: String,
     pub title: Entity<TextInput>,
     pub prompt: Entity<TextInput>,
-    pub prompt_scroll: ScrollHandle,
     pub assignee_employee_id: Option<String>,
     pub depends_on: Vec<String>,
     pub input_contract: Option<String>,
@@ -216,7 +216,6 @@ pub(crate) fn new_subtask_row(
         id,
         title,
         prompt,
-        prompt_scroll: ScrollHandle::new(),
         assignee_employee_id: wire.and_then(|w| w.assignee_employee_id.clone()),
         depends_on: wire.map(|w| w.depends_on.clone()).unwrap_or_default(),
         input_contract: wire.and_then(|w| w.input_contract.clone()),
@@ -243,6 +242,7 @@ pub(crate) fn collect_subtask_wires(rows: &[SubtaskDraftRow], cx: &App) -> Vec<E
                 depends_on: row.depends_on.clone(),
                 input_contract: row.input_contract.clone(),
                 output_contract: row.output_contract.clone(),
+                verification_check: None,
             })
         })
         .collect()
@@ -289,14 +289,13 @@ pub struct ChatApp {
     renaming_session: Option<SessionId>,
     fav_label_input: Entity<TextInput>,
     fav_body_input: Entity<TextInput>,
+    api_key_inputs: HashMap<&'static str, Entity<TextInput>>,
     favorite_error: Option<String>,
     draft_agent: AgentKind,
     draft_profile_id: Option<String>,
     draft_model: Option<String>,
     scroll: ScrollHandle,
     composer_scroll: ScrollHandle,
-    fav_body_scroll: ScrollHandle,
-    hire_manual_scroll: ScrollHandle,
     theme: DesignTokens,
     /// Phone layout: model picker collapses into a compact header pill until tapped.
     show_model_picker: bool,
@@ -308,14 +307,13 @@ pub struct ChatApp {
     open_select: Option<&'static str>,
     /// Small tools button popover for saved prompt/skill favorites above the composer.
     show_favorites_tray: bool,
+    selected_employee_target: Option<(String, String)>,
     /// Whether incoming streaming events should auto-scroll to the bottom (`UX-05`).
     auto_follow_bottom: bool,
     /// Throttle guard for reverse history pagination (`UX-05`).
     last_loaded_total: Option<(SessionId, usize)>,
     /// Approval cards whose technical details drawer is currently expanded.
     expanded_approvals: HashSet<ApprovalId>,
-    /// Tool execution rows whose full stdout/stderr is currently expanded (`UX-09`).
-    expanded_tools: HashSet<String>,
     /// Chat user prompt indices whose full multiline text is currently expanded (`UX-09`).
     expanded_chat_prompts: HashSet<usize>,
     view: View,
@@ -323,6 +321,8 @@ pub struct ChatApp {
     admin_tab: AdminTab,
     /// Images shown inline or in the viewer, by the path they were requested with.
     images: HashMap<PathBuf, (Arc<Image>, Option<f32>)>,
+    /// FIFO/LRU eviction order for `images` so RAM usage stays bounded.
+    image_order: std::collections::VecDeque<PathBuf>,
     /// Decoded live browser frame `(frame_seq, image, aspect)`; memory only (`UX-10@1`).
     live_frame: Option<(u64, Arc<gpui::RenderImage>, Option<f32>)>,
     image_requests: HashMap<uuid::Uuid, PathBuf>,
@@ -346,9 +346,14 @@ pub struct ChatApp {
     skill_path_input: Entity<TextInput>,
     /// Last user prompt dispatched in the active session for quick retry (`UX-A06`).
     last_sent_prompt: Option<String>,
-    /// Non-blocking feedback toast banner (e.g. "복사됨", "즐겨찾기에 저장됨").
+    /// Non-blocking top slide-down feedback toast (auto-dismisses after 5s).
     toast: Option<String>,
     toast_seq: u64,
+    toast_dismissing: bool,
+    /// In-app alert banner IDs that already have a 5s auto-dismiss timer scheduled.
+    alert_auto_dismiss_scheduled: HashSet<String>,
+    /// In-app alert banner IDs currently playing their upward slide-out exit.
+    dismissing_alerts: HashSet<String>,
     /// Monotonic generation for attached transport event loops so re-pairing ignores stale disconnects.
     connection_gen: u64,
     /// Local editor/form inputs for `AI 사무실` (`crates/ui/src/office.rs`).
@@ -784,9 +789,130 @@ fn format_route_badge_label(route: &RouteAttributionWire) -> String {
     parts.join(" · ")
 }
 
+/// Returns true when a running office employee should appear in the active chat composer bar.
+fn should_show_running_employee_in_session(emp: &OfficeScheduleWire, selected_sid: Option<SessionId>) -> bool {
+    emp.is_running && selected_sid.is_some() && emp.active_session_id == selected_sid
+}
+
+/// Formats the status text displayed on the in-session employee progress bar.
+fn running_employee_bar_label(emp_name: &str, step_label: &str, is_paused: bool, needs_input: bool) -> String {
+    if is_paused {
+        format!("{emp_name} 일시 중지 (대화 입력 시 재개) · {step_label}")
+    } else if needs_input {
+        format!("{emp_name} (확인 필요) · {step_label}")
+    } else {
+        format!("{emp_name} 작업 중 · {step_label}")
+    }
+}
+
+fn default_profile_id_for_agent(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Claude | AgentKind::Mock => "claude-cli",
+        AgentKind::Agy => "agy-cli",
+        AgentKind::Codex => "codex-cli",
+    }
+}
+
+/// Formats the display label for a provider profile (preferring `profile_id` over coarse
+/// `AgentKind` so Direct APIs like `google-direct` / `raon-direct` display accurately).
+fn profile_display_label(profile_id: Option<&str>, agent: AgentKind) -> &'static str {
+    match profile_id.map(str::trim) {
+        Some("anthropic-direct") => "Claude API",
+        Some("google-direct") => "Google Gemini API",
+        Some("raon-direct") => "Krafton Raon API",
+        Some("openai-direct") => "OpenAI API",
+        Some("claude-cli") => "Claude Code",
+        Some("agy-cli") => "Antigravity (agy)",
+        Some("codex-cli") => "Codex CLI",
+        Some("gemini-cli") => "Gemini CLI",
+        Some("local-api") => "Local API",
+        _ => agent_display_label(agent),
+    }
+}
+
+/// Short provider tag for compact sidebar/home session badges (e.g. `[Raon]`, `[Gemini API]`).
+fn profile_short_label(profile_id: Option<&str>, agent: AgentKind) -> &'static str {
+    match profile_id.map(str::trim) {
+        Some("anthropic-direct") => "Claude API",
+        Some("google-direct") => "Gemini API",
+        Some("raon-direct") => "Raon",
+        Some("openai-direct") => "OpenAI",
+        Some("claude-cli") => "Claude",
+        Some("agy-cli") => "agy",
+        Some("codex-cli") => "Codex",
+        Some("gemini-cli") => "Gemini",
+        Some("local-api") => "Local",
+        _ => agent_short_label(agent),
+    }
+}
+
+/// Formats the display label for the active session's provider profile.
+fn session_provider_display_label(summary: &SessionSummaryVm) -> &'static str {
+    profile_display_label(summary.profile_id.as_deref(), summary.agent)
+}
+
+/// Resolves `(agent, profile_id)` for a new unsaved chat draft.
+/// When host providers are loaded and at least one is connected & gate-ready, never falls back
+/// to a disconnected CLI (`claude-cli` / `codex-cli`); selects the first connected provider.
+fn resolve_draft_provider(
+    draft_agent: AgentKind,
+    draft_profile_id: Option<&str>,
+    loaded_providers: Option<&[ProviderStatusWire]>,
+) -> (AgentKind, Option<String>) {
+    if let Some(all) = loaded_providers {
+        let connected = selectable_providers(all);
+        if !connected.is_empty() {
+            if let Some(pid) = draft_profile_id.map(str::trim).filter(|s| !s.is_empty())
+                && let Some(p) = connected.iter().copied().find(|p| p.id == pid)
+            {
+                return (provider_agent_kind(p), Some(p.id.clone()));
+            }
+            let default_pid = default_profile_id_for_agent(draft_agent);
+            if let Some(p) = connected.iter().copied().find(|p| p.id == default_pid) {
+                return (provider_agent_kind(p), Some(p.id.clone()));
+            }
+            let first = connected[0];
+            return (provider_agent_kind(first), Some(first.id.clone()));
+        }
+    }
+    (draft_agent, draft_profile_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+/// Resolves `(agent, profile_id)` for the composer chip and model selector.
+/// Existing sessions never inherit local `draft_profile_id`, keeping top header, bottom chip,
+/// desktop, and mobile strictly synchronized.
+fn resolve_composer_provider(
+    active_session: Option<(AgentKind, Option<&str>)>,
+    draft_agent: AgentKind,
+    draft_profile_id: Option<&str>,
+    loaded_providers: Option<&[ProviderStatusWire]>,
+) -> (AgentKind, String) {
+    if let Some((agent, session_profile_id)) = active_session {
+        let pid = session_profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| default_profile_id_for_agent(agent).to_string());
+        return (agent, pid);
+    }
+    let (agent, pid) = resolve_draft_provider(draft_agent, draft_profile_id, loaded_providers);
+    let resolved_pid = pid.unwrap_or_else(|| default_profile_id_for_agent(agent).to_string());
+    (agent, resolved_pid)
+}
+
 /// Formats the compact in-flight model + activity indicator rendered under streaming/thinking.
 fn format_active_work_status(session: &ActiveSessionVm) -> (String, String) {
-    let model_text = if let Some(route) = &session.active_route {
+    let route_matches_session = session.active_route.as_ref().is_some_and(|route| {
+        session
+            .summary
+            .profile_id
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .is_none_or(|p| p == route.profile_id)
+    });
+    let model_text = if route_matches_session
+        && let Some(route) = &session.active_route
+    {
         let model = if route.model.is_empty() { "기본" } else { route.model.as_str() };
         format!("{} · {} ({} · {})", route.profile_id, model, route.role_label, route.tier)
     } else {
@@ -799,13 +925,9 @@ fn format_active_work_status(session: &ActiveSessionVm) -> (String, String) {
         let model_label = model_display_label(session.summary.model.as_deref());
         format!("{platform} · {model_label}")
     };
-    let activity_text = session
-        .active_activity
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or("작업 처리 중")
-        .to_string();
+    let activity_text = chat_format::friendly_activity_label(
+        session.active_activity.as_deref().unwrap_or(""),
+    );
     (model_text, activity_text)
 }
 
@@ -1042,7 +1164,7 @@ impl ChatApp {
             self.aside_open,
             self.open_select.is_some(),
             self.show_favorites_tray,
-            self.show_hire_modal,
+            self.show_hire_modal || self.office_ui.show_schedule_editor,
             self.renaming_session.is_some(),
             self.account_form.is_some(),
             self.facade.has_transport(),
@@ -1080,6 +1202,15 @@ impl ChatApp {
         let hire_name_input = cx.new(|cx| TextInput::new(cx, "직원 이름 (예: 블로그 초안 작가)", "").single_line());
         let hire_manual_input = cx.new(|cx| TextInput::new(cx, "직원 업무 매뉴얼(지침·선호 톤·주의사항)", ""));
         let hire_cron_input = cx.new(|cx| TextInput::new(cx, "Cron 표현식 (예: 0 9 * * *)", "0 9 * * *").single_line());
+        let mut api_key_inputs: HashMap<&'static str, Entity<TextInput>> = HashMap::new();
+        for (profile_id, placeholder) in [
+            ("anthropic-direct", "sk-ant-... (클로드 API 키 입력)"),
+            ("google-direct", "AIza... (제미나이 API 키 입력)"),
+            ("raon-direct", "raon-... (Raon API 키 입력)"),
+            ("openai-direct", "sk-... (코덱스/OpenAI API 키 입력)"),
+        ] {
+            api_key_inputs.insert(profile_id, cx.new(|cx| TextInput::new(cx, placeholder, "").single_line().masked()));
+        }
         let office_ui = office::OfficeUiState::new(window, cx);
 
         cx.subscribe_in(&composer, window, |this, _, _: &Submitted, window, cx| this.send_message(window, cx)).detach();
@@ -1114,18 +1245,29 @@ impl ChatApp {
             }
         })
         .detach();
-        cx.observe(&session_search_input, |this, input, cx| {
+        let mut prev_search_query = String::new();
+        cx.observe(&session_search_input, move |this, input, cx| {
             let query = input.read(cx).text().to_string();
+            if query == prev_search_query {
+                return;
+            }
+            prev_search_query = query.clone();
             let mode_filter = this.facade.session_mode_filter();
             let busy_only = this.facade.session_busy_only();
             let _ = this.facade.dispatch(AppIntent::SetSessionFilter { query, mode_filter, busy_only });
             cx.notify();
         })
         .detach();
-        // Keep the caret in view while the input grows past its max height.
-        cx.observe(&composer, |this, _, _| this.composer_scroll.scroll_to_bottom()).detach();
-        cx.observe(&fav_body_input, |this, _, _| this.fav_body_scroll.scroll_to_bottom()).detach();
-        cx.observe(&hire_manual_input, |this, _, _| this.hire_manual_scroll.scroll_to_bottom()).detach();
+        // Keep the composer caret in view only when text length changes (not on 530ms caret blink).
+        let mut prev_composer_len = 0usize;
+        cx.observe(&composer, move |this, input, cx| {
+            let len = input.read(cx).text().len();
+            if len != prev_composer_len {
+                prev_composer_len = len;
+                this.composer_scroll.scroll_to_bottom();
+            }
+        })
+        .detach();
         cx.observe_window_appearance(window, |this, window, cx| {
             let mode = this.facade.user_preferences().appearance;
             this.theme = DesignTokens::resolve(mode, window.appearance());
@@ -1147,29 +1289,29 @@ impl ChatApp {
             renaming_session: None,
             fav_label_input,
             fav_body_input,
+            api_key_inputs,
             favorite_error: None,
             draft_agent: initial_agent,
             draft_profile_id: None,
             draft_model: None,
             scroll: ScrollHandle::new(),
             composer_scroll: ScrollHandle::new(),
-            fav_body_scroll: ScrollHandle::new(),
-            hire_manual_scroll: ScrollHandle::new(),
             theme: DesignTokens::for_window_appearance(window.appearance()),
             show_model_picker: false,
             aside_open: !initial_compact,
             was_compact: initial_compact,
             open_select: None,
             show_favorites_tray: false,
+            selected_employee_target: None,
             auto_follow_bottom: true,
             last_loaded_total: None,
             expanded_approvals: HashSet::new(),
-            expanded_tools: HashSet::new(),
             expanded_chat_prompts: HashSet::new(),
             view: View::Chat,
             previous_view: View::Chat,
             admin_tab: AdminTab::Devices,
             images: HashMap::new(),
+            image_order: std::collections::VecDeque::new(),
             live_frame: None,
             image_requests: HashMap::new(),
             requested: HashSet::new(),
@@ -1186,6 +1328,9 @@ impl ChatApp {
             last_sent_prompt: None,
             toast: None,
             toast_seq: 0,
+            toast_dismissing: false,
+            alert_auto_dismiss_scheduled: HashSet::new(),
+            dismissing_alerts: HashSet::new(),
             connection_gen: 0,
             office_ui,
             show_hire_modal: false,
@@ -1285,8 +1430,18 @@ impl ChatApp {
                     {
                         use base64::Engine as _;
                         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            const MAX_CACHED_IMAGES: usize = 32;
                             let ratio = aspect_ratio(&bytes);
+                            if !self.images.contains_key(&path) {
+                                self.image_order.push_back(path.clone());
+                            }
                             self.images.insert(path, (Arc::new(Image::from_bytes(format, bytes)), ratio));
+                            while self.image_order.len() > MAX_CACHED_IMAGES {
+                                if let Some(oldest) = self.image_order.pop_front() {
+                                    self.images.remove(&oldest);
+                                    self.requested.remove(&oldest);
+                                }
+                            }
                         }
                     }
                     return cx.notify(); // inline image fetches don't touch the admin state
@@ -1303,6 +1458,7 @@ impl ChatApp {
         if let ClientEvent::Host(HostMsg::Event(Event { body: EventBody::ArtifactDeleted { requested, .. }, .. })) = &ev
         {
             self.images.remove(requested);
+            self.image_order.retain(|p| p != requested);
             self.requested.remove(requested);
             if self.artifact.as_ref() == Some(requested) {
                 self.artifact = None;
@@ -1310,6 +1466,7 @@ impl ChatApp {
             }
         }
         self.facade.on_event(&ev);
+        self.schedule_alert_banner_auto_dismiss(cx);
         for os_note in self.facade.take_pending_os_notifications() {
             native_notifications::send_local_notification(&os_note.title, &os_note.body);
         }
@@ -1401,21 +1558,78 @@ impl ChatApp {
 
     fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
         let text = msg.into();
-        let duration_ms = motion::toast_duration_ms(&text);
+        let total_ms = motion::toast_duration_ms(&text);
+        let hold_ms = total_ms.saturating_sub(motion::TOP_NOTIFICATION_EXIT_MS);
         self.toast = Some(text);
+        self.toast_dismissing = false;
         self.toast_seq = self.toast_seq.wrapping_add(1);
         let seq = self.toast_seq;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(duration_ms)).await;
+            cx.background_executor().timer(std::time::Duration::from_millis(hold_ms)).await;
+            let still_active = this
+                .update(cx, |app, cx| {
+                    if app.toast_seq == seq && app.toast.is_some() {
+                        app.toast_dismissing = true;
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !still_active {
+                return;
+            }
+            cx.background_executor().timer(std::time::Duration::from_millis(motion::TOP_NOTIFICATION_EXIT_MS)).await;
             let _ = this.update(cx, |app, cx| {
                 if app.toast_seq == seq {
                     app.toast = None;
+                    app.toast_dismissing = false;
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    fn schedule_alert_banner_auto_dismiss(&mut self, cx: &mut Context<Self>) {
+        let active_ids: Vec<String> = self.facade.snapshot().alert_banners.into_iter().map(|a| a.id).collect();
+        self.alert_auto_dismiss_scheduled.retain(|id| active_ids.contains(id));
+        self.dismissing_alerts.retain(|id| active_ids.contains(id));
+        let hold_ms = motion::TOP_NOTIFICATION_DURATION_MS.saturating_sub(motion::TOP_NOTIFICATION_EXIT_MS);
+        for alert_id in active_ids {
+            if !self.alert_auto_dismiss_scheduled.insert(alert_id.clone()) {
+                continue;
+            }
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(hold_ms)).await;
+                let still_present = this
+                    .update(cx, |app, cx| {
+                        if app.alert_auto_dismiss_scheduled.contains(&alert_id) {
+                            app.dismissing_alerts.insert(alert_id.clone());
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !still_present {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(motion::TOP_NOTIFICATION_EXIT_MS))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.dismissing_alerts.remove(&alert_id);
+                    app.alert_auto_dismiss_scheduled.remove(&alert_id);
+                    let _ = app.facade.dispatch(AppIntent::DismissAlertBanner { id: alert_id.clone() });
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     fn open_home(&mut self, cx: &mut Context<Self>) {
@@ -1515,15 +1729,20 @@ impl ChatApp {
 
     fn resolve_draft_session_config(&self, cx: &Context<Self>) -> (AgentKind, Option<String>, Option<String>, PathBuf) {
         let workspace = PathBuf::from(self.workspace.read(cx).text().trim());
+        let loaded_providers = self.facade.admin_panel().providers.as_deref();
+        let (agent, profile_id) =
+            resolve_draft_provider(self.draft_agent, self.draft_profile_id.as_deref(), loaded_providers);
+        let provider_wire = loaded_providers
+            .and_then(|list| profile_id.as_deref().and_then(|pid| list.iter().find(|p| p.id == pid)));
         let raw_model = self.draft_model.clone().or_else(|| self.facade.user_preferences().default_model.clone());
-        let model = sanitized_model_for_chat(raw_model.as_deref(), None, self.draft_agent).map(str::to_string);
-        (self.draft_agent, self.draft_profile_id.clone(), model, workspace)
+        let model = sanitized_model_for_chat(raw_model.as_deref(), provider_wire, agent).map(str::to_string);
+        (agent, profile_id, model, workspace)
     }
 
     fn create_session_with_mode(&mut self, mode: SessionMode, cx: &mut Context<Self>) {
         self.facade.set_last_error(None);
-        let (agent, _profile_id, model, workspace) = self.resolve_draft_session_config(cx);
-        let _ = self.facade.create_session_with_mode(agent, model, workspace, mode);
+        let (agent, profile_id, model, workspace) = self.resolve_draft_session_config(cx);
+        let _ = self.facade.create_session_with_profile(agent, profile_id, model, workspace, mode);
         self.view = View::Chat;
         let _ = self.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
         if self.was_compact {
@@ -1571,6 +1790,12 @@ impl ChatApp {
             self.hire_error = None;
             self.hire_draft_applied = false;
             let _ = self.facade.dispatch(AppIntent::ClearEmployeeDraft);
+            return cx.notify();
+        }
+        if self.office_ui.show_schedule_editor {
+            self.office_ui.show_schedule_editor = false;
+            self.office_ui.editing_schedule_id = None;
+            self.office_ui.schedule_form_error = None;
             return cx.notify();
         }
         if self.pending_confirm.take().is_some() {
@@ -1730,6 +1955,24 @@ impl ChatApp {
                 )
             })
             .children(rows.iter().enumerate().map(|(idx, row)| {
+                let office = self.facade.office();
+                let room_names: HashMap<&str, &str> =
+                    office.rooms.iter().map(|r| (r.id.as_str(), r.name.as_str())).collect();
+                let assignee_options: Vec<(String, String)> = office
+                    .schedules
+                    .iter()
+                    .map(|emp| {
+                        let room_label = room_names.get(emp.room_id.as_str()).copied().unwrap_or(&emp.room_id);
+                        (emp.id.clone(), format!("[{room_label}] {}", emp.name))
+                    })
+                    .collect();
+                let assigned_display = row.assignee_employee_id.as_deref().map(|eid| {
+                    assignee_options
+                        .iter()
+                        .find(|(id, _)| id == eid)
+                        .map(|(_, label)| label.clone())
+                        .unwrap_or_else(|| eid.to_string())
+                });
                 div()
                     .id(SharedString::from(format!("{id_prefix}-row-{idx}")))
                     .w_full()
@@ -1764,7 +2007,7 @@ impl ChatApp {
                                             .text_color(t.text_accent)
                                             .child(format!("{}단계", idx + 1)),
                                     )
-                                    .when_some(row.assignee_employee_id.clone(), |d, emp_id| {
+                                    .when_some(assigned_display, |d, emp_label| {
                                         d.child(
                                             div()
                                                 .px_1p5()
@@ -1772,8 +2015,8 @@ impl ChatApp {
                                                 .rounded(px(RADIUS_PILL))
                                                 .bg(t.surface_canvas)
                                                 .text_xs()
-                                                .text_color(t.text_muted)
-                                                .child(format!("담당: {emp_id}")),
+                                                .text_color(t.text_accent)
+                                                .child(format!("바통 터치: {emp_label}")),
                                         )
                                     }),
                             )
@@ -1827,12 +2070,60 @@ impl ChatApp {
                                     )),
                             ),
                     )
+                    .when(!assignee_options.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.text_muted)
+                                        .child("이 단계 담당 직원 (선택 시 해당 직원 매뉴얼·팀 가이드로 바통 터치)"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child(self.chip(
+                                            compact,
+                                            format!("{id_prefix}-assignee-{idx}-self"),
+                                            "본인 (기본)",
+                                            row.assignee_employee_id.is_none(),
+                                            cx,
+                                            move |this, _, cx| {
+                                                if let Some(r) = this.subtask_rows_mut(target).get_mut(idx) {
+                                                    r.assignee_employee_id = None;
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .children(assignee_options.into_iter().map(|(emp_id, emp_label)| {
+                                            let active = row.assignee_employee_id.as_deref() == Some(emp_id.as_str());
+                                            let eid_click = emp_id.clone();
+                                            self.chip(
+                                                compact,
+                                                format!("{id_prefix}-assignee-{idx}-{emp_id}"),
+                                                &emp_label,
+                                                active,
+                                                cx,
+                                                move |this, _, cx| {
+                                                    if let Some(r) = this.subtask_rows_mut(target).get_mut(idx) {
+                                                        r.assignee_employee_id = Some(eid_click.clone());
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )
+                                        })),
+                                ),
+                        )
+                    })
                     .child(self.field(&row.title, window, cx))
                     .child(self.multiline_field(
                         SharedString::from(format!("{id_prefix}-prompt-{idx}")),
                         &row.prompt,
-                        &row.prompt_scroll,
-                        px(110.),
                         window,
                         cx,
                     ))
@@ -2228,8 +2519,6 @@ impl ChatApp {
                                 .child(self.multiline_field(
                                     "hire-manual-scroll",
                                     &self.hire_manual_input,
-                                    &self.hire_manual_scroll,
-                                    px(110.),
                                     window,
                                     cx,
                                 )),
@@ -2357,6 +2646,22 @@ impl ChatApp {
     }
 
     fn send_prompt_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some((schedule_id, emp_name)) = self.selected_employee_target.take() {
+            self.show_favorites_tray = false;
+            self.open_select = None;
+            let extra = (!text.trim().is_empty()).then(|| text.trim().to_string());
+            if let Err(err) = self.facade.dispatch(AppIntent::RunOfficeScheduleWithPrompt {
+                schedule_id,
+                extra_prompt: extra,
+                session_id: self.facade.selected_session(),
+            }) {
+                self.show_toast(localize_error_message(&err.to_string()), cx);
+            } else {
+                self.show_toast(format!("'{emp_name}' 직원이 작업을 시작했습니다"), cx);
+            }
+            cx.notify();
+            return;
+        }
         if text.trim().is_empty() {
             return;
         }
@@ -3137,17 +3442,21 @@ impl ChatApp {
         let sid = alert.session_id;
         let dismiss_id = alert.id.clone();
         let jump_dismiss_id = alert.id.clone();
-        div()
+        let is_dismissing = self.dismissing_alerts.contains(&alert.id);
+        let anim_id = SharedString::from(format!("in-app-alert-anim-{}", alert.id));
+        let card = div()
             .id(SharedString::from(format!("in-app-alert-{}", alert.id)))
-            .flex_none()
             .w_full()
+            .max_w(px(460.))
             .min_w_0()
             .overflow_hidden()
-            .when(compact, |d| d.px_3().py_2())
-            .when(!compact, |d| d.px_4().py_2())
-            .border_b_1()
+            .px_3p5()
+            .py_2()
+            .rounded(px(RADIUS_CARD_LG))
+            .border_1()
             .border_color(accent)
             .bg(t.surface_elevated)
+            .shadow_lg()
             .flex()
             .items_center()
             .justify_between()
@@ -3175,7 +3484,7 @@ impl ChatApp {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .truncate()
-                                    .text_sm()
+                                    .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(accent)
                                     .child(alert.title.clone()),
@@ -3206,6 +3515,8 @@ impl ChatApp {
                         move |this, _, cx| {
                             let _ = this.facade.dispatch(AppIntent::SelectSession(sid));
                             let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
+                            this.dismissing_alerts.remove(&jump_dismiss_id);
+                            this.alert_auto_dismiss_scheduled.remove(&jump_dismiss_id);
                             let _ = this.facade.dispatch(AppIntent::DismissAlertBanner { id: jump_dismiss_id.clone() });
                             this.view = View::Chat;
                             this.auto_follow_bottom = true;
@@ -3218,45 +3529,69 @@ impl ChatApp {
                         "닫기",
                         cx,
                         move |this, _, cx| {
+                            this.dismissing_alerts.remove(&dismiss_id);
+                            this.alert_auto_dismiss_scheduled.remove(&dismiss_id);
                             let _ = this.facade.dispatch(AppIntent::DismissAlertBanner { id: dismiss_id.clone() });
                             cx.notify();
                         },
                     )),
-            )
+            );
+        if is_dismissing {
+            card.with_animation(SharedString::from(format!("{anim_id}-out")), motion::toast_slide_up(), |el, d| {
+                let op = (1.0 - d).clamp(0.0, 1.0);
+                el.opacity(op).mt(px(-28.0 * d))
+            })
             .into_any_element()
+        } else {
+            card.with_spring(anim_id, motion::spring_toast(), |el, v| {
+                let op = v.clamp(0.0, 1.0);
+                el.opacity(op).mt(px(-28.0 * (1.0 - op)))
+            })
+            .into_any_element()
+        }
     }
 
-    fn toast_banner(&self, msg: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toast_banner(&self, msg: &str, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let seq = self.toast_seq;
-        div()
+        let card = div()
             .id(SharedString::from(format!("toast-banner-{seq}")))
             .flex()
             .items_center()
             .gap_2()
-            .max_w(px(320.))
-            .px_3()
+            .max_w(px(420.))
+            .px_3p5()
             .py_2()
             .rounded(px(RADIUS_PILL))
             .border_1()
             .border_color(t.border_strong)
             .bg(t.surface_elevated)
-            .shadow_md()
+            .shadow_lg()
             .text_xs()
             .text_color(t.text_primary)
             .cursor_pointer()
             .active(|s| s.opacity(0.78))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toast = None;
+                this.toast_dismissing = false;
                 cx.notify();
             }))
             .child(div().size_2().flex_none().rounded_full().bg(t.status_ok))
             .child(div().flex_1().min_w_0().child(msg.to_string()))
-            .child(div().flex_none().text_color(t.text_secondary).child("닫기"))
-            .with_spring(SharedString::from(format!("toast-spring-{seq}")), motion::spring_toast(), |el, v| {
-                let op = v.clamp(0.0, 1.0);
-                el.opacity(op).mb(px(-10.0 * (1.0 - op)))
+            .child(div().flex_none().text_color(t.text_secondary).child("닫기"));
+        if self.toast_dismissing {
+            card.with_animation(SharedString::from(format!("toast-exit-{seq}")), motion::toast_slide_up(), |el, d| {
+                let op = (1.0 - d).clamp(0.0, 1.0);
+                el.opacity(op).mt(px(-28.0 * d))
             })
+            .into_any_element()
+        } else {
+            card.with_spring(SharedString::from(format!("toast-spring-{seq}")), motion::spring_toast(), |el, v| {
+                let op = v.clamp(0.0, 1.0);
+                el.opacity(op).mt(px(-28.0 * (1.0 - op)))
+            })
+            .into_any_element()
+        }
     }
 
     fn read_only_owner_hint(&self) -> impl IntoElement {
@@ -3299,8 +3634,6 @@ impl ChatApp {
         &self,
         id: impl Into<SharedString>,
         input: &Entity<TextInput>,
-        scroll: &ScrollHandle,
-        max_h: gpui::Pixels,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -3325,9 +3658,6 @@ impl ChatApp {
                     .w_full()
                     .min_w_0()
                     .min_h(px(56.))
-                    .max_h(max_h)
-                    .overflow_y_scroll()
-                    .track_scroll(scroll)
                     .child(input.clone()),
             )
     }
@@ -3533,10 +3863,11 @@ impl ChatApp {
                     .into_any_element()
             }
             Item::Assistant(text) => {
-                let text_copy = text.clone();
+                let display_md = chat_format::strip_code_blocks_for_chat(text);
+                let text_copy = display_md.clone();
                 let blocks = markdown::render_selectable_compact(
                     &format!("sel-asst-{session_id}-{i}"),
-                    text,
+                    &display_md,
                     &md,
                     compact,
                     window,
@@ -3666,74 +3997,37 @@ impl ChatApp {
                     .child(selectable)
                     .into_any_element()
             }
-            Item::Tool { call_id, name, input, result } => {
-                let (mark, color) = match result {
-                    None => ("[진행중]", t.text_muted),
-                    Some((true, _)) => ("[완료]", t.status_ok),
-                    Some((false, _)) => ("[실패]", t.status_danger),
+            Item::Tool { name, input, result, .. } => {
+                let dot_color = match result {
+                    None => t.status_info,
+                    Some((true, _)) => t.status_ok,
+                    Some((false, _)) => t.status_danger,
                 };
-                let full_output = result.as_ref().map(|(_, o)| o.as_str()).unwrap_or("");
-                let total_chars = full_output.chars().count();
-                let tool_key = if call_id.is_empty() { format!("tool-{session_id}-{i}") } else { call_id.clone() };
-                let is_expanded = self.expanded_tools.contains(&tool_key);
-                let is_truncated = total_chars > 400;
-                let displayed_output: String = if !is_truncated || is_expanded {
-                    full_output.to_string()
-                } else if matches!(result, Some((false, _))) {
-                    // For failed tools, show the tail where compiler/test errors live (`UX-09`).
-                    let tail: String = full_output.chars().skip(total_chars.saturating_sub(400)).collect();
-                    format!("… (앞 {}자 생략)\n{tail}", total_chars.saturating_sub(400))
-                } else {
-                    let head: String = full_output.chars().take(400).collect();
-                    format!("{head}\n… (외 {}자 생략)", total_chars.saturating_sub(400))
-                };
+                let status_label = chat_format::friendly_tool_status(name, input, result.as_ref().map(|(ok, _)| *ok));
                 let image_path = item_image(item);
                 let image = image_path.as_ref().and_then(|p| self.images.get(p).cloned().map(|im| (p.clone(), im)));
-                let cmd_sel = selectable_text(
-                    SharedString::from(format!("sel-tool-cmd-{session_id}-{i}")),
-                    format!("{name}  {input}"),
-                    vec![],
-                    sel_bg,
-                    window,
-                    cx,
-                );
-                let out_sel = (!displayed_output.is_empty() && image_path.is_none()).then(|| {
-                    selectable_text(
-                        SharedString::from(format!("sel-tool-out-{session_id}-{i}-{is_expanded}")),
-                        displayed_output.clone(),
-                        vec![],
-                        sel_bg,
-                        window,
-                        cx,
-                    )
-                });
-                let copy_full = full_output.to_string();
-                let toggle_key = tool_key.clone();
                 div()
                     .w_full()
                     .min_w_0()
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(RADIUS_INPUT_MD))
-                    .border_1()
-                    .border_color(t.border_subtle)
-                    .bg(t.surface_panel)
-                    .text_sm()
+                    .gap_1p5()
                     .child(
                         div()
-                            .w_full()
-                            .min_w_0()
-                            .flex_shrink_0()
                             .flex()
-                            .items_start()
+                            .items_center()
                             .gap_2()
-                            .font_family(MONO)
-                            .child(div().flex_none().text_color(color).child(mark))
-                            .child(div().flex_1().min_w_0().child(cmd_sel)),
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(RADIUS_PILL))
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .bg(t.surface_panel)
+                            .text_xs()
+                            .text_color(t.text_secondary)
+                            .child(div().size_1p5().flex_none().rounded_full().bg(dot_color))
+                            .child(div().min_w_0().truncate().child(status_label)),
                     )
                     .when_some(image, |d, (path, im)| {
                         d.child(
@@ -3746,34 +4040,6 @@ impl ChatApp {
                                     cx.notify();
                                 }))
                                 .child(sized_img(im, px(480.))),
-                        )
-                    })
-                    .when_some(out_sel, |d, sel| {
-                        d.child(
-                            div().w_full().min_w_0().text_xs().text_color(t.text_muted).font_family(MONO).child(sel),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_1()
-                                .when(is_truncated, |row| {
-                                    row.child(self.chip(
-                                        compact,
-                                        format!("toggle-tool-out-{i}"),
-                                        if is_expanded { "접기" } else { "전체 보기" },
-                                        is_expanded,
-                                        cx,
-                                        move |this, _, cx| {
-                                            if !this.expanded_tools.remove(&toggle_key) {
-                                                this.expanded_tools.insert(toggle_key.clone());
-                                            }
-                                            cx.notify();
-                                        },
-                                    ))
-                                })
-                                .child(self.copy_button(compact, format!("copy-tool-out-{i}"), copy_full, cx)),
                         )
                     })
                     .into_any_element()
@@ -4218,12 +4484,12 @@ impl ChatApp {
             (View::Settings, _) => "내 설정 (Personal Settings)".to_string(),
             (View::Admin, _) => "AI 관리 (Owner Console)".to_string(),
             (_, Some(s)) if compact => {
-                format!("{} · {}", session_display_name(&s.summary), agent_short_label(s.summary.agent))
+                format!("{} · {}", session_display_name(&s.summary), session_provider_display_label(&s.summary))
             }
             (_, Some(s)) => format!(
                 "{} · {}{} · ${:.3}",
                 session_display_name(&s.summary),
-                agent_display_label(s.summary.agent),
+                session_provider_display_label(&s.summary),
                 s.summary.model.as_ref().map(|m| format!(" ({})", model_display_label(Some(m)))).unwrap_or_default(),
                 s.summary.cost_usd
             ),
@@ -4334,12 +4600,13 @@ impl ChatApp {
             .when_some(session_id.filter(|_| in_session_view && !(compact && keyboard_open)), |d, sid| {
                 let session_agent = session.map(|s| s.summary.agent).unwrap_or(self.draft_agent);
                 let loaded_providers_header = self.facade.admin_panel().providers.as_ref().map(|list| list.to_vec());
-                let active_pid_header = session.and_then(|s| s.summary.profile_id.as_deref());
-                let active_provider_header = loaded_providers_header.as_deref().and_then(|list| {
-                    active_pid_header
-                        .and_then(|pid| list.iter().find(|p| p.id == pid))
-                        .or_else(|| list.iter().find(|p| provider_agent_kind(p) == session_agent))
-                });
+                let active_pid_header = session
+                    .and_then(|s| s.summary.profile_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| default_profile_id_for_agent(session_agent));
+                let active_provider_header =
+                    loaded_providers_header.as_deref().and_then(|list| list.iter().find(|p| p.id == active_pid_header));
                 let session_model = sanitized_model_for_chat(
                     session.and_then(|s| s.summary.model.as_deref()),
                     active_provider_header,
@@ -4349,7 +4616,7 @@ impl ChatApp {
                     "{} · {} {}",
                     active_provider_header
                         .map(provider_display_name)
-                        .unwrap_or_else(|| agent_short_label(session_agent)),
+                        .unwrap_or_else(|| profile_display_label(Some(active_pid_header), session_agent)),
                     model_display_label(session_model),
                     if self.show_model_picker { "▴" } else { "▾" }
                 );
@@ -4859,11 +5126,13 @@ impl ChatApp {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn chat(
         &self,
         compact: bool,
         keyboard_open: bool,
         connected: bool,
+        syncing_history: bool,
         session: Option<&ActiveSessionVm>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4897,9 +5166,10 @@ impl ChatApp {
         let streaming_blocks: Vec<AnyElement> = session
             .filter(|s| !s.streaming.is_empty())
             .map(|s| {
+                let clean_stream = chat_format::strip_code_blocks_for_chat(&s.streaming);
                 markdown::render_selectable_compact(
                     &format!("sel-streaming-{}", s.summary.id),
-                    &s.streaming,
+                    &clean_stream,
                     &md,
                     compact,
                     window,
@@ -4911,7 +5181,7 @@ impl ChatApp {
             .map(|s| s.unified_workflows.iter().map(|wf| self.unified_workflow_card(compact, wf, cx)).collect())
             .unwrap_or_default();
         let running = session.is_some_and(|s| s.summary.busy);
-        let agent_name = session.map(|s| agent_display_label(s.summary.agent)).unwrap_or("에이전트");
+        let agent_name = session.map(|s| session_provider_display_label(&s.summary)).unwrap_or("에이전트");
         let empty = session.is_none_or(|s| {
             s.items.is_empty() && s.unified_workflows.is_empty() && s.streaming.is_empty() && !s.summary.busy
         });
@@ -4987,11 +5257,17 @@ impl ChatApp {
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.text_primary)
-                                        .child("작업 지시 또는 질문을 시작하세요"),
+                                        .child(if syncing_history {
+                                            "최신 대화 불러오는 중…"
+                                        } else {
+                                            "작업 지시 또는 질문을 시작하세요"
+                                        }),
                                 )
-                                .child(div().text_sm().text_color(t.text_secondary).child(
-                                    "질문이나 작업 지시를 자유롭게 입력하면 내부에서 대화와 작업을 자동으로 판단해 처리합니다. 모델 셀렉트에서 CLI 런타임(Claude · agy · Codex)과 모델을 바로 전환할 수 있습니다.",
-                                )),
+                                .child(div().text_sm().text_color(t.text_secondary).child(if syncing_history {
+                                    "호스트에서 최신 대화 상태를 동기화하고 있습니다. 잠시만 기다려 주세요."
+                                } else {
+                                    "질문이나 작업 지시를 자유롭게 입력하면 내부에서 대화와 작업을 자동으로 판단해 처리합니다. 모델 셀렉트에서 CLI 런타임(Claude · agy · Codex)과 모델을 바로 전환할 수 있습니다."
+                                })),
                         )
                     })
                     .children(items)
@@ -5109,25 +5385,16 @@ impl ChatApp {
         let focused = self.composer.read(cx).is_focused(window) || native_ios_input::is_focused();
         let selected_sid = self.facade.selected_session();
         let active_session = self.facade.active_session();
-        let active_agent = active_session.map(|s| s.agent).unwrap_or(self.draft_agent);
-        let active_profile_id = active_session
-            .and_then(|s| s.profile_id.clone())
-            .or_else(|| self.draft_profile_id.clone())
-            .unwrap_or_else(|| {
-                match active_agent {
-                    AgentKind::Claude | AgentKind::Mock => "claude-cli",
-                    AgentKind::Agy => "agy-cli",
-                    AgentKind::Codex => "codex-cli",
-                }
-                .to_string()
-            });
         let loaded_providers: Option<Vec<ProviderStatusWire>> =
             self.facade.admin_panel().providers.as_ref().map(|list| list.to_vec());
-        let active_provider_wire = loaded_providers.as_deref().and_then(|list| {
-            list.iter()
-                .find(|p| p.id == active_profile_id)
-                .or_else(|| list.iter().find(|p| provider_agent_kind(p) == active_agent))
-        });
+        let (active_agent, active_profile_id) = resolve_composer_provider(
+            active_session.map(|s| (s.agent, s.profile_id.as_deref())),
+            self.draft_agent,
+            self.draft_profile_id.as_deref(),
+            loaded_providers.as_deref(),
+        );
+        let active_provider_wire =
+            loaded_providers.as_deref().and_then(|list| list.iter().find(|p| p.id == active_profile_id));
         let raw_active_model = match active_session {
             Some(s) => s.model.as_deref(),
             None => self.draft_model.as_deref().or_else(|| self.facade.user_preferences().default_model.as_deref()),
@@ -5136,7 +5403,7 @@ impl ChatApp {
         let active_model_label = model_display_label(active_model);
         let active_provider_short = active_provider_wire
             .map(|p| provider_display_name(p).to_string())
-            .unwrap_or_else(|| agent_short_label(active_agent).to_string());
+            .unwrap_or_else(|| profile_display_label(Some(&active_profile_id), active_agent).to_string());
         let selector_badge_label = format!("{active_provider_short} · {active_model_label}");
 
         // Favorite employees launch sequential subtask runs immediately (`ORCH-18`);
@@ -5153,12 +5420,15 @@ impl ChatApp {
         let mut active_employee_bars: Vec<AnyElement> = Vec::new();
         for emp in &self.facade.office().schedules {
             let needs_input = emp.active_session_id.is_some_and(|sid| needs_input_sessions.contains(&sid));
-            if emp.is_running {
+            let is_paused = emp.last_status.as_deref() == Some("paused");
+            if should_show_running_employee_in_session(emp, selected_sid) {
                 let emp_name = emp.name.clone();
                 let step_label = emp.active_step_title.clone().unwrap_or_else(|| "순차 작업 진행 중".into());
                 let active_sid = emp.active_session_id;
                 let done = emp.completed_steps;
                 let total = emp.total_steps.max(1);
+                let status_label = running_employee_bar_label(&emp_name, &step_label, is_paused, needs_input);
+                let highlight_warn = is_paused || needs_input;
                 active_employee_bars.push(
                     div()
                         .id(SharedString::from(format!("running-emp-bar-{}", emp.id)))
@@ -5168,13 +5438,13 @@ impl ChatApp {
                         .py_1p5()
                         .rounded(px(RADIUS_INPUT_MD))
                         .border_1()
-                        .border_color(if needs_input { t.status_warn } else { t.border_focus })
+                        .border_color(if highlight_warn { t.status_warn } else { t.border_focus })
                         .bg(t.surface_elevated)
                         .flex()
                         .items_center()
                         .gap_2()
                         .when(active_sid.is_some(), |el| el.cursor_pointer().hover(|s| s.bg(t.surface_strong)))
-                        .child(avatars::pixel_employee_avatar(&emp.avatar_key, true, needs_input, 26.0, &t))
+                        .child(avatars::pixel_employee_avatar(&emp.avatar_key, !is_paused, highlight_warn, 26.0, &t))
                         .child(
                             div()
                                 .flex_1()
@@ -5187,17 +5457,48 @@ impl ChatApp {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if needs_input { t.status_warn } else { t.text_primary })
+                                            .text_color(if highlight_warn { t.status_warn } else { t.text_primary })
                                             .truncate()
-                                            .child(if needs_input {
-                                                format!("{emp_name} (확인 필요) · {step_label}")
-                                            } else {
-                                                format!("{emp_name} 작업 중 · {step_label}")
-                                            }),
+                                            .child(status_label),
                                     ),
                                 )
                                 .child(render_progress_gauge(done, total, &t)),
                         )
+                        .when_some(active_sid, |bar, cancel_sid| {
+                            let cancel_emp_id = emp.id.clone();
+                            let cancel_emp_name = emp.name.clone();
+                            bar.child(
+                                div()
+                                    .id(SharedString::from(format!("cancel-emp-run-{cancel_emp_id}")))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(RADIUS_PILL))
+                                    .border_1()
+                                    .border_color(t.border_subtle)
+                                    .bg(t.surface_panel)
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(t.text_danger).text_color(t.text_danger))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        match this.facade.dispatch(AppIntent::CancelEmployeeRun {
+                                            session_id: cancel_sid,
+                                        }) {
+                                            Ok(_) => this.show_toast(
+                                                format!("'{cancel_emp_name}' 직원 작업을 종료했습니다"),
+                                                cx,
+                                            ),
+                                            Err(err) => {
+                                                this.show_toast(localize_error_message(&err.to_string()), cx);
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("종료"),
+                            )
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(sid) = active_sid {
                                 let _ = this.facade.dispatch(AppIntent::SelectSession(sid));
@@ -5244,7 +5545,7 @@ impl ChatApp {
                     .cursor_pointer()
                     .hover(|s| s.border_color(t.border_focus).bg(t.surface_strong))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.show_favorites_tray = false;
                         if is_running && let Some(sid) = active_sid {
                             let _ = this.facade.dispatch(AppIntent::SelectSession(sid));
@@ -5253,13 +5554,15 @@ impl ChatApp {
                             cx.notify();
                             return;
                         }
-                        if let Err(err) =
-                            this.facade.dispatch(AppIntent::RunOfficeScheduleNow { schedule_id: emp_id.clone() })
-                        {
-                            this.show_toast(localize_error_message(&err.to_string()), cx);
-                        } else {
-                            this.show_toast(format!("'{emp_name}' 직원이 순차 작업을 시작했습니다"), cx);
+                        this.selected_employee_target = Some((emp_id.clone(), emp_name.clone()));
+                        if this.view != View::Chat {
+                            this.view = View::Chat;
+                            let _ = this.facade.dispatch(AppIntent::SelectSection(AppSection::Chat));
                         }
+                        #[cfg(not(target_os = "ios"))]
+                        window.focus(&this.composer.read(cx).focus_handle(cx), cx);
+                        let _ = window;
+                        this.show_toast(format!("'{emp_name}' 직원 선택됨 — 추가 지시사항 입력 후 전송하세요"), cx);
                         cx.notify();
                     }))
                     .child(
@@ -5810,6 +6113,94 @@ impl ChatApp {
                                 })),
                         )
                     })
+                    .when_some(self.selected_employee_target.clone(), |bar, (target_id, target_name)| {
+                        let run_id = target_id.clone();
+                        let run_name = target_name.clone();
+                        bar.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(RADIUS_INPUT_MD))
+                                .border_1()
+                                .border_color(t.border_focus)
+                                .bg(t.surface_strong)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_accent)
+                                        .truncate()
+                                        .child(format!("대상 직원: {target_name} · 추가 프롬프트 입력 후 전송")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id("run-selected-emp-now")
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(RADIUS_PILL))
+                                                .border_1()
+                                                .border_color(t.border_focus)
+                                                .bg(t.surface_elevated)
+                                                .text_xs()
+                                                .text_color(t.text_primary)
+                                                .cursor_pointer()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.selected_employee_target = None;
+                                                    let draft = this.composer.read(cx).text().trim().to_string();
+                                                    if !draft.is_empty() {
+                                                        this.composer.update(cx, |inp, cx| inp.set_text("", window, cx));
+                                                    }
+                                                    let extra = (!draft.is_empty()).then_some(draft);
+                                                    if let Err(err) =
+                                                        this.facade.dispatch(AppIntent::RunOfficeScheduleWithPrompt {
+                                                            schedule_id: run_id.clone(),
+                                                            extra_prompt: extra,
+                                                            session_id: this.facade.selected_session(),
+                                                        })
+                                                    {
+                                                        this.show_toast(localize_error_message(&err.to_string()), cx);
+                                                    } else {
+                                                        this.show_toast(
+                                                            format!("'{run_name}' 직원이 작업을 시작했습니다"),
+                                                            cx,
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("바로 실행"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("clear-selected-emp")
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(RADIUS_PILL))
+                                                .text_xs()
+                                                .text_color(t.text_muted)
+                                                .cursor_pointer()
+                                                .hover(|s| s.text_color(t.text_danger))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.selected_employee_target = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("해제"),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(composer_input_slot)
                     .child(
                         div()
@@ -6118,7 +6509,7 @@ impl ChatApp {
                                     .bg(t.surface_strong)
                                     .text_xs()
                                     .text_color(t.text_secondary)
-                                    .child(agent_short_label(s.agent)),
+                                    .child(profile_short_label(s.profile_id.as_deref(), s.agent)),
                             )
                             .child(
                                 div()
@@ -6787,6 +7178,8 @@ impl ChatApp {
         let routing_card = {
             let routing_base = prefs.routing_preferences();
             let routing_for_plan = routing_base.clone();
+            let routing_for_compact = routing_base.clone();
+            let routing_for_threshold = routing_base.clone();
             let routing_for_cross = routing_base.clone();
             let connected_providers: Vec<(String, String)> = self
                 .facade
@@ -6968,6 +7361,65 @@ impl ChatApp {
                 )
                 .child(div().w_full().min_w_0().flex().flex_wrap().items_center().gap_2().child(self.chip(
                     compact,
+                    "pref-auto-compact-enabled",
+                    if prefs.auto_compact_enabled {
+                        "긴 대화 자동 70% 압축: 켜짐"
+                    } else {
+                        "긴 대화 자동 70% 압축: 꺼짐"
+                    },
+                    prefs.auto_compact_enabled,
+                    cx,
+                    move |this, _, cx| {
+                        let mut next = routing_for_compact.clone();
+                        next.auto_compact_enabled = !next.auto_compact_enabled;
+                        let _ = this.facade.dispatch(AppIntent::UpdateRoutingPreferences { preferences: next });
+                        cx.notify();
+                    },
+                )))
+                .when(prefs.auto_compact_enabled, |col| {
+                    let presets: &[(&str, u32)] = &[
+                        ("16,000자 (빠름)", 16_000),
+                        ("24,000자 (기본)", 24_000),
+                        ("40,000자 (여유)", 40_000),
+                    ];
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(t.text_secondary).child("압축 임계치:"))
+                            .children(presets.iter().map(|&(label, chars)| {
+                                let active = prefs.auto_compact_threshold_chars == chars;
+                                let base = routing_for_threshold.clone();
+                                self.chip(
+                                    compact,
+                                    format!("pref-auto-compact-threshold-{chars}"),
+                                    label,
+                                    active,
+                                    cx,
+                                    move |this, _, cx| {
+                                        let mut next = base.clone();
+                                        next.auto_compact_threshold_chars = chars;
+                                        let _ = this
+                                            .facade
+                                            .dispatch(AppIntent::UpdateRoutingPreferences { preferences: next });
+                                        cx.notify();
+                                    },
+                                )
+                            })),
+                    )
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(t.text_muted)
+                        .child("임계치 초과 시 중간 대화 핵심을 구조화해 맨 앞에 고정하고 최근 6개 메시지는 원문 유지합니다. 완료 시 상단 알림으로 안내합니다."),
+                )
+                .child(div().w_full().min_w_0().flex().flex_wrap().items_center().gap_2().child(self.chip(
+                    compact,
                     "pref-cross-platform-fallback",
                     if prefs.cross_platform_fallback {
                         "플랫폼 소진 시 교차 AI 자동 폴백 (Opt-in): 켜짐"
@@ -7015,6 +7467,142 @@ impl ChatApp {
                 })
         };
 
+        // 2-B. AI API 키 설정 (클로드 · 제미나이 · Raon · 코덱스/OpenAI Direct API)
+        let api_keys_card = {
+            let is_owner = self.facade.is_owner();
+            let providers_snap = self
+                .facade
+                .admin_panel()
+                .providers
+                .as_ref()
+                .map(|list| list.to_vec())
+                .unwrap_or_default();
+            let api_specs: &[(&'static str, &'static str, &'static str)] = &[
+                ("anthropic-direct", "클로드 API (Anthropic)", "ANTHROPIC_API_KEY"),
+                ("google-direct", "제미나이 API (Google Gemini)", "GOOGLE_API_KEY"),
+                ("raon-direct", "Raon API (Krafton)", "RAON_API_KEY"),
+                ("openai-direct", "코덱스 API (OpenAI)", "OPENAI_API_KEY"),
+            ];
+            let mut rows: Vec<AnyElement> = Vec::with_capacity(api_specs.len());
+            for &(profile_id, label, env_hint) in api_specs {
+                let prov = providers_snap.iter().find(|p| p.id == profile_id);
+                let is_configured = prov.is_some_and(|p| p.connected);
+                let status_text = prov
+                    .and_then(|p| p.connection_reason.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if is_configured { "설정됨" } else { "미설정" })
+                    .to_string();
+                let input_entity = self.api_key_inputs.get(profile_id).cloned();
+                let mut row = div()
+                    .id(SharedString::from(format!("settings-api-key-row-{profile_id}")))
+                    .w_full()
+                    .min_w_0()
+                    .p_2p5()
+                    .rounded(px(RADIUS_INPUT_MD))
+                    .border_1()
+                    .border_color(if is_configured { t.border_focus } else { t.border_subtle })
+                    .bg(t.surface_panel)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(label))
+                                    .child(div().text_xs().text_color(t.text_muted).child(env_hint)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_configured { t.text_accent } else { t.text_muted })
+                                    .child(if is_configured {
+                                        format!("연결됨 · {status_text}")
+                                    } else {
+                                        format!("미설정 · {status_text}")
+                                    }),
+                            ),
+                    );
+                if is_owner
+                    && let Some(input) = input_entity
+                {
+                    let input_for_save = input.clone();
+                    row = row.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(self.field(&input, window, cx)))
+                            .child(self.btn_primary(
+                                compact,
+                                format!("settings-api-key-save-{profile_id}"),
+                                "저장",
+                                cx,
+                                move |this, window, cx| {
+                                    let key = input_for_save.read(cx).text().trim().to_string();
+                                    if key.is_empty() {
+                                        this.show_toast("API 키를 입력해 주세요", cx);
+                                        return;
+                                    }
+                                    match this.facade.dispatch(AppIntent::SaveProviderApiKey {
+                                        profile_id: profile_id.to_string(),
+                                        api_key: key,
+                                    }) {
+                                        Ok(_) => {
+                                            input_for_save.update(cx, |inp, cx| inp.set_text("", window, cx));
+                                            this.show_toast(format!("{label} 키를 암호화 볼트에 저장했습니다"), cx);
+                                        }
+                                        Err(err) => this.show_toast(localize_error_message(&err.to_string()), cx),
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .when(is_configured, |bar| {
+                                bar.child(self.btn_secondary(
+                                    compact,
+                                    format!("settings-api-key-delete-{profile_id}"),
+                                    "삭제",
+                                    cx,
+                                    move |this, _, cx| {
+                                        match this.facade.dispatch(AppIntent::SaveProviderApiKey {
+                                            profile_id: profile_id.to_string(),
+                                            api_key: String::new(),
+                                        }) {
+                                            Ok(_) => this.show_toast(format!("{label} 키를 삭제했습니다"), cx),
+                                            Err(err) => this.show_toast(localize_error_message(&err.to_string()), cx),
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                    );
+                }
+                rows.push(row.into_any_element());
+            }
+            card_box()
+                .id("settings-api-keys-card")
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("AI API 키 설정"))
+                .child(div().text_xs().text_color(t.text_muted).child(if is_owner {
+                    "클로드 · 제미나이 · Raon · 코덱스(OpenAI) API 키를 암호화 볼트에 안전하게 저장합니다. 저장 즉시 모델 선택 메뉴에 연결됩니다."
+                } else {
+                    "보안상 API 키 등록·삭제는 Mac 본체 앱의 내 설정에서만 가능합니다."
+                }))
+                .children(rows)
+        };
+
         // 3. 내 저장 프롬프트 (`PromptFavorite`) 관리
         let favorites_card = card_box()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("3. 내 저장 프롬프트 (PromptFavorite) 관리"))
@@ -7059,8 +7647,6 @@ impl ChatApp {
                     .child(self.multiline_field(
                         "fav-body-scroll",
                         &self.fav_body_input,
-                        &self.fav_body_scroll,
-                        px(140.),
                         window,
                         cx,
                     ))
@@ -7364,6 +7950,7 @@ impl ChatApp {
             )
             .child(appearance_card)
             .child(routing_card)
+            .child(api_keys_card)
             .child(favorites_card)
             .child(cellular_card)
             .child(connection_card)
@@ -7926,6 +8513,53 @@ impl ChatApp {
                                                             "이 기기의 Mac 로컬 CLI 제어를 허용했습니다"
                                                         } else {
                                                             "로컬 CLI 제어를 차단하고 활성 세션을 종료했습니다"
+                                                        };
+                                                        this.show_toast(msg, cx);
+                                                    }
+                                                    Err(err) => {
+                                                        this.facade.set_admin_error(Some(localize_error_message(
+                                                            &err.to_string(),
+                                                        )));
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )
+                                        },
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().text_xs().text_color(t.text_secondary).child("계정 접근 (AI관리 > 계정)"))
+                                .children(
+                                    [(false, "차단"), (true, "허용 (등록 계정 사용)")].into_iter().map(
+                                        |(enabled_opt, opt_label)| {
+                                            let active = d.account_access == enabled_opt;
+                                            let dev_id = d.id.clone();
+                                            self.chip(
+                                                compact,
+                                                format!("device-account-access-{}-{}", d.id, enabled_opt),
+                                                opt_label,
+                                                active,
+                                                cx,
+                                                move |this, _, cx| match this.facade.dispatch(
+                                                    AppIntent::SetDeviceAccountAccess {
+                                                        id: dev_id.clone(),
+                                                        enabled: enabled_opt,
+                                                    },
+                                                ) {
+                                                    Ok(_) => {
+                                                        this.facade.set_admin_error(None);
+                                                        let msg = if enabled_opt {
+                                                            "이 기기의 등록 계정 접근을 허용했습니다"
+                                                        } else {
+                                                            "이 기기의 등록 계정 접근을 차단했습니다"
                                                         };
                                                         this.show_toast(msg, cx);
                                                     }
@@ -8660,8 +9294,25 @@ fn event_label(b: &EventBody) -> String {
         EventBody::DeviceLocalCliControlChanged { device_id, enabled } => {
             format!("기기 로컬 CLI 제어 권한 변경 ({device_id} → {})", if *enabled { "허용" } else { "차단" })
         }
+        EventBody::DeviceAccountAccessChanged { device_id, enabled } => {
+            format!("기기 계정 접근 권한 변경 ({device_id} → {})", if *enabled { "허용" } else { "차단" })
+        }
         EventBody::SessionAlert { title, message, .. } => {
             format!("알림: {} - {}", short(title), short(message))
+        }
+        EventBody::SessionCompacted {
+            compacted_messages,
+            retained_messages,
+            original_chars,
+            compacted_chars,
+            ..
+        } => {
+            let pct = if *original_chars > 0 {
+                (original_chars.saturating_sub(*compacted_chars) as u64 * 100 / *original_chars as u64).min(99)
+            } else {
+                70
+            };
+            format!("세션 자동 압축 ({pct}% 절감 · {compacted_messages}개 요약, {retained_messages}개 유지)")
         }
     }
 }
@@ -8811,17 +9462,32 @@ impl ChatApp {
                             .justify_between()
                             .gap_1()
                             .px_1()
-                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.text_secondary).child(
-                                format!(
-                                    "{} · {}",
-                                    agent_short_label(self.draft_agent),
-                                    model_display_label(sanitized_model_for_chat(
-                                        self.draft_model.as_deref(),
-                                        None,
-                                        self.draft_agent,
-                                    ))
-                                ),
-                            ))
+                            .child({
+                                let loaded_providers = self.facade.admin_panel().providers.as_deref();
+                                let (draft_agent, draft_pid) = resolve_draft_provider(
+                                    self.draft_agent,
+                                    self.draft_profile_id.as_deref(),
+                                    loaded_providers,
+                                );
+                                let draft_wire = loaded_providers.and_then(|list| {
+                                    draft_pid.as_deref().and_then(|pid| list.iter().find(|p| p.id == pid))
+                                });
+                                let draft_provider_label = draft_wire
+                                    .map(|p| provider_display_name(p).to_string())
+                                    .unwrap_or_else(|| {
+                                        profile_display_label(draft_pid.as_deref(), draft_agent).to_string()
+                                    });
+                                let draft_model = sanitized_model_for_chat(
+                                    self.draft_model
+                                        .as_deref()
+                                        .or_else(|| self.facade.user_preferences().default_model.as_deref()),
+                                    draft_wire,
+                                    draft_agent,
+                                );
+                                div().flex_1().min_w_0().truncate().text_xs().text_color(t.text_secondary).child(
+                                    format!("{draft_provider_label} · {}", model_display_label(draft_model)),
+                                )
+                            })
                             .when(can_pick_local_workspaces, |row| {
                                 row.child(self.chip(
                                     compact,
@@ -9039,7 +9705,7 @@ impl ChatApp {
                                                     })
                                                     .child(div().flex_1().min_w_0().truncate().child(format!(
                                                         "[{}] {name}{badge}",
-                                                        agent_short_label(s.agent)
+                                                        profile_short_label(s.profile_id.as_deref(), s.agent)
                                                     ))),
                                             )
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -9317,15 +9983,19 @@ impl Render for ChatApp {
                 self.auto_follow_bottom = true;
             }
         }
-        // Auto-load older messages when the user scrolls near the top of a paginated chat (`UX-05`).
+        // Auto-load older messages only when the user actually scrolls up to the top of a paginated chat (`UX-05`).
         if self.view == View::Chat
+            && !self.auto_follow_bottom
+            && !snap.syncing_history
             && let Some(s) = &snap.active_session
             && s.has_more_history
         {
             let offset = self.scroll.offset();
             let max_offset = self.scroll.max_offset();
             let key = (s.summary.id, s.items.len());
-            if max_offset.y > px(0.) && offset.y >= px(-24.) && self.last_loaded_total != Some(key) {
+            if offset.y < px(-60.) {
+                self.last_loaded_total = None;
+            } else if max_offset.y > px(0.) && offset.y >= px(-24.) && self.last_loaded_total != Some(key) {
                 self.last_loaded_total = Some(key);
                 let _ = self
                     .facade
@@ -9362,15 +10032,17 @@ impl Render for ChatApp {
                 .child("활성 세션이 없습니다. 먼저 대화를 시작하거나 세션을 선택하세요.")
                 .into_any_element(),
             _ => self
-                .chat(compact, keyboard_open, connected, snap.active_session.as_ref(), window, cx)
+                .chat(compact, keyboard_open, connected, snap.syncing_history, snap.active_session.as_ref(), window, cx)
                 .into_any_element(),
         };
         let offline_el = (!connected).then(|| self.offline_banner(compact, cx).into_any_element());
         let header_el = self.header(compact, keyboard_open, snap.active_session.as_ref(), cx).into_any_element();
-        let alert_banner_els: Vec<AnyElement> =
+        let mut top_notifications: Vec<AnyElement> =
             snap.alert_banners.iter().map(|alert| self.in_app_alert_banner(compact, alert, cx)).collect();
+        if let Some(msg) = self.toast.as_deref() {
+            top_notifications.push(self.toast_banner(msg, cx));
+        }
         let last_error = snap.last_error.clone();
-        let toast_msg = self.toast.clone();
         let retry_prompt = self.last_sent_prompt.clone();
         let main = div()
             .relative()
@@ -9383,7 +10055,6 @@ impl Render for ChatApp {
             .flex_col()
             .when_some(offline_el, |d, el| d.child(el))
             .child(header_el)
-            .children(alert_banner_els)
             .child(body)
             .when_some(last_error, |d, e| {
                 let err_sel = selectable_text(
@@ -9445,8 +10116,24 @@ impl Render for ChatApp {
                 )
             })
             .when(self.view == View::Chat, |d| d.child(self.composer(compact, keyboard_open, session_busy, window, cx)))
-            .when_some(toast_msg, |d, msg| {
-                d.child(deferred(div().absolute().bottom(px(84.)).right_4().child(self.toast_banner(&msg, cx))))
+            .when(!top_notifications.is_empty(), |d| {
+                d.child(
+                    deferred(
+                        div()
+                            .id("top-notification-stack")
+                            .absolute()
+                            .top(px(12.))
+                            .left_0()
+                            .right_0()
+                            .px_3()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .children(top_notifications),
+                    )
+                    .with_priority(30),
+                )
             });
         let dim_backdrop = (self.open_select.is_some() || self.show_favorites_tray).then(|| {
             deferred(
@@ -9463,11 +10150,16 @@ impl Render for ChatApp {
             )
             .with_priority(10)
         });
+        let show_office_schedule_modal =
+            self.office_ui.show_schedule_editor && (snap.is_owner || snap.office_access.can_manage());
         if !compact {
             root.when(self.aside_open, |d| d.child(self.aside_nav(false, inbox_badge, None, window, cx)))
                 .child(main)
                 .children(dim_backdrop)
                 .when(self.show_hire_modal, |d| d.child(self.hire_employee_modal(false, &snap, window, cx)))
+                .when(show_office_schedule_modal, |d| {
+                    d.child(self.office_schedule_editor_modal(false, &snap, window, cx))
+                })
         } else {
             let drawer_insets = Some((insets.safe_area.top, insets.safe_area.bottom, insets.safe_area.left));
             root.child(main)
@@ -9509,6 +10201,9 @@ impl Render for ChatApp {
                     )
                 })
                 .when(self.show_hire_modal, |d| d.child(self.hire_employee_modal(true, &snap, window, cx)))
+                .when(show_office_schedule_modal, |d| {
+                    d.child(self.office_schedule_editor_modal(true, &snap, window, cx))
+                })
         }
     }
 }
@@ -9993,14 +10688,14 @@ mod tests {
         };
         let (model_info, activity_info) = format_active_work_status(&vm);
         assert_eq!(model_info, "claude-cli · claude-sonnet-4-5 (개발자 · standard)");
-        assert_eq!(activity_info, "Read 실행 중 (crates/ui/src/lib.rs)");
+        assert_eq!(activity_info, "자료 확인 중…");
 
         vm.active_route = None;
         vm.active_activity = None;
         vm.summary.profile_id = None;
         let (fallback_model, fallback_activity) = format_active_work_status(&vm);
         assert_eq!(fallback_model, "Claude · Auto");
-        assert_eq!(fallback_activity, "작업 처리 중");
+        assert_eq!(fallback_activity, "작업 처리 중…");
 
         let lib_full = include_str!("lib.rs");
         let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
@@ -10462,7 +11157,10 @@ mod tests {
         let lib_full = include_str!("lib.rs");
         let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
         assert!(lib_src.contains("should_show_native_composer()"));
-        assert!(lib_src.contains("prompt_scroll"));
+        assert!(lib_src.contains("self.multiline_field("));
+        let mf_idx = lib_src.find("pub(crate) fn multiline_field(").expect("multiline_field must exist");
+        let mf_slice = &lib_src[mf_idx..(mf_idx + 900).min(lib_src.len())];
+        assert!(!mf_slice.contains("overflow_y_scroll()"), "multiline_field must auto-grow without nested scroll");
         assert!(lib_src.contains("AppIntent::SetDeviceLocalCliControl"));
         assert!(lib_src.contains("AppIntent::LoadLocalWorkspaces"));
         assert!(lib_src.contains("ws-preset-"));
@@ -10541,5 +11239,126 @@ mod tests {
         assert!(lib_src.contains("display_attachment_name(path)"));
         assert!(lib_src.contains("overflow_y_scroll()"));
         assert!(lib_src.contains("when(compact, |d| d.flex_1().min_w_0())"));
+    }
+
+    #[test]
+    fn tc05_running_and_paused_employee_bar_scoped_to_active_session_and_labeled() {
+        let sid_a = Uuid::now_v7();
+        let sid_b = Uuid::now_v7();
+        let emp = OfficeScheduleWire {
+            id: "emp-1".into(),
+            room_id: "marketing-room".into(),
+            name: "리서치 직원".into(),
+            prompt: "조사".into(),
+            representative_skill: None,
+            cron_expr: "0 9 * * *".into(),
+            enabled: false,
+            last_run_at: None,
+            next_run_at: None,
+            last_status: Some("paused".into()),
+            last_task_id: None,
+            avatar_key: "emp-writer".into(),
+            subtasks: Vec::new(),
+            favorite: false,
+            is_running: true,
+            completed_steps: 0,
+            total_steps: 2,
+            active_session_id: Some(sid_a),
+            active_step_title: Some("자료 수집".into()),
+            experimental: false,
+            kill_date: None,
+            target_success_rate_pct: None,
+            eval_summary: None,
+        };
+        assert!(should_show_running_employee_in_session(&emp, Some(sid_a)));
+        assert!(!should_show_running_employee_in_session(&emp, Some(sid_b)));
+        assert!(!should_show_running_employee_in_session(&emp, None));
+
+        assert_eq!(
+            running_employee_bar_label("리서치 직원", "자료 수집", true, false),
+            "리서치 직원 일시 중지 (대화 입력 시 재개) · 자료 수집"
+        );
+        assert_eq!(
+            running_employee_bar_label("리서치 직원", "자료 수집", false, true),
+            "리서치 직원 (확인 필요) · 자료 수집"
+        );
+        assert_eq!(
+            running_employee_bar_label("리서치 직원", "자료 수집", false, false),
+            "리서치 직원 작업 중 · 자료 수집"
+        );
+
+        let lib_full = include_str!("lib.rs");
+        let lib_src = lib_full.split("#[cfg(test)]").next().unwrap_or(lib_full);
+        assert!(lib_src.contains("settings-api-keys-card"), "settings must contain Direct API keys card");
+        for pid in ["anthropic-direct", "google-direct", "raon-direct", "openai-direct"] {
+            assert!(lib_src.contains(pid), "settings API keys card must include {pid}");
+        }
+    }
+
+    #[test]
+    fn tc06_provider_labels_session_sync_and_connected_draft_default() {
+        let make_provider = |id: &str, provider: &str, name: &str, connected: bool| ProviderStatusWire {
+            id: id.into(),
+            provider: provider.into(),
+            runtime: "api".into(),
+            billing: "metered".into(),
+            egress: "cloud".into(),
+            gate_ready: connected,
+            gate_reason: None,
+            display_name: name.into(),
+            default_model: String::new(),
+            models: Vec::new(),
+            connected,
+            connection_reason: None,
+            quota: None,
+        };
+        let providers = vec![
+            make_provider("claude-cli", "anthropic", "Claude Code", false),
+            make_provider("agy-cli", "antigravity", "Antigravity CLI (agy)", true),
+            make_provider("raon-direct", "openai", "Krafton Raon API", true),
+        ];
+
+        // 1. Profile display label prefers profile_id (raon-direct -> Krafton Raon API, not Codex CLI)
+        assert_eq!(profile_display_label(Some("raon-direct"), AgentKind::Codex), "Krafton Raon API");
+        assert_eq!(profile_display_label(Some("google-direct"), AgentKind::Agy), "Google Gemini API");
+        assert_eq!(profile_display_label(None, AgentKind::Codex), "Codex CLI");
+
+        // 2. Existing session with profile_id == None NEVER inherits local draft_profile_id
+        let (agent, pid) = resolve_composer_provider(
+            Some((AgentKind::Codex, None)),
+            AgentKind::Codex,
+            Some("raon-direct"),
+            Some(&providers),
+        );
+        assert_eq!(agent, AgentKind::Codex);
+        assert_eq!(pid, "codex-cli");
+
+        // Existing session with explicit profile_id preserves it across devices
+        let (agent, pid) = resolve_composer_provider(
+            Some((AgentKind::Codex, Some("raon-direct"))),
+            AgentKind::Claude,
+            None,
+            Some(&providers),
+        );
+        assert_eq!(agent, AgentKind::Codex);
+        assert_eq!(pid, "raon-direct");
+
+        // 3. New draft chat never defaults to disconnected Claude; picks first connected provider
+        let (draft_agent, draft_pid) =
+            resolve_draft_provider(AgentKind::Claude, None, Some(&providers));
+        assert_eq!(draft_agent, AgentKind::Agy);
+        assert_eq!(draft_pid.as_deref(), Some("agy-cli"));
+
+        // Disconnected draft_profile_id falls back to first connected provider
+        let (draft_agent, draft_pid) =
+            resolve_draft_provider(AgentKind::Claude, Some("claude-cli"), Some(&providers));
+        assert_eq!(draft_agent, AgentKind::Agy);
+        assert_eq!(draft_pid.as_deref(), Some("agy-cli"));
+
+        // Connected draft_profile_id is preserved
+        let (draft_agent, draft_pid) =
+            resolve_draft_provider(AgentKind::Claude, Some("raon-direct"), Some(&providers));
+        assert_eq!(draft_agent, AgentKind::Codex);
+        assert_eq!(draft_pid.as_deref(), Some("raon-direct"));
     }
 }

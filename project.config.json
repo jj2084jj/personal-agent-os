@@ -8,5 +8,44 @@
     "guidePath": "DESIGN.md",
     "style": "coinbase",
     "sourceUrl": "https://getdesign.md/coinbase/design-md"
+  },
+  "checks": {
+    "rust:fmt": {
+      "dir": ".",
+      "command": "cargo fmt --all --check"
+    },
+    "rust:core-test": {
+      "dir": ".",
+      "command": "cargo test -p pao-core"
+    },
+    "kb:gate": {
+      "dir": ".",
+      "command": "./scripts/kb-gate.sh --test"
+    }
+  },
+  "gate": {
+    "requiredChecks": [
+      "rust:fmt",
+      "rust:core-test",
+      "kb:gate"
+    ]
+  },
+  "docs": {
+    "root": "docs",
+    "index": "docs/README.md",
+    "prd": "docs/PRD.md",
+    "architecture": "docs/ARCHITECTURE.md",
+    "decisions": "docs/DECISIONS.md",
+    "roadmap": "docs/ROADMAP.md"
+  },
+  "orchestration": {
+    "worktreeBase": "../.pao-worktrees",
+    "branchPrefix": "feat/",
+    "screenshotTool": "ego-browser",
+    "enforceOneToOneTodoMapping": true
+  },
+  "externalSkillPacks": {
+    "anthropic": "anthropics/skills",
+    "mattpocock": "mattpocock/skills"
   }
 }

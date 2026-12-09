@@ -65,7 +65,7 @@ pub(crate) fn spawn(
         // No user/project/local settings: their `permissions.allow` rules would
         // auto-approve tools without asking the host. Same for hooks and MCP servers.
         .args(["--setting-sources", "", "--strict-mcp-config"])
-        .args(["--settings", &sandbox_settings(&spec.deny_read).to_string()]);
+        .args(["--settings", &sandbox_settings(&spec.deny_read, spec.workspace_write).to_string()]);
     let mcp_guard = spec.mcp.as_ref().map(write_mcp_config_file).transpose()?;
     if let Some(guard) = &mcp_guard {
         cmd.arg("--mcp-config").arg(&guard.0);
@@ -73,13 +73,19 @@ pub(crate) fn spawn(
     if let Some(p) = &spec.append_system_prompt {
         cmd.args(["--append-system-prompt", p]);
     }
-    if let Some(m) = &spec.model {
+    if let Some(m) = &spec.model
+        && !m.trim().is_empty()
+        && !pao_protocol::is_auto_model(m)
+    {
         cmd.args(["--model", m]);
     }
     if let Some(r) = &spec.resume_token {
         cmd.args(["--resume", r]);
     }
     crate::scrub_sensitive_env(&mut cmd);
+    // Work around Claude Code macOS Seatbelt mismatch where CWD tracking writes to
+    // `/tmp/claude-{UID}/cwd-*` while the sandbox allowlist only permits `/tmp/claude`.
+    cmd.env("CLAUDE_CODE_TMPDIR", "/tmp/claude");
     let mut child = cmd
         .current_dir(&spec.workspace)
         .stdin(Stdio::piped())
@@ -138,15 +144,45 @@ const ASK_TOOLS: &[&str] = &[
     "Agent",
 ];
 
-fn sandbox_settings(deny_read: &[std::path::PathBuf]) -> Value {
+fn clipflow_upload_write_paths() -> Vec<String> {
+    let mut paths = vec!["/tmp/clipflow-uploads".to_string(), "/private/tmp/clipflow-uploads".to_string()];
+    if let Ok(canon) = std::fs::canonicalize("/tmp/clipflow-uploads") {
+        let s = canon.display().to_string();
+        if !paths.contains(&s) {
+            paths.push(s);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let movies_uploads = PathBuf::from(home).join("Movies/clipflow-uploads");
+        if movies_uploads.exists() {
+            let s = movies_uploads.display().to_string();
+            if !paths.contains(&s) {
+                paths.push(s);
+            }
+            if let Ok(canon) = std::fs::canonicalize(&movies_uploads) {
+                let cs = canon.display().to_string();
+                if !paths.contains(&cs) {
+                    paths.push(cs);
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn sandbox_settings(deny_read: &[std::path::PathBuf], allow_clipflow_write: bool) -> Value {
     let mut deny = crate::default_sandbox_deny_read();
     deny.extend(deny_read.iter().map(|p| p.display().to_string()));
+    let mut filesystem = json!({ "denyRead": deny });
+    if allow_clipflow_write {
+        filesystem["allowWrite"] = json!(clipflow_upload_write_paths());
+    }
     json!({
         "sandbox": {
             "enabled": true,
             "autoAllowBashIfSandboxed": false,
             "allowUnsandboxedCommands": false,
-            "filesystem": { "denyRead": deny },
+            "filesystem": filesystem,
             "network": {
                 "allowLocalBinding": true,
                 "allowAllUnixSockets": false
@@ -307,7 +343,7 @@ mod tests {
 
     #[test]
     fn sandbox_settings_blocks_unix_sockets_and_protects_browser_and_keychain_paths() {
-        let s = sandbox_settings(&[std::path::PathBuf::from("/Users/me/.pao")]);
+        let s = sandbox_settings(&[std::path::PathBuf::from("/Users/me/.pao")], true);
         assert_eq!(s["sandbox"]["enabled"], true);
         assert_eq!(s["sandbox"]["allowUnsandboxedCommands"], false);
         assert_eq!(s["sandbox"]["network"]["allowAllUnixSockets"], false);
@@ -316,6 +352,12 @@ mod tests {
         assert!(deny.iter().any(|v| v == "~/Library/Keychains"));
         assert!(deny.iter().any(|v| v == "~/Library/Messages"));
         assert!(deny.iter().any(|v| v == "~/Library/Application Support/Google/Chrome"));
+        let allow_write = s["sandbox"]["filesystem"]["allowWrite"].as_array().unwrap();
+        assert!(allow_write.iter().any(|v| v == "/tmp/clipflow-uploads"));
+        assert!(allow_write.iter().any(|v| v == "/private/tmp/clipflow-uploads"));
+
+        let ro = sandbox_settings(&[std::path::PathBuf::from("/Users/me/.pao")], false);
+        assert!(ro["sandbox"]["filesystem"].get("allowWrite").is_none());
     }
 
     #[test]

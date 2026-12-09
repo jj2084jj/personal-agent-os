@@ -3971,6 +3971,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "block2 0.6.2",
+ "chrono",
  "gpui",
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -3979,6 +3980,7 @@ dependencies = [
  "pao-client",
  "pao-protocol",
  "qrcode",
+ "serde_json",
  "smallvec",
  "tokio",
  "unicode-segmentation",

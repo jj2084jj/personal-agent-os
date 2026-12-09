@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "kitName": "@jj2084jj/orch-kit",
+  "kitVersion": "1.2.0",
+  "updatedAt": "2026-12-07T10:27:19.114Z",
+  "claudeSkillsMode": "legacy-dir-symlink",
+  "installedSkills": [
+    "sk-arch",
+    "sk-dev",
+    "sk-persona",
+    "sk-pm",
+    "sk-pr",
+    "sk-qa",
+    "sk-reflector",
+    "sk-retro",
+    "sk-security",
+    "sk-setup",
+    "sk-verifier"
+  ],
+  "entries": {
+    ".agents/orchestration/registry.json": {
+      "type": "file",
+      "sha256": "210dc2cba343b89fac09418e284a1e45f764673aa156685b9e91640d1adb6394"
+    },
+    ".agents/rules/orchestration-core.md": {
+      "type": "file",
+      "sha256": "b54cad3a408065b8b353b01d2177b4bc9eed0faa6d59e5c2918e213868b308c2"
+    },
+    ".agents/skills/sk-arch/SKILL.md": {
+      "type": "file",
+      "sha256": "a8328e07bc100ef4bc71332d4aa90bffbedb90643a7317be1d9a3b1fa55c3a62"
+    },
+    ".agents/skills/sk-dev/SKILL.md": {
+      "type": "file",
+      "sha256": "465307501fd9ef7e6631f72903b52a860d93bd57804dedc36999154f1faea68e"
+    },
+    ".agents/skills/sk-dev/references/deep.md": {
+      "type": "file",
+      "sha256": "2b8cdebdd5f5744d863fc315a42b48cec023521f46744209b8c5c952abccaf85"
+    },
+    ".agents/skills/sk-persona/SKILL.md": {
+      "type": "file",
+      "sha256": "bca1a3b5921ca47318d4916fe947ad69aec59b8cc800f54378c094113acc5a0c"
+    },
+    ".agents/skills/sk-persona/references/deep.md": {
+      "type": "file",
+      "sha256": "9f13966ba7530fa081f98f4b5830bf6207c2d2628fc7787ce0a4742055406a07"
+    },
+    ".agents/skills/sk-pm/SKILL.md": {
+      "type": "file",
+      "sha256": "4bc0ab371c8aec533525fb0550e19d7f747abb3cf8ae589dd1afe21f263905b1"
+    },
+    ".agents/skills/sk-pm/references/deep.md": {
+      "type": "file",
+      "sha256": "7f1c63bf1a908da9dee8ae7c6783963dddf26b52289b7332381fa3d21165ec46"
+    },
+    ".agents/skills/sk-pr/SKILL.md": {
+      "type": "file",
+      "sha256": "99c38c487e672ab42115e624f33a718f79c560299fbd3a0f28162b1b70d47bde"
+    },
+    ".agents/skills/sk-pr/references/deep.md": {
+      "type": "file",
+      "sha256": "fd1b4c9b8d808e63137976f92ed8fd433beb99abfc05fb5c88ca842658664b0c"
+    },
+    ".agents/skills/sk-qa/SKILL.md": {
+      "type": "file",
+      "sha256": "c52b15c3491683d50729ed51b1971f3a5cd04c4256c398955439cd2aca46e874"
+    },
+    ".agents/skills/sk-qa/references/deep.md": {
+      "type": "file",
+      "sha256": "94fb629455e84c68601c939c32848c06d0c25208e376cc2205f88ea517aabfaf"
+    },
+    ".agents/skills/sk-reflector/SKILL.md": {
+      "type": "file",
+      "sha256": "db3a2b3b15813c5f427620c2341e1ec3cd7c416e57d71f525e3bb830f359537c"
+    },
+    ".agents/skills/sk-retro/SKILL.md": {
+      "type": "file",
+      "sha256": "3c8f2a3478748ce2712494a33629fef5ae9ea2c8f7d3b6b70dfe665a40a86bd3"
+    },
+    ".agents/skills/sk-security/SKILL.md": {
+      "type": "file",
+      "sha256": "8df34947929685106a19c8a056047cd82b698bdfa6809f857be2cd8ead3fb218"
+    },
+    ".agents/skills/sk-security/references/deep.md": {
+      "type": "file",
+      "sha256": "5e41671f4f77d7abf21babeac4103d1a94cd63f1919cf7d22dc338bd98d32e13"
+    },
+    ".agents/skills/sk-setup/SKILL.md": {
+      "type": "file",
+      "sha256": "31f7be1b2061f7e9dcf019a616d9aaa32aba5238e5eadd1bf2d93d7054a47a96"
+    },
+    ".agents/skills/sk-verifier/SKILL.md": {
+      "type": "file",
+      "sha256": "bbf7b05550edac7a0ce7a51d69e1613b078aaaee96973803962e3b084343963a"
+    },
+    ".agents/skills/sk-verifier/references/deep.md": {
+      "type": "file",
+      "sha256": "beab1c1ce06c525dd2dd4469430f2906fcfdab9737d86bcbd5354933385e4c8b"
+    }
+  }
+}

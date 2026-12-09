@@ -3,3 +3,15 @@ dist/
 **/xcuserdata/
 *.xcworkspace/xcuserdata/
 .DS_Store
+*.db
+*.db-wal
+*.db-shm
+.mcp.json
+.claude/settings.local.json
+
+# Personal agent settings, team/blog writing guides, and local seed scripts
+ai-company/*
+!ai-company/README.example.md
+scripts/seed-*-team.py
+TODO.md
+outputs/

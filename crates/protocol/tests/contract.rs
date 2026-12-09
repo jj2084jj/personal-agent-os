@@ -188,11 +188,13 @@ fn runtime_auto_routing_and_quota_wire_backward_compat_and_round_trip() {
         serde_json::from_str::<serde_json::Value>(legacy_step_json).unwrap()
     );
 
-    // RoutingPreferencesWire defaults: complex_plan_confirm=true, cross_platform_fallback=false.
+    // RoutingPreferencesWire defaults: complex_plan_confirm=true, cross_platform_fallback=false, auto_compact=true.
     let prefs: RoutingPreferencesWire = serde_json::from_str("{}").unwrap();
     assert!(prefs.complex_plan_confirm);
     assert!(!prefs.cross_platform_fallback);
     assert!(prefs.cross_platform_priority.is_empty());
+    assert!(prefs.auto_compact_enabled);
+    assert_eq!(prefs.auto_compact_threshold_chars, pao_protocol::DEFAULT_AUTO_COMPACT_THRESHOLD_CHARS);
 
     for q in [Query::RefreshProviderQuotas, Query::RoutingPreferences] {
         let v = serde_json::to_value(&q).unwrap();
@@ -220,6 +222,7 @@ fn runtime_auto_routing_and_quota_wire_backward_compat_and_round_trip() {
             complex_plan_confirm: false,
             cross_platform_fallback: true,
             cross_platform_priority: vec!["claude-cli".into(), "agy-cli".into()],
+            ..RoutingPreferencesWire::default()
         },
     };
     assert_eq!(
@@ -269,6 +272,14 @@ fn runtime_auto_routing_and_quota_wire_backward_compat_and_round_trip() {
             representative_skill: None,
         },
         EventBody::WorkflowPlanResolved { plan_id: "plan-1".into(), approved: true },
+        EventBody::SessionCompacted {
+            compacted_messages: 14,
+            retained_messages: 6,
+            original_chars: 28_000,
+            compacted_chars: 7_800,
+            summary: "[목표·요구사항]\n- 핵심 요약".into(),
+            used_ai: true,
+        },
     ] {
         let v = serde_json::to_value(&ev).unwrap();
         assert_eq!(serde_json::from_value::<EventBody>(v).unwrap(), ev);
@@ -482,6 +493,7 @@ fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
                 depends_on: vec![],
                 input_contract: None,
                 output_contract: Some("keywords".into()),
+                verification_check: None,
             }],
             favorite: true,
             is_running: false,
@@ -489,6 +501,10 @@ fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
             total_steps: 1,
             active_session_id: None,
             active_step_title: None,
+            experimental: false,
+            kill_date: None,
+            target_success_rate_pct: None,
+            eval_summary: None,
         }],
         total_pending_review: 1,
     };
@@ -559,7 +575,26 @@ fn ai_office_and_unified_workflow_v1_backward_compat_and_round_trip() {
             favorite: Some(true),
         },
         Command::DeleteOfficeSchedule { schedule_id: "sched-1".into() },
-        Command::RunOfficeScheduleNow { schedule_id: "sched-1".into() },
+        Command::RunOfficeScheduleNow {
+            schedule_id: "sched-1".into(),
+            extra_prompt: Some("오늘 핵심 이슈 포함".into()),
+            session_id: None,
+        },
+        Command::CancelEmployeeRun { session_id: Uuid::nil() },
+        Command::ProposeEmployeeImprovement { schedule_id: "sched-1".into() },
+        Command::ApplyEmployeeImprovement { proposal_id: "prop-1".into() },
+        Command::RollbackEmployeeRevision { proposal_id: "prop-1".into() },
+        Command::DismissEmployeeImprovement { proposal_id: "prop-1".into() },
+        Command::RecordImpossibleEntry {
+            schedule_id: Some("sched-1".into()),
+            title: "캡차 통과".into(),
+            prompt: "로그인 후 캡차 해결".into(),
+            model_or_runtime: "claude-cli".into(),
+            failed_check: "captcha gate".into(),
+            root_cause: "env_constraint".into(),
+        },
+        Command::RerunImpossibleEntry { entry_id: "IMP-1".into(), model: Some("claude-sonnet-4-6".into()) },
+        Command::RetireExperimentalEmployee { schedule_id: "sched-1".into(), reason: "kill date reached".into() },
     ];
     for cmd in cmds {
         let v = serde_json::to_value(&cmd).unwrap();
@@ -683,6 +718,7 @@ fn office_access_level_v1_backward_compat_and_round_trip() {
             paired_at: 1700000001,
             office_access: level,
             local_cli_control: false,
+            account_access: false,
         };
         let v = serde_json::to_value(&device).unwrap();
         assert_eq!(v["office_access"], wire_str);
@@ -759,6 +795,7 @@ fn v21_remote_local_cli_control_wire_round_trip_and_defaults() {
         paired_at: 100,
         office_access: OfficeAccessLevel::Off,
         local_cli_control: true,
+        account_access: false,
     };
     let dev_json = serde_json::to_value(&enabled_dev).unwrap();
     assert_eq!(dev_json["local_cli_control"], true);

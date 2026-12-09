@@ -2,7 +2,7 @@
 //! recurring schedules (`ORCH-14`), and author-isolated blog drafts.
 
 use crate::{Error, Result, Store, parse_uuid};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use pao_protocol::{
     EmployeeSubtaskWire, OfficeFeedItemWire, OfficeRoomStatus, OfficeRoomWire, OfficeScheduleWire, OfficeSnapshotWire,
     OfficeSubtaskWire, OfficeTaskStatus, OfficeTaskWire, SessionId, SkillInfo, Uuid, WorkflowId,
@@ -22,7 +22,8 @@ const MAX_OFFICE_ROOM_SKILLS: usize = 32;
 const MAX_EMPLOYEE_SUBTASKS: usize = 24;
 
 const SCHEDULE_COLUMNS: &str = "id, room_id, name, prompt, representative_skill, cron_expr, enabled, \
-    last_run_at, next_run_at, last_status, last_task_id, avatar_key, subtasks_json, favorite";
+    last_run_at, next_run_at, last_status, last_task_id, avatar_key, subtasks_json, favorite, \
+    experimental, kill_date, target_success_rate_pct";
 
 const DEFAULT_ROOMS: &[(&str, &str, &str, &str)] = &[
     ("dev-room", "개발", "AI회사에 개발 직무를 담당한다.", "dev"),
@@ -237,6 +238,9 @@ pub(crate) fn ensure_office_schedules_columns(conn: &Connection) -> Result<()> {
         ("avatar_key", "ALTER TABLE office_schedules ADD COLUMN avatar_key TEXT NOT NULL DEFAULT ''"),
         ("subtasks_json", "ALTER TABLE office_schedules ADD COLUMN subtasks_json TEXT NOT NULL DEFAULT '[]'"),
         ("favorite", "ALTER TABLE office_schedules ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0"),
+        ("experimental", "ALTER TABLE office_schedules ADD COLUMN experimental INTEGER NOT NULL DEFAULT 0"),
+        ("kill_date", "ALTER TABLE office_schedules ADD COLUMN kill_date TEXT"),
+        ("target_success_rate_pct", "ALTER TABLE office_schedules ADD COLUMN target_success_rate_pct INTEGER"),
     ] {
         if !existing.contains(col) {
             conn.execute_batch(ddl)?;
@@ -283,6 +287,8 @@ fn sanitize_employee_subtasks(subtasks: &[EmployeeSubtaskWire]) -> Result<Vec<Em
             step.input_contract.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let output_contract =
             step.output_contract.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let verification_check =
+            step.verification_check.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         out.push(EmployeeSubtaskWire {
             id,
             title: eff_title,
@@ -291,6 +297,7 @@ fn sanitize_employee_subtasks(subtasks: &[EmployeeSubtaskWire]) -> Result<Vec<Em
             depends_on,
             input_contract,
             output_contract,
+            verification_check,
         });
     }
     Ok(out)
@@ -303,6 +310,9 @@ fn row_to_schedule(r: &Row<'_>) -> Result<OfficeScheduleWire> {
     let subtasks = parse_employee_subtasks(r.get(12)?, 12)?;
     let total_steps = subtasks.len() as u32;
     let favorite = r.get::<_, i64>(13)? != 0;
+    let experimental = r.get::<_, i64>(14)? != 0;
+    let kill_date = r.get::<_, Option<String>>(15)?.map(|s| parse_utc(s, 15)).transpose()?;
+    let target_success_rate_pct = r.get::<_, Option<i64>>(16)?.map(|v| v.clamp(0, 100) as u8);
     Ok(OfficeScheduleWire {
         id: r.get(0)?,
         room_id: r.get(1)?,
@@ -323,6 +333,10 @@ fn row_to_schedule(r: &Row<'_>) -> Result<OfficeScheduleWire> {
         total_steps,
         active_session_id: None,
         active_step_title: None,
+        experimental,
+        kill_date,
+        target_success_rate_pct,
+        eval_summary: None,
     })
 }
 
@@ -1079,7 +1093,7 @@ impl Store {
             .map_err(|err| invalid_input(format!("invalid cron expression `{cron_expr}`: {err}")))?;
 
         let next_run_at = if input.enabled {
-            Some(pao_core::next_scheduled_run(cron_expr, now).map_err(invalid_input)?)
+            Some(pao_core::next_scheduled_run_in_tz(cron_expr, now, &Local).map_err(invalid_input)?)
         } else {
             None
         };
@@ -1216,7 +1230,7 @@ impl Store {
         };
 
         let next_run_at = if enabled != 0 {
-            Some(pao_core::next_scheduled_run(&cron_expr, now).map_err(invalid_input)?)
+            Some(pao_core::next_scheduled_run_in_tz(&cron_expr, now, &Local).map_err(invalid_input)?)
         } else {
             None
         };
@@ -1233,6 +1247,45 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Recomputes `next_run_at` in the host's local timezone for enabled schedules whose
+    /// stored `next_run_at` is missing or still in the future (migrating legacy UTC schedules
+    /// on startup without dropping already-due runs).
+    pub fn refresh_future_office_schedules(&self, now: DateTime<Utc>) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let rows: Vec<(String, String, Option<DateTime<Utc>>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, cron_expr, next_run_at FROM office_schedules WHERE enabled = 1",
+            )?;
+            stmt.query_map([], |r| {
+                let next = r.get::<_, Option<String>>(2)?.map(|s| parse_utc(s, 2)).transpose()?;
+                Ok((r.get(0)?, r.get(1)?, next))
+            })?
+            .collect::<Result<Vec<_>>>()?
+        };
+
+        let mut updated = 0usize;
+        let now_str = format_utc(now);
+        for (id, cron_expr, stored_next) in rows {
+            // Preserve already-due schedules so the scheduler fires them immediately.
+            if stored_next.is_some_and(|next| next <= now) {
+                continue;
+            }
+            let Ok(expected) = pao_core::next_scheduled_run_in_tz(&cron_expr, now, &Local) else {
+                continue;
+            };
+            if stored_next != Some(expected) {
+                let next_str = format_utc(expected);
+                tx.execute(
+                    "UPDATE office_schedules SET next_run_at = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![&next_str, &now_str, &id],
+                )?;
+                updated += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     // ========================================================================
@@ -1328,11 +1381,18 @@ impl Store {
             stmt.query_map([OFFICE_FEED_MAX_ITEMS as i64], row_to_feed_item)?.collect::<Result<Vec<_>>>()?
         };
 
-        let schedules = {
+        let mut schedules = {
             let sql = format!("SELECT {SCHEDULE_COLUMNS} FROM office_schedules ORDER BY created_at ASC, id ASC");
             let mut stmt = self.conn.prepare(&sql)?;
             stmt.query_map([], row_to_schedule)?.collect::<Result<Vec<_>>>()?
         };
+        for sched in &mut schedules {
+            if let Ok(summary) = self.employee_eval_summary(&sched.id, sched.kill_date, sched.target_success_rate_pct)
+                && (summary.total_runs > 0 || summary.kill_date_overdue)
+            {
+                sched.eval_summary = Some(summary);
+            }
+        }
 
         Ok(OfficeSnapshotWire { rooms, tasks, feed, schedules, total_pending_review })
     }
@@ -1795,7 +1855,7 @@ mod tests {
             assert!(err.is_err(), "expected invalid cron `{bad_cron}` to fail");
         }
 
-        // Enabled schedule: daily at 09:00 UTC -> next run is 2026-12-05T09:00:00Z.
+        // Enabled schedule: daily at 09:00 local time.
         let enabled = store
             .save_office_schedule(
                 &OfficeScheduleInput {
@@ -1811,7 +1871,7 @@ mod tests {
                 t0,
             )
             .unwrap();
-        let expected_first = Utc.with_ymd_and_hms(2026, 12, 5, 9, 0, 0).unwrap();
+        let expected_first = pao_core::next_scheduled_run_in_tz("0 9 * * *", t0, &Local).unwrap();
         assert_eq!(enabled.next_run_at, Some(expected_first));
 
         // Disabled schedule: never due (`idle_llm_calls = 0`).
@@ -1832,16 +1892,16 @@ mod tests {
             .unwrap();
         assert!(disabled.next_run_at.is_none());
 
-        // Before 09:00 -> no due schedules.
-        let before = Utc.with_ymd_and_hms(2026, 12, 5, 8, 59, 59).unwrap();
+        // Before expected_first -> no due schedules.
+        let before = expected_first - chrono::Duration::seconds(1);
         assert!(store.due_office_schedules(before).unwrap().is_empty());
 
-        // At 09:00 -> exactly the enabled schedule is due.
+        // At expected_first -> exactly the enabled schedule is due.
         let due = store.due_office_schedules(expected_first).unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, enabled.id);
 
-        // Mark ran at 09:00 -> advances next_run_at to next day 09:00.
+        // Mark ran at expected_first -> advances next_run_at to next local 09:00.
         store.mark_office_schedule_ran(&enabled.id, expected_first, "ok", Some("task-123")).unwrap();
         assert!(store.due_office_schedules(expected_first).unwrap().is_empty());
 
@@ -1849,7 +1909,20 @@ mod tests {
         assert_eq!(reloaded.last_run_at, Some(expected_first));
         assert_eq!(reloaded.last_status.as_deref(), Some("ok"));
         assert_eq!(reloaded.last_task_id.as_deref(), Some("task-123"));
-        assert_eq!(reloaded.next_run_at, Some(Utc.with_ymd_and_hms(2026, 12, 6, 9, 0, 0).unwrap()));
+        let expected_second = pao_core::next_scheduled_run_in_tz("0 9 * * *", expected_first, &Local).unwrap();
+        assert_eq!(reloaded.next_run_at, Some(expected_second));
+
+        // Startup reconciliation repairs legacy wrong future next_run_at without dropping due runs.
+        let bogus_future = expected_first + chrono::Duration::hours(9);
+        store
+            .conn
+            .execute(
+                "UPDATE office_schedules SET next_run_at = ?1 WHERE id = ?2",
+                params![format_utc(bogus_future), &enabled.id],
+            )
+            .unwrap();
+        assert_eq!(store.refresh_future_office_schedules(expected_first).unwrap(), 1);
+        assert_eq!(store.get_office_schedule(&enabled.id).unwrap().unwrap().next_run_at, Some(expected_second));
 
         // Delete schedule.
         assert!(store.delete_office_schedule(&enabled.id).unwrap());
@@ -2078,6 +2151,7 @@ mod tests {
                         depends_on: vec![],
                         input_contract: Some("branch".into()),
                         output_contract: Some("test-report".into()),
+                        verification_check: None,
                     }],
                     favorite: Some(true),
                 },

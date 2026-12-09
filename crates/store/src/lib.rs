@@ -7,9 +7,13 @@ use std::fmt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod guides;
 mod office;
+mod office_eval;
 
+pub use guides::{GuideRecord, GuideStore, resolve_guides_db_path, validate_guide_key};
 pub use office::{BlogDraftInput, BlogDraftRecord, OFFICE_FEED_MAX_ITEMS, OfficeScheduleInput, WorkflowTaskUpsert};
+pub use office_eval::{EmployeeProposalInput, EmployeeRunInput, ImpossibleEntryInput, compute_employee_eval_summary};
 pub use rusqlite::Error;
 pub type Result<T> = rusqlite::Result<T>;
 
@@ -482,9 +486,12 @@ impl Store {
                 updated_at TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_blog_drafts_author_updated
-                ON blog_drafts (author_id, updated_at DESC);",
+                ON blog_drafts (author_id, updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_events_session_seq
+                ON events (session_id, seq);",
         )?;
         office::ensure_office_schedules_columns(&conn)?;
+        office_eval::ensure_office_eval_tables(&conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
     }
@@ -568,6 +575,29 @@ impl Store {
             .conn
             .prepare("SELECT seq, id, at, session_id, task_id, body FROM events WHERE seq > ?1 ORDER BY seq")?;
         stmt.query_map([seq as i64], |r| {
+            Ok(Event {
+                seq: r.get::<_, i64>(0)? as u64,
+                id: parse_uuid(r.get(1)?, 1)?,
+                at: r.get(2)?,
+                session_id: parse_uuid(r.get(3)?, 3)?,
+                task_id: r.get::<_, Option<String>>(4)?.map(|s| parse_uuid(s, 4)).transpose()?,
+                body: serde_json::from_str(&r.get::<_, String>(5)?)
+                    .map_err(|e| Error::FromSqlConversionFailure(5, Type::Text, Box::new(e)))?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Loads events for a single `session_id` strictly after `seq` using `idx_events_session_seq`,
+    /// avoiding O(all events) full-table scans on handoff, compaction, and employee evaluation.
+    pub fn session_events_after(&self, session_id: SessionId, seq: u64) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, id, at, session_id, task_id, body
+             FROM events
+             WHERE session_id = ?1 AND seq > ?2
+             ORDER BY seq",
+        )?;
+        stmt.query_map(params![session_id.to_string(), seq as i64], |r| {
             Ok(Event {
                 seq: r.get::<_, i64>(0)? as u64,
                 id: parse_uuid(r.get(1)?, 1)?,

@@ -12,6 +12,14 @@ app=target/ios-sim/AgentOS.app
 rm -rf "$app" && mkdir -p "$app"
 cp target/aarch64-apple-ios-sim/release/pao-mobile "$app/"
 sed 's/$(PRODUCT_BUNDLE_IDENTIFIER)/dev.pao.mobile/' apps/mobile/Info.plist > "$app/Info.plist"
+if [ -d ios/Assets.xcassets ]; then
+    partial="$(mktemp -t pao-icon-plist)"
+    xcrun actool ios/Assets.xcassets --compile "$app" --platform iphonesimulator \
+        --minimum-deployment-target 16.0 --app-icon AppIcon \
+        --output-partial-info-plist "$partial" >/dev/null
+    /usr/libexec/PlistBuddy -c "Merge $partial" "$app/Info.plist" >/dev/null
+    rm -f "$partial"
+fi
 codesign --force --sign - "$app"
 xcrun simctl install booted "$app"
 xcrun simctl launch booted dev.pao.mobile

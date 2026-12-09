@@ -58,3 +58,23 @@
 ./scripts/check.sh
 ```
 <!-- concept-to-spec:end -->
+
+## orch-kit 통합 및 스킬 우선순위
+
+이 저장소는 [jj2084jj/orch-kit](https://github.com/jj2084jj/orch-kit) v1.2.0 워크플로우 스킬(`sk-*`)과 PAO 고유 스킬(`pao-*`)을 함께 운용한다.
+
+### 스킬 우선순위 (중복 해소 규칙)
+
+- **Build-Plane 개발 워크플로우(6개 중복 역할)**: `orch-kit`의 `sk-*` 스킬을 우선 사용한다.
+  - `sk-pm` (← `pao-pm`), `sk-dev` (← `pao-developer`), `sk-qa` (← `pao-qa`), `sk-verifier` (← `pao-verifier`), `sk-security` (← `pao-security-reviewer`), `sk-reflector` (← `pao-reflector`)
+  - PAO 코드를 수정·감사할 때는 [.agents/local-overrides/pao-invariants.md](.agents/local-overrides/pao-invariants.md)의 PAO 고유 아키텍처·보안 불변식을 함께 적용한다.
+  - 기존 `pao-*` 스킬은 레거시 호환용으로 보존하며, 신규 작업에서는 `sk-*`를 기준으로 진행한다.
+- **PAO 전용 기획·정책·UI 스킬(비중복 4개)**: 기존 `pao-*` 스킬을 그대로 사용한다.
+  - `pao-policy-writer`, `pao-prd-writer`, `pao-ui-spec-writer`, `pao-ux-auditor`
+- **orch-kit 신규 추가 스킬(5개)**: 필요 시 직접 호출한다.
+  - `sk-setup`, `sk-persona`, `sk-arch`, `sk-retro`, `sk-pr`
+
+### orch-kit 업데이트 주의사항 (커스텀 파일 보호)
+
+- `.agents/orchestration/registry.json` (PAO Dual-Plane v4, `pao-core` 테스트가 직접 파싱)과 `.agents/rules/orchestration-core.md`는 PAO 커스텀 파일이므로 **`orch-kit update --force`를 절대 실행하지 않는다**.
+- 업스트림 동기화 시에는 `--force` 없이 업데이트한 뒤 `npx --yes github:jj2084jj/orch-kit doctor .`와 `npx --yes github:jj2084jj/orch-kit gate . --policy .orch-kit/gate-policy.json`으로 무결성을 검증한다.

@@ -12,7 +12,7 @@ use crate::{
     localize_error_message, new_subtask_row, render_progress_gauge,
 };
 use gpui::{
-    AnyElement, Context, Entity, Focusable, FontWeight, MouseButton, ScrollHandle, SharedString, Window, div,
+    AnyElement, Context, Entity, Focusable, FontWeight, MouseButton, SharedString, Window, deferred, div, hsla,
     prelude::*, px, relative,
 };
 use pao_client::facade::{AppIntent, AppSnapshot, FacadeError, OfficeTab, OfficeTaskFilter};
@@ -57,7 +57,6 @@ pub(crate) struct OfficeUiState {
     pub schedule_room_id: Option<String>,
     pub schedule_name_input: Entity<TextInput>,
     pub schedule_prompt_input: Entity<TextInput>,
-    pub schedule_prompt_scroll: ScrollHandle,
     pub schedule_representative_skill: Option<String>,
     pub schedule_cron_input: Entity<TextInput>,
     pub schedule_enabled: bool,
@@ -66,6 +65,8 @@ pub(crate) struct OfficeUiState {
     pub schedule_subtasks: Vec<SubtaskDraftRow>,
     pub schedule_form_error: Option<String>,
 
+    /// Task card IDs whose detail body (summary, artifacts, subtasks) is expanded (default collapsed).
+    pub expanded_task_cards: HashSet<String>,
     /// Task card IDs whose full multiline summary is expanded (`UX-09`).
     pub expanded_task_summaries: HashSet<String>,
     /// Schedule card IDs whose full multiline prompt is expanded (`UX-09`).
@@ -112,10 +113,6 @@ impl OfficeUiState {
             this.submit_office_schedule(window, cx);
         })
         .detach();
-        cx.observe(&schedule_prompt_input, |this, _, _| {
-            this.office_ui.schedule_prompt_scroll.scroll_to_bottom();
-        })
-        .detach();
 
         Self {
             show_room_editor: false,
@@ -141,7 +138,6 @@ impl OfficeUiState {
             schedule_room_id: None,
             schedule_name_input,
             schedule_prompt_input,
-            schedule_prompt_scroll: ScrollHandle::new(),
             schedule_representative_skill: None,
             schedule_cron_input,
             schedule_enabled: true,
@@ -149,6 +145,7 @@ impl OfficeUiState {
             schedule_avatar_key: default_employee_avatar_key(),
             schedule_subtasks: Vec::new(),
             schedule_form_error: None,
+            expanded_task_cards: HashSet::new(),
             expanded_task_summaries: HashSet::new(),
             expanded_schedule_prompts: HashSet::new(),
         }
@@ -184,11 +181,12 @@ fn filter_button_label(filter: OfficeTaskFilter) -> &'static str {
 }
 
 fn format_hhmm(at: DateTime<Utc>) -> String {
-    at.format("%H:%M").to_string()
+    at.with_timezone(&chrono::Local).format("%H:%M").to_string()
 }
 
 fn format_schedule_time(at: Option<DateTime<Utc>>) -> String {
-    at.map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_else(|| "미예약".into())
+    at.map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "미예약".into())
 }
 
 impl ChatApp {
@@ -360,6 +358,28 @@ impl ChatApp {
         self.office_ui.schedule_cron_input.update(cx, |inp, cx| inp.set_text(&cron, window, cx));
         window.focus(&self.office_ui.schedule_name_input.read(cx).focus_handle(cx), cx);
         cx.notify();
+    }
+
+    fn duplicate_office_schedule(&mut self, sched: &OfficeScheduleWire, cx: &mut Context<Self>) {
+        let copy_name = format!("{} (복사)", sched.name.trim());
+        let intent = AppIntent::SaveOfficeSchedule {
+            schedule_id: None,
+            room_id: sched.room_id.clone(),
+            name: copy_name.clone(),
+            prompt: sched.prompt.clone(),
+            representative_skill: sched.representative_skill.clone(),
+            cron_expr: sched.cron_expr.clone(),
+            enabled: false,
+            avatar_key: Some(sched.avatar_key.clone()),
+            subtasks: sched.subtasks.clone(),
+            favorite: Some(sched.favorite),
+        };
+        let toast = if sched.enabled {
+            format!("'{copy_name}' 직원을 복사했습니다 (중복 실행 방지를 위해 수시 호출로 등록)")
+        } else {
+            format!("'{copy_name}' 직원을 복사했습니다")
+        };
+        self.dispatch_office_intent(intent, Some(&toast), cx);
     }
 
     fn submit_office_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -646,7 +666,7 @@ impl ChatApp {
         let tab_body = can_read.then(|| match active_tab {
             OfficeTab::Office => self.office_rooms_tab(compact, can_manage, snap, window, cx),
             OfficeTab::WorkStatus => self.office_work_status_tab(compact, can_manage, snap, window, cx),
-            OfficeTab::Schedules => self.office_schedules_tab(compact, can_manage, snap, window, cx),
+            OfficeTab::Schedules => self.office_schedules_tab(compact, can_manage, snap, cx),
         });
 
         div()
@@ -774,8 +794,6 @@ impl ChatApp {
 
         let editor =
             (can_manage && self.office_ui.show_room_editor).then(|| self.office_room_editor(compact, window, cx));
-        let sched_editor = (can_manage && self.office_ui.show_schedule_editor)
-            .then(|| self.office_schedule_editor(compact, snap, window, cx));
 
         let rooms_grid: AnyElement = if snap.office.rooms.is_empty() {
             div()
@@ -826,7 +844,6 @@ impl ChatApp {
             .child(pending_banner)
             .child(toolbar)
             .when_some(editor, |d, ed| d.child(ed))
-            .when_some(sched_editor, |d, ed| d.child(ed))
             .child(rooms_grid)
             .into_any_element()
     }
@@ -1584,16 +1601,9 @@ impl ChatApp {
         };
         let done_count = task.subtasks.iter().filter(|s| s.done).count();
         let total_count = task.subtasks.len();
-        let progress_ratio = if total_count == 0 { 0.0 } else { done_count as f32 / total_count as f32 };
-        let is_adding_subtask = self.office_ui.active_subtask_task_id.as_deref() == Some(task.id.as_str());
-        let task_id_for_add = task.id.clone();
-
-        let status_actions = [
-            OfficeTaskStatus::InProgress,
-            OfficeTaskStatus::AwaitingReview,
-            OfficeTaskStatus::OnHold,
-            OfficeTaskStatus::Done,
-        ];
+        let is_expanded = self.office_ui.expanded_task_cards.contains(&task.id);
+        let tid_card_toggle = task.id.clone();
+        let tid_btn_toggle = task.id.clone();
 
         div()
             .id(SharedString::from(format!("office-task-card-{}", task.id)))
@@ -1609,6 +1619,7 @@ impl ChatApp {
             .gap_3()
             .child(
                 div()
+                    .id(SharedString::from(format!("office-task-header-{}", task.id)))
                     .w_full()
                     .min_w_0()
                     .flex()
@@ -1616,6 +1627,13 @@ impl ChatApp {
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.office_ui.expanded_task_cards.remove(&tid_card_toggle) {
+                            this.office_ui.expanded_task_cards.insert(tid_card_toggle.clone());
+                        }
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .flex()
@@ -1651,31 +1669,94 @@ impl ChatApp {
                                     .text_xs()
                                     .text_color(t.text_secondary)
                                     .child(room_name.to_string()),
-                            ),
-                    )
-                    .when(can_manage, |row| {
-                        row.child(div().flex().flex_wrap().items_center().gap_1().children(
-                            status_actions.into_iter().map(|st| {
-                                let active = task.status == st;
-                                let tid = task.id.clone();
-                                self.chip(
-                                    compact,
-                                    format!("office-task-status-{}-{st:?}", task.id),
-                                    task_status_label(st),
-                                    active,
-                                    cx,
-                                    move |this, _, cx| {
-                                        this.dispatch_office_intent(
-                                            AppIntent::UpdateOfficeTaskStatus { task_id: tid.clone(), status: st },
-                                            Some("업무 상태를 변경했습니다"),
-                                            cx,
-                                        );
-                                    },
+                            )
+                            .when(total_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(RADIUS_PILL))
+                                        .bg(t.surface_panel)
+                                        .text_xs()
+                                        .text_color(t.text_muted)
+                                        .child(format!("{done_count}/{total_count}")),
                                 )
                             }),
-                        ))
-                    }),
+                    )
+                    .child(self.office_icon_btn(
+                        compact,
+                        format!("office-task-toggle-{}", task.id),
+                        if is_expanded { LucideIcon::ChevronUp } else { LucideIcon::ChevronDown },
+                        if is_expanded { "접기" } else { "펼치기" },
+                        false,
+                        cx,
+                        move |this, _, cx| {
+                            if !this.office_ui.expanded_task_cards.remove(&tid_btn_toggle) {
+                                this.office_ui.expanded_task_cards.insert(tid_btn_toggle.clone());
+                            }
+                            cx.notify();
+                        },
+                    )),
             )
+            .when(is_expanded, |card| {
+                card.child(self.office_task_card_details(compact, can_manage, task, window, cx))
+            })
+            .into_any_element()
+    }
+
+    /// Collapsible detail body for a single task card in `업무 현황` (collapsed by default).
+    fn office_task_card_details(
+        &self,
+        compact: bool,
+        can_manage: bool,
+        task: &OfficeTaskWire,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let done_count = task.subtasks.iter().filter(|s| s.done).count();
+        let total_count = task.subtasks.len();
+        let progress_ratio = if total_count == 0 { 0.0 } else { done_count as f32 / total_count as f32 };
+        let is_adding_subtask = self.office_ui.active_subtask_task_id.as_deref() == Some(task.id.as_str());
+        let task_id_for_add = task.id.clone();
+        let status_actions = [
+            OfficeTaskStatus::InProgress,
+            OfficeTaskStatus::AwaitingReview,
+            OfficeTaskStatus::OnHold,
+            OfficeTaskStatus::Done,
+        ];
+
+        div()
+            .w_full()
+            .min_w_0()
+            .pt_2()
+            .border_t_1()
+            .border_color(t.border_subtle)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(can_manage, |col| {
+                col.child(div().flex().flex_wrap().items_center().gap_1().children(status_actions.into_iter().map(
+                    |st| {
+                        let active = task.status == st;
+                        let tid = task.id.clone();
+                        self.chip(
+                            compact,
+                            format!("office-task-status-{}-{st:?}", task.id),
+                            task_status_label(st),
+                            active,
+                            cx,
+                            move |this, _, cx| {
+                                this.dispatch_office_intent(
+                                    AppIntent::UpdateOfficeTaskStatus { task_id: tid.clone(), status: st },
+                                    Some("업무 상태를 변경했습니다"),
+                                    cx,
+                                );
+                            },
+                        )
+                    },
+                )))
+            })
             .when(!task.summary.trim().is_empty(), |col| {
                 let (summary_preview, summary_truncated) =
                     crate::preview_two_lines(&task.summary, if compact { 38 } else { 76 });
@@ -1778,97 +1859,126 @@ impl ChatApp {
                     .border_color(t.border_subtle)
                     .bg(t.surface_panel)
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
                     .child(
                         div()
-                            .id(SharedString::from(format!("office-subtask-check-{}", sub.id)))
-                            .flex_none()
+                            .w_full()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(compact, |d| d.w(px(32.)).h(px(32.)))
-                            .when(can_manage, |d| {
-                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                    this.dispatch_office_intent(
-                                        AppIntent::ToggleOfficeSubtask {
-                                            task_id: tid_toggle.clone(),
-                                            subtask_id: sid_toggle.clone(),
-                                            done: next_done,
-                                        },
-                                        None,
-                                        cx,
-                                    );
-                                }))
-                            })
-                            .child(lucide_icon(
-                                if sub.done { LucideIcon::CheckCircle } else { LucideIcon::Circle },
-                                16.0,
-                                if sub.done { t.status_ok } else { t.text_muted },
-                            )),
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("office-subtask-check-{}", sub.id)))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(compact, |d| d.w(px(28.)).h(px(28.)))
+                                    .when(can_manage, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dispatch_office_intent(
+                                                AppIntent::ToggleOfficeSubtask {
+                                                    task_id: tid_toggle.clone(),
+                                                    subtask_id: sid_toggle.clone(),
+                                                    done: next_done,
+                                                },
+                                                None,
+                                                cx,
+                                            );
+                                        }))
+                                    })
+                                    .child(lucide_icon(
+                                        if sub.done { LucideIcon::CheckCircle } else { LucideIcon::Circle },
+                                        16.0,
+                                        if sub.done { t.status_ok } else { t.text_muted },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(if sub.done { t.text_muted } else { t.text_primary })
+                                    .when(sub.done, |d| d.line_through())
+                                    .child(sub.title.clone()),
+                            ),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(if sub.done { t.text_muted } else { t.text_primary })
-                            .when(sub.done, |d| d.line_through())
-                            .child(sub.title.clone()),
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(!sub.assignee.trim().is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(RADIUS_PILL))
+                                                .bg(t.surface_strong)
+                                                .text_xs()
+                                                .text_color(t.text_secondary)
+                                                .child(sub.assignee.clone()),
+                                        )
+                                    })
+                                    .child(div().text_xs().text_color(t.text_muted).child(time_str)),
+                            )
+                            .when(can_manage, |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(self.office_icon_btn(
+                                            compact,
+                                            format!("office-subtask-act-{}", sub.id),
+                                            if sub.done { LucideIcon::RotateCcw } else { LucideIcon::CheckCircle },
+                                            if sub.done { "되돌리기" } else { "확인" },
+                                            false,
+                                            cx,
+                                            move |this, _, cx| {
+                                                this.dispatch_office_intent(
+                                                    AppIntent::ToggleOfficeSubtask {
+                                                        task_id: tid_btn.clone(),
+                                                        subtask_id: sid_btn.clone(),
+                                                        done: next_done,
+                                                    },
+                                                    None,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child(self.office_icon_btn(
+                                            compact,
+                                            format!("office-subtask-del-{}", sub.id),
+                                            LucideIcon::Trash2,
+                                            "삭제",
+                                            true,
+                                            cx,
+                                            move |this, _, cx| {
+                                                this.dispatch_office_intent(
+                                                    AppIntent::DeleteOfficeSubtask {
+                                                        task_id: tid_del.clone(),
+                                                        subtask_id: sid_del.clone(),
+                                                    },
+                                                    Some("하위 작업을 삭제했습니다"),
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                )
+                            }),
                     )
-                    .when(!sub.assignee.trim().is_empty(), |row| {
-                        row.child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(RADIUS_PILL))
-                                .bg(t.surface_strong)
-                                .text_xs()
-                                .text_color(t.text_secondary)
-                                .child(sub.assignee.clone()),
-                        )
-                    })
-                    .child(div().text_xs().text_color(t.text_muted).child(time_str))
-                    .when(can_manage, |row| {
-                        row.child(self.office_icon_btn(
-                            compact,
-                            format!("office-subtask-act-{}", sub.id),
-                            if sub.done { LucideIcon::RotateCcw } else { LucideIcon::CheckCircle },
-                            if sub.done { "되돌리기" } else { "확인" },
-                            false,
-                            cx,
-                            move |this, _, cx| {
-                                this.dispatch_office_intent(
-                                    AppIntent::ToggleOfficeSubtask {
-                                        task_id: tid_btn.clone(),
-                                        subtask_id: sid_btn.clone(),
-                                        done: next_done,
-                                    },
-                                    None,
-                                    cx,
-                                );
-                            },
-                        ))
-                        .child(self.office_icon_btn(
-                            compact,
-                            format!("office-subtask-del-{}", sub.id),
-                            LucideIcon::Trash2,
-                            "삭제",
-                            true,
-                            cx,
-                            move |this, _, cx| {
-                                this.dispatch_office_intent(
-                                    AppIntent::DeleteOfficeSubtask {
-                                        task_id: tid_del.clone(),
-                                        subtask_id: sid_del.clone(),
-                                    },
-                                    Some("하위 작업을 삭제했습니다"),
-                                    cx,
-                                );
-                            },
-                        ))
-                    })
             })))
             .when(can_manage, |col| {
                 if is_adding_subtask {
@@ -2062,7 +2172,6 @@ impl ChatApp {
         compact: bool,
         can_manage: bool,
         snap: &AppSnapshot,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
@@ -2114,9 +2223,6 @@ impl ChatApp {
                 ))
             });
 
-        let editor = (can_manage && self.office_ui.show_schedule_editor)
-            .then(|| self.office_schedule_editor(compact, snap, window, cx));
-
         let list = div()
             .w_full()
             .min_w_0()
@@ -2152,12 +2258,11 @@ impl ChatApp {
             .gap_3()
             .child(safety_banner)
             .child(toolbar)
-            .when_some(editor, |d, form| d.child(form))
             .child(list)
             .into_any_element()
     }
 
-    fn office_schedule_editor(
+    pub(crate) fn office_schedule_editor_modal(
         &self,
         compact: bool,
         snap: &AppSnapshot,
@@ -2174,25 +2279,17 @@ impl ChatApp {
             .or_else(|| snap.office.rooms.first().map(|r| r.id.as_str()));
         let current_cron = self.office_ui.schedule_cron_input.read(cx).text().trim().to_string();
 
-        div()
-            .id("office-schedule-editor")
-            .w_full()
-            .min_w_0()
-            .p_4()
-            .rounded(px(RADIUS_CARD_XL))
-            .border_1()
-            .border_color(t.border_focus)
-            .bg(t.surface_elevated)
+        let header = div()
+            .flex_none()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(t.border_subtle)
             .flex()
-            .flex_col()
-            .gap_3()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
                         div()
                             .flex()
                             .items_center()
@@ -2211,53 +2308,83 @@ impl ChatApp {
                                     "새 직원(업무) 등록"
                                 },
                             )),
-                    )
-                    .when_some(self.office_ui.editing_schedule_id.clone(), |row, sid| {
-                        let sid_run = sid.clone();
-                        let sid_del = sid;
-                        row.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(self.office_icon_btn(
-                                    compact,
-                                    "office-sched-editor-run",
-                                    LucideIcon::Play,
-                                    "지금 실행",
-                                    false,
-                                    cx,
-                                    move |this, _, cx| {
-                                        this.dispatch_office_intent(
-                                            AppIntent::RunOfficeScheduleNow { schedule_id: sid_run.clone() },
-                                            Some("직원 업무 즉시 실행을 요청했습니다"),
-                                            cx,
-                                        );
-                                    },
-                                ))
-                                .child(self.office_icon_btn(
-                                    compact,
-                                    "office-sched-editor-del",
-                                    LucideIcon::Trash2,
-                                    "삭제",
-                                    true,
-                                    cx,
-                                    move |this, _, cx| {
-                                        if this.dispatch_office_intent(
-                                            AppIntent::DeleteOfficeSchedule { schedule_id: sid_del.clone() },
-                                            Some("직원을 삭제했습니다"),
-                                            cx,
-                                        ) {
-                                            this.office_ui.show_schedule_editor = false;
-                                            this.office_ui.editing_schedule_id = None;
-                                            this.office_ui.schedule_subtasks.clear();
-                                            cx.notify();
-                                        }
-                                    },
-                                )),
-                        )
-                    }),
             )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when_some(self.office_ui.editing_schedule_id.clone(), |btns, sid| {
+                        let sid_run = sid.clone();
+                        let sched_for_copy = snap.office.schedules.iter().find(|s| s.id == sid).cloned();
+                        let sid_del = sid;
+                        btns.child(self.office_icon_btn(
+                            compact,
+                            "office-sched-editor-run",
+                            LucideIcon::Play,
+                            "지금 실행",
+                            false,
+                            cx,
+                            move |this, _, cx| {
+                                this.dispatch_office_intent(
+                                    AppIntent::RunOfficeScheduleNow { schedule_id: sid_run.clone() },
+                                    Some("직원 업무 즉시 실행을 요청했습니다"),
+                                    cx,
+                                );
+                            },
+                        ))
+                        .when_some(sched_for_copy, |btns, sched_copy| {
+                            btns.child(self.office_icon_btn(
+                                compact,
+                                "office-sched-editor-copy",
+                                LucideIcon::Copy,
+                                "복사",
+                                false,
+                                cx,
+                                move |this, _, cx| {
+                                    this.duplicate_office_schedule(&sched_copy, cx);
+                                },
+                            ))
+                        })
+                        .child(self.office_icon_btn(
+                            compact,
+                            "office-sched-editor-del",
+                            LucideIcon::Trash2,
+                            "삭제",
+                            true,
+                            cx,
+                            move |this, _, cx| {
+                                if this.dispatch_office_intent(
+                                    AppIntent::DeleteOfficeSchedule { schedule_id: sid_del.clone() },
+                                    Some("직원을 삭제했습니다"),
+                                    cx,
+                                ) {
+                                    this.office_ui.show_schedule_editor = false;
+                                    this.office_ui.editing_schedule_id = None;
+                                    this.office_ui.schedule_subtasks.clear();
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    })
+                    .child(self.btn_secondary(compact, "office-schedule-close-x", "닫기", cx, |this, _, cx| {
+                        this.office_ui.show_schedule_editor = false;
+                        this.office_ui.editing_schedule_id = None;
+                        this.office_ui.schedule_form_error = None;
+                        cx.notify();
+                    })),
+            );
+
+        let body = div()
+            .id("office-schedule-editor")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
             .child(self.avatar_picker(
                 SubtaskEditorTarget::OfficeSchedule,
                 &self.office_ui.schedule_avatar_key,
@@ -2298,8 +2425,6 @@ impl ChatApp {
             .child(self.multiline_field(
                 "office-schedule-prompt-scroll",
                 &self.office_ui.schedule_prompt_input,
-                &self.office_ui.schedule_prompt_scroll,
-                px(120.),
                 window,
                 cx,
             ))
@@ -2368,7 +2493,7 @@ impl ChatApp {
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(div().text_xs().text_color(t.text_secondary).child("실행 주기 (Cron)"))
+                        .child(div().text_xs().text_color(t.text_secondary).child("실행 주기 (Cron · 로컬 시간 기준)"))
                         .child(div().flex().flex_wrap().gap_1p5().children(CRON_PRESETS.iter().map(
                             |&(label, expr)| {
                                 let active = current_cron == expr;
@@ -2405,7 +2530,17 @@ impl ChatApp {
                     this.office_ui.schedule_favorite = !this.office_ui.schedule_favorite;
                     cx.notify();
                 },
-            )))
+            )));
+
+        let footer = div()
+            .flex_none()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(t.border_subtle)
+            .flex()
+            .flex_col()
+            .gap_2()
             .when_some(self.office_ui.schedule_form_error.clone(), |d, err| {
                 d.child(div().text_xs().text_color(t.text_danger).child(err))
             })
@@ -2413,18 +2548,54 @@ impl ChatApp {
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
+                    .justify_end()
                     .gap_2()
-                    .child(self.btn_primary(compact, "office-schedule-save", "저장", cx, |this, window, cx| {
-                        this.submit_office_schedule(window, cx);
-                    }))
                     .child(self.btn_secondary(compact, "office-schedule-cancel", "취소", cx, |this, _, cx| {
                         this.office_ui.show_schedule_editor = false;
                         this.office_ui.editing_schedule_id = None;
                         this.office_ui.schedule_form_error = None;
                         cx.notify();
+                    }))
+                    .child(self.btn_primary(compact, "office-schedule-save", "저장", cx, |this, window, cx| {
+                        this.submit_office_schedule(window, cx);
                     })),
-            )
-            .into_any_element()
+            );
+
+        deferred(
+            div()
+                .id("office-schedule-editor-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(hsla(0., 0., 0., 0.45))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("office-schedule-editor-modal")
+                        .w_full()
+                        .max_w(px(700.))
+                        .h(relative(0.88))
+                        .max_h(relative(0.9))
+                        .rounded(px(RADIUS_CARD_XL))
+                        .border_1()
+                        .border_color(t.border_strong)
+                        .bg(t.surface_elevated)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .child(header)
+                        .child(body)
+                        .child(footer),
+                ),
+        )
+        .with_priority(35)
+        .into_any_element()
     }
 
     fn office_schedule_card(
@@ -2597,7 +2768,37 @@ impl ChatApp {
                     )
                     .child(format!("다음 실행: {}", format_schedule_time(sched.next_run_at)))
                     .child(format!("최근 실행: {}", format_schedule_time(sched.last_run_at)))
-                    .when_some(sched.last_status.clone(), |row, st| row.child(format!("최근 결과: {st}"))),
+                    .when_some(sched.last_status.clone(), |row, st| row.child(format!("최근 결과: {st}")))
+                    .when(sched.is_running, |row| {
+                        let step_label = sched.active_step_title.as_deref().unwrap_or("실행 중");
+                        row.child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_accent)
+                                .child(format!("작업 중: {step_label}")),
+                        )
+                    })
+                    .when_some(sched.eval_summary.clone(), |row, sum| {
+                        let flag = if sum.kill_date_overdue {
+                            " · Kill Date 만료"
+                        } else if sum.needs_improvement {
+                            " · 개선 권장"
+                        } else {
+                            ""
+                        };
+                        row.child(
+                            div()
+                                .text_color(if sum.kill_date_overdue || sum.needs_improvement {
+                                    t.text_danger
+                                } else {
+                                    t.text_secondary
+                                })
+                                .child(format!(
+                                    "성공률 {}% · Revert {}% ({}회){}",
+                                    sum.success_rate_pct, sum.revert_rate_pct, sum.total_runs, flag
+                                )),
+                        )
+                    }),
             )
             .when(can_manage, |col| {
                 col.child(
@@ -2680,6 +2881,36 @@ impl ChatApp {
                                 );
                             },
                         ))
+                        .child({
+                            let sched_eval_id = sched.id.clone();
+                            self.office_icon_btn(
+                                compact,
+                                format!("office-sched-improve-{}", sched.id),
+                                LucideIcon::Sliders,
+                                "개선안",
+                                false,
+                                cx,
+                                move |this, _, cx| {
+                                    this.dispatch_office_intent(
+                                        AppIntent::ProposeEmployeeImprovement { schedule_id: sched_eval_id.clone() },
+                                        Some("직원 실행 이력 기반 절차 개선안을 생성했습니다"),
+                                        cx,
+                                    );
+                                },
+                            )
+                        })
+                        .child({
+                            let sched_copy = sched.clone();
+                            self.office_icon_btn(
+                                compact,
+                                format!("office-sched-copy-{}", sched.id),
+                                LucideIcon::Copy,
+                                "복사",
+                                false,
+                                cx,
+                                move |this, _, cx| this.duplicate_office_schedule(&sched_copy, cx),
+                            )
+                        })
                         .child(self.office_icon_btn(
                             compact,
                             format!("office-sched-edit-{}", sched.id),

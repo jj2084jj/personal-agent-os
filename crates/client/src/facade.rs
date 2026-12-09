@@ -418,6 +418,10 @@ pub struct UserPreferencesVm {
     pub cross_platform_fallback: bool,
     /// Explicit priority list of approved profile IDs allowed for cross-platform fallback (`ORCH-09`).
     pub cross_platform_priority: Vec<String>,
+    /// Automatically compact long sessions into a structured core state + recent turns.
+    pub auto_compact_enabled: bool,
+    /// Cumulative character threshold triggering automatic session compaction.
+    pub auto_compact_threshold_chars: u32,
 }
 
 impl Default for UserPreferencesVm {
@@ -432,6 +436,8 @@ impl Default for UserPreferencesVm {
             complex_plan_confirm: true,
             cross_platform_fallback: false,
             cross_platform_priority: Vec::new(),
+            auto_compact_enabled: true,
+            auto_compact_threshold_chars: DEFAULT_AUTO_COMPACT_THRESHOLD_CHARS,
         }
     }
 }
@@ -443,6 +449,8 @@ impl UserPreferencesVm {
             complex_plan_confirm: self.complex_plan_confirm,
             cross_platform_fallback: self.cross_platform_fallback,
             cross_platform_priority: self.cross_platform_priority.clone(),
+            auto_compact_enabled: self.auto_compact_enabled,
+            auto_compact_threshold_chars: self.auto_compact_threshold_chars,
         }
     }
 
@@ -451,6 +459,8 @@ impl UserPreferencesVm {
         self.complex_plan_confirm = prefs.complex_plan_confirm;
         self.cross_platform_fallback = prefs.cross_platform_fallback;
         self.cross_platform_priority = prefs.cross_platform_priority.clone();
+        self.auto_compact_enabled = prefs.auto_compact_enabled;
+        self.auto_compact_threshold_chars = prefs.auto_compact_threshold_chars;
     }
 }
 
@@ -691,6 +701,11 @@ pub enum AppIntent {
         id: String,
         enabled: bool,
     },
+    /// Owner only: enables or revokes access to registered host accounts (`AI관리 > 계정`) for a paired device.
+    SetDeviceAccountAccess {
+        id: String,
+        enabled: bool,
+    },
     /// Requests Mac recent projects and base directories when `is_owner || local_cli_control` (`UX-13`).
     LoadLocalWorkspaces,
     SaveAccount {
@@ -699,6 +714,10 @@ pub enum AppIntent {
         password: Option<String>,
     },
     DeleteAccount(String),
+    SaveProviderApiKey {
+        profile_id: String,
+        api_key: String,
+    },
     InstallSkill(PathBuf),
     SetSkillEnabled {
         id: String,
@@ -808,6 +827,37 @@ pub enum AppIntent {
     /// Owner only: immediately triggers an AI Office schedule run (`UX-07`, `ORCH-18`).
     RunOfficeScheduleNow {
         schedule_id: String,
+    },
+    /// Owner only: runs an AI Office employee with an optional additional user prompt
+    /// inside `session_id` (or creates a dedicated session when `None`).
+    RunOfficeScheduleWithPrompt {
+        schedule_id: String,
+        extra_prompt: Option<String>,
+        session_id: Option<SessionId>,
+    },
+    CancelEmployeeRun {
+        session_id: SessionId,
+    },
+    /// Generates an evaluation-backed procedure improvement proposal for an AI Employee.
+    ProposeEmployeeImprovement {
+        schedule_id: String,
+    },
+    /// Applies a pending improvement proposal to an AI Employee.
+    ApplyEmployeeImprovement {
+        proposal_id: String,
+    },
+    /// Rolls back an applied improvement revision to its previous snapshot.
+    RollbackEmployeeRevision {
+        proposal_id: String,
+    },
+    /// Dismisses a pending improvement proposal.
+    DismissEmployeeImprovement {
+        proposal_id: String,
+    },
+    /// Retires an experimental employee that missed its Kill Date threshold.
+    RetireExperimentalEmployee {
+        schedule_id: String,
+        reason: String,
     },
     /// Compresses a chat session into a sequential employee subtask draft (`UX-11`).
     RequestEmployeeDraftFromChat {
@@ -1134,6 +1184,8 @@ pub struct AppOverviewVm {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSnapshot {
     pub connected: bool,
+    /// `true` while initial host backlog replay is still catching up to `welcome_latest_seq`.
+    pub syncing_history: bool,
     pub is_owner: bool,
     pub office_access: OfficeAccessLevel,
     pub local_cli_control: bool,
@@ -1214,6 +1266,7 @@ pub struct AppFacade<T: CommandTransport = Connection> {
     selected_session: Option<SessionId>,
     pending_create: Option<CommandId>,
     pending_create_mode: Option<SessionMode>,
+    pending_create_profile: Option<(AgentKind, String, Option<String>)>,
     pending_create_send: Option<PendingCreateSend>,
     pending_send_sessions: HashMap<SessionId, (CommandId, bool)>,
     section: AppSection,
@@ -1252,6 +1305,7 @@ impl<T: CommandTransport> AppFacade<T> {
             selected_session: None,
             pending_create: None,
             pending_create_mode: None,
+            pending_create_profile: None,
             pending_create_send: None,
             pending_send_sessions: HashMap::new(),
             section: AppSection::Chat,
@@ -1286,6 +1340,11 @@ impl<T: CommandTransport> AppFacade<T> {
     /// Attaches or replaces the transport (e.g. after mobile onboarding).
     pub fn attach_transport(&mut self, transport: T) {
         self.transport = Some(transport);
+    }
+
+    /// Returns `true` while initial host backlog replay has not yet reached `welcome_latest_seq`.
+    pub fn is_replaying(&self) -> bool {
+        self.welcome_latest_seq > 0 && self.state.last_seq < self.welcome_latest_seq
     }
 
     /// Applies an incoming host/connection event and keeps selection consistent.
@@ -1327,6 +1386,7 @@ impl<T: CommandTransport> AppFacade<T> {
                     self.session_modes.insert(*sid, mode);
                 }
                 if let Some(pending) = self.pending_create_send.take() {
+                    self.pending_create_profile = None;
                     if let Some(profile_id) =
                         pending.profile_id.filter(|pid| pid != default_profile_for_agent(pending.agent))
                     {
@@ -1339,6 +1399,10 @@ impl<T: CommandTransport> AppFacade<T> {
                     if let Ok(send_id) = self.send_cmd(Command::SendMessage { session_id: *sid, text: pending.text }) {
                         self.pending_send_sessions.insert(*sid, (send_id, false));
                     }
+                } else if let Some((agent, profile_id, model)) = self.pending_create_profile.take()
+                    && profile_id != default_profile_for_agent(agent)
+                {
+                    let _ = self.send_cmd(Command::SwitchProvider { session_id: *sid, profile_id, model });
                 }
             }
             ClientEvent::Host(HostMsg::Event(Event { session_id, body: EventBody::SessionCreated { .. }, .. }))
@@ -1348,9 +1412,11 @@ impl<T: CommandTransport> AppFacade<T> {
                 self.session_modes.entry(*session_id).or_insert(default_mode);
             }
             ClientEvent::Disconnected { .. } => {
+                self.welcome_latest_seq = 0;
                 self.pending_send_sessions.clear();
                 self.pending_create = None;
                 self.pending_create_mode = None;
+                self.pending_create_profile = None;
                 self.pending_create_send = None;
                 self.pending_upload_grant_query = None;
                 self.cached_upload_grant = None;
@@ -1394,6 +1460,38 @@ impl<T: CommandTransport> AppFacade<T> {
                     message.clone(),
                     employee_id.clone(),
                     room_id.clone(),
+                    is_live,
+                );
+            }
+            ClientEvent::Host(HostMsg::Event(Event {
+                seq,
+                id,
+                session_id,
+                body: EventBody::SessionCompacted {
+                    compacted_messages,
+                    retained_messages,
+                    original_chars,
+                    compacted_chars,
+                    ..
+                },
+                ..
+            })) => {
+                let is_live = *seq == 0 || *seq > self.welcome_latest_seq;
+                let reduction_pct = if *original_chars > 0 {
+                    let saved = original_chars.saturating_sub(*compacted_chars) as u64;
+                    ((saved * 100) / (*original_chars as u64)).min(99)
+                } else {
+                    70
+                };
+                let label = self.session_alert_label(*session_id);
+                self.record_session_alert(
+                    *id,
+                    *session_id,
+                    SessionAlertKind::Completed,
+                    format!("{label} · 대화 자동 압축 ({reduction_pct}% 절감)"),
+                    format!("{compacted_messages}개 메시지 핵심 요약 완료 · 최근 {retained_messages}개 원문 유지"),
+                    None,
+                    None,
                     is_live,
                 );
             }
@@ -1641,14 +1739,17 @@ impl<T: CommandTransport> AppFacade<T> {
             self.selected_office_room_id = None;
         }
 
-        // Keep selection valid after replay or CloseSession, excluding hidden child workflow sessions (`ORCH-12`).
-        if let Some(sel) = self.selected_session
-            && self.state.session(sel).is_none_or(is_sidebar_hidden)
-        {
-            self.selected_session = self.state.sessions.iter().rev().find(|s| !is_sidebar_hidden(s)).map(|s| s.id);
-        }
-        if self.selected_session.is_none() {
-            self.selected_session = self.state.sessions.iter().rev().find(|s| !is_sidebar_hidden(s)).map(|s| s.id);
+        // Defer initial auto-selection until backlog replay finishes so launch jumps directly
+        // to the latest session without flashing historical sessions.
+        if !self.is_replaying() {
+            if let Some(sel) = self.selected_session
+                && self.state.session(sel).is_none_or(is_sidebar_hidden)
+            {
+                self.selected_session = self.state.sessions.iter().rev().find(|s| !is_sidebar_hidden(s)).map(|s| s.id);
+            }
+            if self.selected_session.is_none() {
+                self.selected_session = self.state.sessions.iter().rev().find(|s| !is_sidebar_hidden(s)).map(|s| s.id);
+            }
         }
     }
 
@@ -1660,10 +1761,28 @@ impl<T: CommandTransport> AppFacade<T> {
         workspace: PathBuf,
         mode: SessionMode,
     ) -> Result<DispatchAck, FacadeError> {
+        self.create_session_with_profile(agent, None, model, workspace, mode)
+    }
+
+    /// Creates a new session pre-tagged with `SessionMode` and switches to `profile_id` once created.
+    pub fn create_session_with_profile(
+        &mut self,
+        agent: AgentKind,
+        profile_id: Option<String>,
+        model: Option<String>,
+        workspace: PathBuf,
+        mode: SessionMode,
+    ) -> Result<DispatchAck, FacadeError> {
         self.pending_create_mode = Some(mode);
-        let res = self.dispatch(AppIntent::CreateSession { agent, model, workspace });
-        if res.is_err() {
+        let res = self.dispatch(AppIntent::CreateSession { agent, model: model.clone(), workspace });
+        if res.is_ok() {
+            self.pending_create_profile = profile_id
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .map(|p| (agent, p, model));
+        } else {
             self.pending_create_mode = None;
+            self.pending_create_profile = None;
         }
         res
     }
@@ -1705,6 +1824,7 @@ impl<T: CommandTransport> AppFacade<T> {
             AppIntent::CreateSession { agent, model, workspace } => {
                 let id = self.send_cmd(Command::CreateSession { agent, model, workspace })?;
                 self.pending_create = Some(id);
+                self.pending_create_profile = None;
                 self.pending_create_send = None;
                 if self.pending_create_mode.is_none() {
                     self.pending_create_mode = Some(self.user_preferences.default_session_mode);
@@ -1722,6 +1842,7 @@ impl<T: CommandTransport> AppFacade<T> {
                 let id = self.send_cmd(Command::CreateSession { agent, model: model.clone(), workspace })?;
                 self.pending_create = Some(id);
                 self.pending_create_mode = Some(mode);
+                self.pending_create_profile = None;
                 self.pending_create_send = Some(PendingCreateSend {
                     agent,
                     profile_id: profile_id.filter(|p| !p.trim().is_empty()),
@@ -1875,6 +1996,16 @@ impl<T: CommandTransport> AppFacade<T> {
                     self.send_query(Query::SetDeviceLocalCliControl { id: id.to_string(), enabled })?,
                 ))
             }
+            AppIntent::SetDeviceAccountAccess { id, enabled } => {
+                self.require_owner()?;
+                let id = id.trim();
+                if id.is_empty() {
+                    return Err(FacadeError::InvalidInput("device id cannot be empty".into()));
+                }
+                Ok(DispatchAck::QuerySent(
+                    self.send_query(Query::SetDeviceAccountAccess { id: id.to_string(), enabled })?,
+                ))
+            }
             AppIntent::LoadLocalWorkspaces => {
                 if !(self.state.is_owner || self.state.local_cli_control) {
                     return Ok(DispatchAck::NoOp);
@@ -1885,6 +2016,11 @@ impl<T: CommandTransport> AppFacade<T> {
                 Ok(DispatchAck::QuerySent(self.send_query(Query::SaveAccount { account, username, password })?))
             }
             AppIntent::DeleteAccount(id) => Ok(DispatchAck::QuerySent(self.send_query(Query::DeleteAccount { id })?)),
+            AppIntent::SaveProviderApiKey { profile_id, api_key } => {
+                let qid = self.send_query(Query::SaveProviderApiKey { profile_id, api_key })?;
+                let _ = self.send_query(Query::Providers);
+                Ok(DispatchAck::QuerySent(qid))
+            }
             AppIntent::InstallSkill(path) => Ok(DispatchAck::QuerySent(self.send_query(Query::InstallSkill { path })?)),
             AppIntent::SetSkillEnabled { id, enabled } => {
                 Ok(DispatchAck::QuerySent(self.send_query(Query::SetSkillEnabled { id, enabled })?))
@@ -2118,7 +2254,42 @@ impl<T: CommandTransport> AppFacade<T> {
             }
             AppIntent::RunOfficeScheduleNow { schedule_id } => {
                 self.require_office_manage()?;
-                let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id })?;
+                let id =
+                    self.send_cmd(Command::RunOfficeScheduleNow { schedule_id, extra_prompt: None, session_id: None })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::RunOfficeScheduleWithPrompt { schedule_id, extra_prompt, session_id } => {
+                self.require_office_manage()?;
+                let id = self.send_cmd(Command::RunOfficeScheduleNow { schedule_id, extra_prompt, session_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::CancelEmployeeRun { session_id } => {
+                let id = self.send_cmd(Command::CancelEmployeeRun { session_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::ProposeEmployeeImprovement { schedule_id } => {
+                self.require_office_manage()?;
+                let id = self.send_cmd(Command::ProposeEmployeeImprovement { schedule_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::ApplyEmployeeImprovement { proposal_id } => {
+                self.require_office_manage()?;
+                let id = self.send_cmd(Command::ApplyEmployeeImprovement { proposal_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::RollbackEmployeeRevision { proposal_id } => {
+                self.require_office_manage()?;
+                let id = self.send_cmd(Command::RollbackEmployeeRevision { proposal_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::DismissEmployeeImprovement { proposal_id } => {
+                self.require_office_manage()?;
+                let id = self.send_cmd(Command::DismissEmployeeImprovement { proposal_id })?;
+                Ok(DispatchAck::CommandSent(id))
+            }
+            AppIntent::RetireExperimentalEmployee { schedule_id, reason } => {
+                self.require_office_manage()?;
+                let id = self.send_cmd(Command::RetireExperimentalEmployee { schedule_id, reason })?;
                 Ok(DispatchAck::CommandSent(id))
             }
             AppIntent::RequestEmployeeDraftFromChat { session_id } => {
@@ -2623,6 +2794,7 @@ impl<T: CommandTransport> AppFacade<T> {
 
         AppSnapshot {
             connected,
+            syncing_history: self.is_replaying(),
             is_owner,
             office_access,
             local_cli_control,
@@ -3290,6 +3462,7 @@ mod tests {
                     paired_at: 100,
                     office_access: OfficeAccessLevel::Off,
                     local_cli_control: false,
+                    account_access: false,
                 }],
             },
             QueryResult::Skills {
@@ -3462,6 +3635,8 @@ mod tests {
             complex_plan_confirm: true,
             cross_platform_fallback: false,
             cross_platform_priority: Vec::new(),
+            auto_compact_enabled: true,
+            auto_compact_threshold_chars: DEFAULT_AUTO_COMPACT_THRESHOLD_CHARS,
         };
         assert_eq!(app.dispatch(AppIntent::UpdateUserPreferences(prefs.clone())), Ok(DispatchAck::LocalStateChanged));
         assert_eq!(app.snapshot().user_preferences, prefs);
@@ -4236,6 +4411,7 @@ mod tests {
             complex_plan_confirm: false,
             cross_platform_fallback: true,
             cross_platform_priority: vec!["claude-cli".into(), "codex-cli".into()],
+            ..RoutingPreferencesWire::default()
         };
         app.on_event(&ClientEvent::Host(HostMsg::QueryResult {
             query_id: Uuid::nil(),
@@ -4249,6 +4425,7 @@ mod tests {
             complex_plan_confirm: true,
             cross_platform_fallback: false,
             cross_platform_priority: vec!["claude-cli".into()],
+            ..RoutingPreferencesWire::default()
         };
         assert!(matches!(
             app.dispatch(AppIntent::UpdateRoutingPreferences { preferences: toggled.clone() }),

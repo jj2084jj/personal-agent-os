@@ -463,6 +463,7 @@ pub struct State {
     pub admin: Admin,
     pub routing_preferences: RoutingPreferencesWire,
     pub providers_loading: bool,
+    pub last_seq: u64,
 }
 
 impl Default for State {
@@ -481,6 +482,7 @@ impl Default for State {
             admin: Admin::default(),
             routing_preferences: RoutingPreferencesWire::default(),
             providers_loading: false,
+            last_seq: 0,
         }
     }
 }
@@ -520,6 +522,9 @@ impl State {
                 }
             }
             ClientEvent::Host(HostMsg::Event(e)) => {
+                if e.seq > self.last_seq {
+                    self.last_seq = e.seq;
+                }
                 if !matches!(e.body, EventBody::OfficeStateUpdated { .. }) {
                     if self.audit.len() == AUDIT_KEEP {
                         self.audit.pop_front();
@@ -556,7 +561,9 @@ impl State {
                     QueryResult::Done
                     | QueryResult::EmployeeDraft { .. }
                     | QueryResult::LocalWorkspaces { .. }
-                    | QueryResult::MediaUploadGrant { .. } => {}
+                    | QueryResult::MediaUploadGrant { .. }
+                    | QueryResult::OfficeEmployeeEval { .. }
+                    | QueryResult::ImpossibleEntries { .. } => {}
                     QueryResult::Error { message } => {
                         self.admin.error = Some(message.clone());
                         self.providers_loading = false;
@@ -718,6 +725,8 @@ impl State {
                 s.profile_id = Some(profile_id.clone());
                 s.agent = *agent;
                 s.model = model.clone();
+                s.active_route = None;
+                s.pending_route = None;
                 let model_text = model.as_deref().unwrap_or("기본");
                 let note = if *handoff_messages > 0 {
                     format!("런타임 전환됨 → {profile_id} ({model_text}, 이전 대화 {handoff_messages}건 이어받음)")
@@ -725,6 +734,27 @@ impl State {
                     format!("런타임 전환됨 → {profile_id} ({model_text})")
                 };
                 s.items.push(Item::Notice(note));
+            }
+            return;
+        }
+        if let EventBody::SessionCompacted {
+            compacted_messages,
+            retained_messages,
+            original_chars,
+            compacted_chars,
+            ..
+        } = &e.body
+        {
+            if let Some(s) = self.session_mut(e.session_id) {
+                let reduction_pct = if *original_chars > 0 {
+                    let saved = original_chars.saturating_sub(*compacted_chars) as u64;
+                    ((saved * 100) / (*original_chars as u64)).min(99)
+                } else {
+                    70
+                };
+                s.items.push(Item::Notice(format!(
+                    "대화 자동 압축 완료 ({reduction_pct}% 절감 · {compacted_messages}개 메시지 핵심 요약, 최근 {retained_messages}개 원문 유지)"
+                )));
             }
             return;
         }

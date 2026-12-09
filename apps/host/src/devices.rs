@@ -27,6 +27,8 @@ pub struct Device {
     pub office_access: OfficeAccessLevel,
     #[serde(default, skip_serializing_if = "is_false")]
     pub local_cli_control: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub account_access: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,6 +112,31 @@ pub fn set_local_cli_control(dir: &Path, device_id: &str, enabled: bool) -> Resu
     Ok(all)
 }
 
+/// Returns whether `device_id` is opted-in to access registered host accounts, failing closed to `false`.
+pub fn account_access(dir: &Path, device_id: &str) -> bool {
+    let id = device_id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    list(dir).ok().and_then(|all| all.into_iter().find(|d| d.id == id).map(|d| d.account_access)).unwrap_or(false)
+}
+
+/// Updates a paired device's registered account access permission and persists `devices.json` atomically.
+pub fn set_account_access(dir: &Path, device_id: &str, enabled: bool) -> Result<Vec<Device>, String> {
+    let id = device_id.trim();
+    if id.is_empty() {
+        return Err("no such device".into());
+    }
+    let _guard = devices_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = list(dir)?;
+    let Some(device) = all.iter_mut().find(|d| d.id == id) else {
+        return Err("no such device".into());
+    };
+    device.account_access = enabled;
+    pao_vault::write_json_atomic(&dir.join("devices.json"), &all)?;
+    Ok(all)
+}
+
 pub fn is_paired(dir: &Path, public: &[u8]) -> bool {
     let hex_pub = hex::encode(public);
     list(dir).is_ok_and(|all| all.iter().any(|d| d.public == hex_pub))
@@ -155,6 +182,7 @@ pub fn authorize(dir: &Path, public: &[u8], hello: &DeviceHello) -> Result<Devic
         paired_at: pao_store::now_ms(),
         office_access: OfficeAccessLevel::Off,
         local_cli_control: false,
+        account_access: false,
     };
     all.push(d.clone());
     pao_vault::write_json_atomic(&dir.join("devices.json"), &all)?;

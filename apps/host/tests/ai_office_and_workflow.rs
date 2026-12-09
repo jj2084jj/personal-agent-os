@@ -658,7 +658,9 @@ async fn orch14_registered_schedule_runs_and_waits_for_review_with_zero_idle_llm
 
     // 3. Triggering the schedule (`RunOfficeScheduleNow`) runs the workflow, prepares a task in
     //    `AwaitingReview` (NEVER auto-publishing), and emits `OfficeStateUpdated`.
-    let run_out = owner.cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone() }).await;
+    let run_out = owner
+        .cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone(), extra_prompt: None, session_id: None })
+        .await;
     assert!(matches!(run_out, Outcome::Ok { .. }), "RunOfficeScheduleNow must succeed for Owner: {run_out:?}");
 
     let mut saw_office_update_awaiting_review = false;
@@ -887,7 +889,7 @@ async fn ux07_owner_can_manage_office_rooms_subtasks_and_feed_while_guest_is_blo
             favorite: None,
         },
         Command::DeleteOfficeSchedule { schedule_id: "sched-any".into() },
-        Command::RunOfficeScheduleNow { schedule_id: "sched-any".into() },
+        Command::RunOfficeScheduleNow { schedule_id: "sched-any".into(), extra_prompt: None, session_id: None },
         Command::AddOfficeSubtask {
             task_id: task_id.clone(),
             title: "게스트 하위작업".into(),
@@ -1090,6 +1092,7 @@ async fn t10_security_auto_plan_without_confirmation_never_grants_batch_approved
                 complex_plan_confirm: false,
                 cross_platform_fallback: false,
                 cross_platform_priority: vec![],
+                ..RoutingPreferencesWire::default()
             },
         })
         .await;
@@ -1465,7 +1468,7 @@ async fn owner_grants_read_only_office_access_allows_read_and_events_but_denies_
             favorite: None,
         },
         Command::DeleteOfficeSchedule { schedule_id: "sched-any".into() },
-        Command::RunOfficeScheduleNow { schedule_id: "sched-any".into() },
+        Command::RunOfficeScheduleNow { schedule_id: "sched-any".into(), extra_prompt: None, session_id: None },
     ];
     for cmd in denied_cmds {
         let out = dev_a.cmd(cmd.clone()).await;
@@ -1650,7 +1653,13 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
         "Manage device editing SaveOfficeSchedule must succeed: {edit_sched:?}"
     );
 
-    let run_sched = dev_a.cmd(Command::RunOfficeScheduleNow { schedule_id: "mobile-sched-1".into() }).await;
+    let run_sched = dev_a
+        .cmd(Command::RunOfficeScheduleNow {
+            schedule_id: "mobile-sched-1".into(),
+            extra_prompt: None,
+            session_id: None,
+        })
+        .await;
     assert!(
         !matches!(run_sched, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
         "Manage device must be authorized to run schedule: {run_sched:?}"
@@ -1752,7 +1761,13 @@ async fn owner_grants_manage_and_immediately_revokes_to_off() {
         matches!(revoked_cmd, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
         "immediately after revocation to Off, SaveOfficeRoom must return Unauthorized without disconnect: {revoked_cmd:?}"
     );
-    let revoked_run_sched = dev_a.cmd(Command::RunOfficeScheduleNow { schedule_id: "owner-sched-1".into() }).await;
+    let revoked_run_sched = dev_a
+        .cmd(Command::RunOfficeScheduleNow {
+            schedule_id: "owner-sched-1".into(),
+            extra_prompt: None,
+            session_id: None,
+        })
+        .await;
     assert!(
         matches!(revoked_run_sched, Outcome::Err { code: ErrorCode::Unauthorized, .. }),
         "immediately after revocation to Off, RunOfficeScheduleNow must return Unauthorized without disconnect: {revoked_run_sched:?}"
@@ -1868,12 +1883,16 @@ done
 
     // 3. Running the schedule starts a workflow with StepSpec.role_id == Some("channel-editor"),
     //    and a concurrent RunOfficeScheduleNow while still running is rejected (`F-01`).
-    let run1 = owner.cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone() }).await;
+    let run1 = owner
+        .cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone(), extra_prompt: None, session_id: None })
+        .await;
     let Outcome::Ok { session_id: Some(wf_id), .. } = run1 else {
         panic!("first RunOfficeScheduleNow must succeed, got {run1:?}");
     };
 
-    let run2 = owner.cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone() }).await;
+    let run2 = owner
+        .cmd(Command::RunOfficeScheduleNow { schedule_id: schedule_id.clone(), extra_prompt: None, session_id: None })
+        .await;
     assert!(
         matches!(run2, Outcome::Err { code: ErrorCode::InvalidState, .. }),
         "concurrent RunOfficeScheduleNow while already running must be rejected (F-01): {run2:?}"
@@ -2376,6 +2395,7 @@ async fn ux11_compress_session_and_save_employee_subtasks_with_collab_schema() {
                     depends_on: vec![],
                     input_contract: Some("keywords".into()),
                     output_contract: Some("price-table".into()),
+                    verification_check: None,
                 },
                 EmployeeSubtaskWire {
                     id: "step-2".into(),
@@ -2385,6 +2405,7 @@ async fn ux11_compress_session_and_save_employee_subtasks_with_collab_schema() {
                     depends_on: vec!["step-1".into()],
                     input_contract: Some("price-table".into()),
                     output_contract: Some("report".into()),
+                    verification_check: None,
                 },
             ],
             favorite: Some(true),
@@ -2451,8 +2472,9 @@ done
         .await;
     assert!(matches!(save_out, Outcome::Ok { .. }));
 
-    let Outcome::Ok { session_id: Some(emp_sid), .. } =
-        owner.cmd(Command::RunOfficeScheduleNow { schedule_id: "emp-seq".into() }).await
+    let Outcome::Ok { session_id: Some(emp_sid), .. } = owner
+        .cmd(Command::RunOfficeScheduleNow { schedule_id: "emp-seq".into(), extra_prompt: None, session_id: None })
+        .await
     else {
         panic!("running employee schedule must return dedicated session_id");
     };
@@ -2527,4 +2549,367 @@ done
     let emp = snapshot.schedules.iter().find(|s| s.id == "emp-seq").unwrap();
     assert!(!emp.is_running);
     assert_eq!(emp.last_status.as_deref(), Some("completed"));
+}
+
+/// TC-01 & TC-04:
+/// 1. 기존 채팅 세션에서 사전 대화를 나눈 뒤(`current_task`가 완료된 상태), 같은 세션에서 2단계 직원을 실행하면
+///    새 세션이 아니라 기존 세션을 재사용해야 한다.
+/// 2. 1단계 실행 중 사용자가 중단(`Command::Cancel`)을 눌러 프로세스가 종료되어도 직원은 사라지지 않고
+///    `is_running == true`, `active_session_id == Some(chat_sid)`, `last_status == Some("paused")`로 유지되어야 한다.
+/// 3. 같은 세션에서 해당 직원을 다시 호출해 `"위에 내용을 읽고 일해라"`를 전달하면 `already running` 오류나
+///    새 세션 생성 없이 기존 세션에서 바로 재개되며, 재시작된 에이전트가 사전 대화 내용과 추가 지시를 모두 전달받아야 한다.
+#[tokio::test]
+async fn tc01_employee_stop_keeps_paused_in_session_and_reinvoke_reads_prior_context() {
+    let log_dir = std::env::temp_dir().join(format!("pao-tc01-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_file = log_dir.join("claude.log");
+    let hold_marker = log_dir.join("held_once");
+    let script = format!(
+        r#"#!/bin/sh
+printf 'ARGS:%s\n' "$*" >> "{log}"
+printf '{{"type":"system","subtype":"init","session_id":"tc01-cli"}}\n'
+while IFS= read -r line; do
+  printf 'STDIN:%s\n' "$line" >> "{log}"
+  if echo "$line" | grep -q "1단계-자료수집" && [ ! -f "{marker}" ]; then
+    touch "{marker}"
+    sleep 5
+  fi
+  printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"요청을 확인하고 처리했습니다."}}]}}}}\n'
+  printf '{{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.001,"usage":{{"input_tokens":10,"output_tokens":10}}}}\n'
+done
+"#,
+        log = log_file.display(),
+        marker = hold_marker.display(),
+    );
+    let srv = TestServer::start("pao-tc01-stop-reinvoke", Some(&script)).await;
+    let mut owner = srv.connect_owner().await;
+
+    // 1. Create a chat session and finish a prior turn so `current_task` is Some(completed_task).
+    let Outcome::Ok { session_id: Some(chat_sid), .. } = owner
+        .cmd(Command::CreateSession {
+            agent: AgentKind::Claude,
+            model: None,
+            workspace: srv.ws_dir.clone(),
+        })
+        .await
+    else {
+        panic!("CreateSession must succeed");
+    };
+    let prior_out = owner
+        .cmd(Command::SendMessage { session_id: chat_sid, text: "사전대화_키워드_9911 기억해줘".into() })
+        .await;
+    let Outcome::Ok { task_id: Some(prior_tid), .. } = prior_out else {
+        panic!("prior SendMessage must succeed: {prior_out:?}");
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for prior turn completion");
+        let ev = owner.next_event(rem).await;
+        if ev.session_id == chat_sid
+            && ev.task_id == Some(prior_tid)
+            && matches!(ev.body, EventBody::TaskStateChanged { state: TaskState::Completed })
+        {
+            break;
+        }
+    }
+
+    // 2. Save 2-step employee and launch it inside `chat_sid`.
+    let save_out = owner
+        .cmd(Command::SaveOfficeSchedule {
+            schedule_id: Some("emp-tc01".into()),
+            room_id: "marketing-room".into(),
+            name: "리서치 직원".into(),
+            prompt: "".into(),
+            representative_skill: None,
+            cron_expr: "0 9 * * *".into(),
+            enabled: false,
+            avatar_key: Some("emp-writer".into()),
+            subtasks: vec![
+                EmployeeSubtaskWire {
+                    id: "step-1".into(),
+                    title: "1단계-자료수집".into(),
+                    prompt: "1단계-자료수집을 수행하세요".into(),
+                    ..Default::default()
+                },
+                EmployeeSubtaskWire {
+                    id: "step-2".into(),
+                    title: "2단계-보고서작성".into(),
+                    prompt: "2단계-보고서작성을 완료하세요".into(),
+                    ..Default::default()
+                },
+            ],
+            favorite: Some(true),
+        })
+        .await;
+    assert!(matches!(save_out, Outcome::Ok { .. }));
+
+    let run_out = owner
+        .cmd(Command::RunOfficeScheduleNow {
+            schedule_id: "emp-tc01".into(),
+            extra_prompt: None,
+            session_id: Some(chat_sid),
+        })
+        .await;
+    let Outcome::Ok { session_id: Some(run_sid), task_id: Some(step1_tid) } = run_out else {
+        panic!("employee run must succeed: {run_out:?}");
+    };
+    assert_eq!(run_sid, chat_sid, "TC-04: completed session must be reused instead of spawning a new session");
+
+    // Wait until fake-claude actually entered step-1 (marker created), then cancel (Stop).
+    let marker_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !hold_marker.exists() {
+        assert!(tokio::time::Instant::now() < marker_deadline, "fake-claude did not start step-1 in time");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let cancel_out = owner.cmd(Command::Cancel { task_id: step1_tid }).await;
+    assert!(matches!(cancel_out, Outcome::Ok { .. }), "Cancel must succeed: {cancel_out:?}");
+
+    // Give the killed child process time to exit and confirm employee stays paused in `chat_sid`.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let QueryResult::OfficeState { snapshot } = owner.query(Query::OfficeState).await else {
+        panic!("expected OfficeState after Cancel");
+    };
+    let paused_emp = snapshot.schedules.iter().find(|s| s.id == "emp-tc01").unwrap();
+    assert!(paused_emp.is_running, "TC-01: paused employee must remain visible in chat after Stop");
+    assert_eq!(paused_emp.active_session_id, Some(chat_sid));
+    assert_eq!(paused_emp.last_status.as_deref(), Some("paused"));
+
+    // 3. Re-invoke the same employee in `chat_sid` with "위에 내용을 읽고 일해라".
+    let reinvoke_out = owner
+        .cmd(Command::RunOfficeScheduleNow {
+            schedule_id: "emp-tc01".into(),
+            extra_prompt: Some("위에 내용을 읽고 일해라".into()),
+            session_id: Some(chat_sid),
+        })
+        .await;
+    let Outcome::Ok { session_id: Some(resumed_sid), .. } = reinvoke_out else {
+        panic!("TC-01: reinvoking paused employee in same session must succeed: {reinvoke_out:?}");
+    };
+    assert_eq!(resumed_sid, chat_sid, "TC-01: reinvoked employee must stay in chat_sid");
+
+    // Wait for both steps to finish and fire Completed alert on `chat_sid`.
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = done_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for resumed employee completion");
+        let ev = owner.next_event(rem).await;
+        if ev.session_id == chat_sid
+            && matches!(
+                ev.body,
+                EventBody::SessionAlert { kind: SessionAlertKind::Completed, ref employee_id, .. }
+                if employee_id.as_deref() == Some("emp-tc01")
+            )
+        {
+            break;
+        }
+    }
+
+    let captured = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        captured.contains("사전대화_키워드_9911"),
+        "TC-01: respawned agent must receive prior conversation handoff: {captured}"
+    );
+    assert!(
+        captured.contains("위에 내용을 읽고 일해라"),
+        "TC-01: resumed employee must receive user's extra instruction: {captured}"
+    );
+    let _ = std::fs::remove_dir_all(&log_dir);
+}
+
+/// TC-02: 중단으로 일시 중지된 직원은 직원을 다시 고르지 않고 일반 채팅 메시지를 보내도 같은 세션에서 바로 재개된다.
+#[tokio::test]
+async fn tc02_paused_employee_resumes_directly_on_plain_chat_message() {
+    let log_dir = std::env::temp_dir().join(format!("pao-tc02-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let hold_marker = log_dir.join("held_once");
+    let script = format!(
+        r#"#!/bin/sh
+printf '{{"type":"system","subtype":"init","session_id":"tc02-cli"}}\n'
+while IFS= read -r line; do
+  if echo "$line" | grep -q "1단계-초안" && [ ! -f "{marker}" ]; then
+    touch "{marker}"
+    sleep 5
+  fi
+  printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"이어서 완료했습니다."}}]}}}}\n'
+  printf '{{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.001,"usage":{{"input_tokens":10,"output_tokens":10}}}}\n'
+done
+"#,
+        marker = hold_marker.display(),
+    );
+    let srv = TestServer::start("pao-tc02-plain-resume", Some(&script)).await;
+    let mut owner = srv.connect_owner().await;
+
+    let Outcome::Ok { session_id: Some(chat_sid), .. } = owner
+        .cmd(Command::CreateSession {
+            agent: AgentKind::Claude,
+            model: None,
+            workspace: srv.ws_dir.clone(),
+        })
+        .await
+    else {
+        panic!("CreateSession must succeed");
+    };
+
+    let _ = owner
+        .cmd(Command::SaveOfficeSchedule {
+            schedule_id: Some("emp-tc02".into()),
+            room_id: "marketing-room".into(),
+            name: "블로그 직원".into(),
+            prompt: "".into(),
+            representative_skill: None,
+            cron_expr: "0 9 * * *".into(),
+            enabled: false,
+            avatar_key: Some("emp-writer".into()),
+            subtasks: vec![EmployeeSubtaskWire {
+                id: "step-1".into(),
+                title: "1단계-초안".into(),
+                prompt: "1단계-초안을 작성하세요".into(),
+                ..Default::default()
+            }],
+            favorite: Some(false),
+        })
+        .await;
+
+    let Outcome::Ok { session_id: Some(run_sid), task_id: Some(step1_tid) } = owner
+        .cmd(Command::RunOfficeScheduleNow {
+            schedule_id: "emp-tc02".into(),
+            extra_prompt: None,
+            session_id: Some(chat_sid),
+        })
+        .await
+    else {
+        panic!("RunOfficeScheduleNow must succeed");
+    };
+    assert_eq!(run_sid, chat_sid);
+
+    let marker_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !hold_marker.exists() {
+        assert!(tokio::time::Instant::now() < marker_deadline, "fake-claude did not start step-1");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(matches!(owner.cmd(Command::Cancel { task_id: step1_tid }).await, Outcome::Ok { .. }));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Plain chat message resumes paused employee directly in `chat_sid`.
+    let resume_out =
+        owner.cmd(Command::SendMessage { session_id: chat_sid, text: "톤을 바꿔서 이어서 진행해줘".into() }).await;
+    assert!(matches!(resume_out, Outcome::Ok { session_id: Some(sid), .. } if sid == chat_sid));
+
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = done_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for TC-02 completion");
+        let ev = owner.next_event(rem).await;
+        if ev.session_id == chat_sid
+            && matches!(
+                ev.body,
+                EventBody::SessionAlert { kind: SessionAlertKind::Completed, ref employee_id, .. }
+                if employee_id.as_deref() == Some("emp-tc02")
+            )
+        {
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&log_dir);
+}
+
+/// TC-03: 하위작업(`subtasks`)이 없는 단일 프롬프트 직원도 기존 채팅 세션에서 호출하면
+/// 별도 워크플로 세션을 생성하지 않고 현재 세션에서 위 대화를 읽고 실행된다.
+#[tokio::test]
+async fn tc03_single_prompt_employee_without_subtasks_reuses_chat_session_and_reads_context() {
+    let log_dir = std::env::temp_dir().join(format!("pao-tc03-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_file = log_dir.join("claude.log");
+    let script = format!(
+        r#"#!/bin/sh
+printf 'ARGS:%s\n' "$*" >> "{log}"
+printf '{{"type":"system","subtype":"init","session_id":"tc03-cli"}}\n'
+while IFS= read -r line; do
+  printf 'STDIN:%s\n' "$line" >> "{log}"
+  printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"단일 직원 작업 완료."}}]}}}}\n'
+  printf '{{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.001,"usage":{{"input_tokens":10,"output_tokens":10}}}}\n'
+done
+"#,
+        log = log_file.display(),
+    );
+    let srv = TestServer::start("pao-tc03-single-prompt", Some(&script)).await;
+    let mut owner = srv.connect_owner().await;
+
+    let Outcome::Ok { session_id: Some(chat_sid), .. } = owner
+        .cmd(Command::CreateSession {
+            agent: AgentKind::Claude,
+            model: None,
+            workspace: srv.ws_dir.clone(),
+        })
+        .await
+    else {
+        panic!("CreateSession must succeed");
+    };
+    let Outcome::Ok { task_id: Some(prior_tid), .. } = owner
+        .cmd(Command::SendMessage { session_id: chat_sid, text: "단일직원_컨텍스트_7722".into() })
+        .await
+    else {
+        panic!("prior SendMessage must succeed");
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for prior turn");
+        let ev = owner.next_event(rem).await;
+        if ev.session_id == chat_sid
+            && ev.task_id == Some(prior_tid)
+            && matches!(ev.body, EventBody::TaskStateChanged { state: TaskState::Completed })
+        {
+            break;
+        }
+    }
+
+    let _ = owner
+        .cmd(Command::SaveOfficeSchedule {
+            schedule_id: Some("emp-tc03".into()),
+            room_id: "dev-room".into(),
+            name: "요약 직원".into(),
+            prompt: "핵심을 3줄로 정리하세요".into(),
+            representative_skill: None,
+            cron_expr: "0 9 * * *".into(),
+            enabled: false,
+            avatar_key: Some("emp-coder".into()),
+            subtasks: Vec::new(),
+            favorite: Some(false),
+        })
+        .await;
+
+    let run_out = owner
+        .cmd(Command::RunOfficeScheduleNow {
+            schedule_id: "emp-tc03".into(),
+            extra_prompt: Some("위 내용 반영해줘".into()),
+            session_id: Some(chat_sid),
+        })
+        .await;
+    let Outcome::Ok { session_id: Some(run_sid), .. } = run_out else {
+        panic!("single-prompt employee run must succeed: {run_out:?}");
+    };
+    assert_eq!(run_sid, chat_sid, "TC-03: single-prompt employee must reuse chat_sid");
+
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = done_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for TC-03 completion");
+        let ev = owner.next_event(rem).await;
+        if ev.session_id == chat_sid
+            && matches!(
+                ev.body,
+                EventBody::SessionAlert { kind: SessionAlertKind::Completed, ref employee_id, .. }
+                if employee_id.as_deref() == Some("emp-tc03")
+            )
+        {
+            break;
+        }
+    }
+    let captured = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(captured.contains("위 내용 반영해줘"), "TC-03: extra prompt must be delivered: {captured}");
+    let _ = std::fs::remove_dir_all(&log_dir);
 }

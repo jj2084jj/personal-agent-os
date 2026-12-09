@@ -12,7 +12,7 @@
 //!   enforces `role fixed ceiling ∩ active skill ∩ host hard-deny`.
 
 use crate::{Decision, PolicyCtx, tool_matches};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, TimeZone, Timelike, Utc};
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -1448,13 +1448,28 @@ pub fn validate_cron_expr(expr: &str) -> Result<(), String> {
     parse_cron(expr).map(|_| ())
 }
 
-/// Computes the earliest UTC timestamp strictly after `after` matching `cron_expr`.
+/// Computes the earliest UTC timestamp strictly after `after` matching `cron_expr`
+/// evaluated in UTC.
 pub fn next_scheduled_run(cron_expr: &str, after: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    next_scheduled_run_in_tz(cron_expr, after, &Utc)
+}
+
+/// Computes the earliest UTC timestamp strictly after `after` matching `cron_expr`
+/// evaluated in the supplied timezone `tz` (e.g. `chrono::Local` or `FixedOffset`).
+pub fn next_scheduled_run_in_tz<Tz: TimeZone>(
+    cron_expr: &str,
+    after: DateTime<Utc>,
+    tz: &Tz,
+) -> Result<DateTime<Utc>, String> {
     let cron = parse_cron(cron_expr)?;
 
-    let base =
-        after.with_second(0).and_then(|dt| dt.with_nanosecond(0)).ok_or_else(|| "invalid timestamp".to_string())?;
-    let start = base + Duration::minutes(1);
+    let local_after = after.with_timezone(tz);
+    let base_naive = local_after
+        .naive_local()
+        .with_second(0)
+        .and_then(|dt| dt.with_nanosecond(0))
+        .ok_or_else(|| "invalid timestamp".to_string())?;
+    let start = base_naive + Duration::minutes(1);
 
     let mut year = start.year();
     let mut month = start.month();
@@ -1525,7 +1540,29 @@ pub fn next_scheduled_run(cron_expr: &str, after: DateTime<Utc>) -> Result<DateT
 
         let naive =
             date.and_hms_opt(hour, minute, 0).ok_or_else(|| "failed to construct scheduled time".to_string())?;
-        return Ok(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
+        let resolved = match tz.from_local_datetime(&naive) {
+            LocalResult::Single(dt) => Some(dt.with_timezone(&Utc)),
+            LocalResult::Ambiguous(earliest, latest) => {
+                let e = earliest.with_timezone(&Utc);
+                if e > after { Some(e) } else { Some(latest.with_timezone(&Utc)) }
+            }
+            LocalResult::None => None,
+        };
+        if let Some(candidate) = resolved
+            && candidate > after
+        {
+            return Ok(candidate);
+        }
+        // Nonexistent (DST spring-forward gap) or <= after: advance by 1 minute and keep searching.
+        minute += 1;
+        if minute >= 60 {
+            minute = 0;
+            hour += 1;
+            if hour >= 24 {
+                hour = 0;
+                day += 1;
+            }
+        }
     }
 
     Err("cron expression has no matching run within 8 years".into())
@@ -2215,6 +2252,19 @@ mod tests {
         assert_eq!(
             next_scheduled_run("59 23 31 12 *", dt(2026, 12, 31, 23, 59, 0)).unwrap(),
             dt(2027, 12, 31, 23, 59, 0)
+        );
+
+        // Non-UTC timezone evaluation (KST = UTC+9): "0 9 * * *" fires at 09:00 KST (00:00 UTC).
+        let kst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+        // 2026-12-07T23:30:00Z is 2026-12-08 08:30 KST -> next run is 2026-12-08 09:00 KST (00:00 UTC).
+        assert_eq!(
+            next_scheduled_run_in_tz("0 9 * * *", dt(2026, 12, 7, 23, 30, 0), &kst).unwrap(),
+            dt(2026, 12, 8, 0, 0, 0)
+        );
+        // 2026-12-08T00:00:00Z is 2026-12-08 09:00 KST -> next run is 2026-12-09 09:00 KST (00:00 UTC).
+        assert_eq!(
+            next_scheduled_run_in_tz("0 9 * * *", dt(2026, 12, 8, 0, 0, 0), &kst).unwrap(),
+            dt(2026, 12, 9, 0, 0, 0)
         );
     }
 }

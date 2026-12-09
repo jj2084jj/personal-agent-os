@@ -61,11 +61,18 @@ pub fn skeleton_pulse() -> Animation {
     Animation::new(Duration::from_millis(1400)).repeat().with_easing(pulsating_between(0.40, 0.85))
 }
 
-/// Computes readable toast auto-dismiss duration (`2500ms..=5500ms`) proportional to message length
-/// (`UX-A10`, Apple HIG Accessibility: avoid overly brief time-boxed UI).
-pub fn toast_duration_ms(message: &str) -> u64 {
-    let chars = message.chars().count() as u64;
-    (2200 + chars.saturating_mul(65)).clamp(2500, 5500)
+/// Unified top slide-down notification display duration (5 seconds) and exit slide duration.
+pub const TOP_NOTIFICATION_DURATION_MS: u64 = 5_000;
+pub const TOP_NOTIFICATION_EXIT_MS: u64 = 240;
+
+/// Smooth upward slide-out animation for top notifications before removal.
+pub fn toast_slide_up() -> Animation {
+    Animation::new(Duration::from_millis(TOP_NOTIFICATION_EXIT_MS)).with_easing(ease_out_quint())
+}
+
+/// Returns the unified 5-second auto-dismiss duration for top slide-down notifications.
+pub fn toast_duration_ms(_message: &str) -> u64 {
+    TOP_NOTIFICATION_DURATION_MS
 }
 
 #[cfg(test)]
@@ -85,9 +92,9 @@ mod tests {
     }
 
     #[test]
-    fn toast_duration_scales_with_message_length() {
-        assert_eq!(toast_duration_ms("복사됨"), 2500);
-        assert!(toast_duration_ms("기본 런타임: Codex CLI (현재 세션은 유지되며 '+ 새 세션'부터 적용됩니다)") >= 4500);
-        assert_eq!(toast_duration_ms(&"가".repeat(200)), 5500);
+    fn toast_duration_is_uniform_five_seconds() {
+        assert_eq!(toast_duration_ms("복사됨"), 5_000);
+        assert_eq!(toast_duration_ms("업로드 완료"), 5_000);
+        assert_eq!(toast_duration_ms(&"가".repeat(200)), 5_000);
     }
 }
