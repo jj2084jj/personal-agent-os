@@ -1,0 +1,81 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows-installer:
+    name: Windows x64 Native Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build 3D Village Web UI
+        working-directory: apps/village-web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build pao-host and pao-desktop (release)
+        run: cargo build --release -p pao-host -p pao-desktop
+
+      - name: Stage Windows bundle
+        shell: pwsh
+        run: |
+          $stage = "packaging/windows/stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path "$stage/apps/village-web/dist" | Out-Null
+
+          Copy-Item "target/release/pao-desktop.exe" "$stage/pao-desktop.exe"
+          Copy-Item "target/release/pao-host.exe" "$stage/pao-host.exe"
+          Copy-Item "packaging/windows/browser-bridge.mjs" "$stage/browser-bridge.mjs"
+          Copy-Item -Recurse "ai-company" "$stage/ai-company"
+          Copy-Item -Recurse "apps/village-web/dist/*" "$stage/apps/village-web/dist/"
+
+          Set-Content -Path "$stage/package.json" -Value '{"name":"pao-browser-bridge","private":true,"type":"module","dependencies":{"playwright-core":"^1.52.0"}}'
+          Push-Location $stage
+          npm install --omit=dev --no-audit --no-fund
+          Pop-Location
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "packaging/windows/installer.iss"
+
+      - name: Upload PersonalAgentOS-Setup.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PersonalAgentOS-Windows-x64-Installer
+          path: packaging/windows/out/PersonalAgentOS-Setup.exe
+          if-no-files-found: error
+
+      - name: Attach installer to GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: packaging/windows/out/PersonalAgentOS-Setup.exe
