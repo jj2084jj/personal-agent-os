@@ -55,34 +55,43 @@ fn verify_real_dir(path: &Path) -> Result<(), Outcome> {
     Ok(())
 }
 
-fn load_team_guideline_from_base(base_dir: &Path, room_name: &str) -> Option<String> {
+fn load_team_guideline_from_base(base_dir: &Path, room_name: &str) -> Option<(String, Option<i64>)> {
     let clean = room_name.trim();
     if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..") {
         return None;
     }
     let readme_path = base_dir.join("ai-company").join(clean).join("readme.md");
     let meta = std::fs::symlink_metadata(&readme_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 16 * 1024 {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 32 * 1024 {
         return None;
     }
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
     let text = std::fs::read_to_string(&readme_path).ok()?;
     let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    (!trimmed.is_empty()).then(|| (trimmed.to_string(), mtime_ms))
 }
 
 fn enrich_prompt_with_team_guideline(data_dir: &Path, room_name: &str, prompt: &str) -> String {
     let cwd = std::env::current_dir().ok();
     let legacy = cwd.as_deref().and_then(|dir| load_team_guideline_from_base(dir, room_name));
+    let (legacy_body, legacy_mtime_ms) = match legacy {
+        Some((body, mtime)) => (Some(body), mtime),
+        None => (None, None),
+    };
     let guideline = match pao_store::GuideStore::open_for_data_dir(data_dir) {
         Ok(store) => store
-            .load_or_seed_team_guideline(room_name, legacy.as_deref())
+            .load_or_sync_team_guideline(room_name, legacy_body.as_deref(), legacy_mtime_ms)
             .ok()
             .flatten()
-            .or(legacy),
-        Err(_) => legacy,
+            .or(legacy_body),
+        Err(_) => legacy_body,
     };
     match guideline {
-        Some(text) => format!("[소속 팀 지침 (team:{})]\n{text}\n\n{prompt}", room_name.trim()),
+        Some(text) => format!("[Layer 2 · 팀 공통 지침 (team:{})]\n{text}\n\n{prompt}", room_name.trim()),
         None => prompt.to_string(),
     }
 }
@@ -145,26 +154,16 @@ impl Engine {
                 _ => "naver-blog",
             };
             let collect_prompt = format!(
-                "[작업: {title} — 1/3 자료·현황 수집]\n{prompt}\n\n\
-                 필요 시 `mcp__pao__skill_load`로 `browser-operator` 스킬을 로드한 뒤, \
-                 열린 브라우저 에디터·사진·메모·체험단/캠페인 가이드·장소 정보를 우선 `mcp__pao__browser_snapshot`(DOM/접근성 트리)으로 코드 분석하세요. \
-                 `mcp__pao__browser_screenshot`은 이미지/레이아웃 시각 검증이 꼭 필요한 경우에만 최소한으로 사용하세요. \
-                 확인된 사실, 필수 가이드 조건, 이미지 목록과 배치 힌트만 근거와 함께 간결하게 요약 보고하세요. \
-                 확인되지 않은 정보는 추측하지 말고 누락 사항을 명시하세요."
+                "[Layer 3 · 작업: {title} — 1/3 자료·현황 수집]\n{prompt}\n\n\
+                 필요 시 `browser-operator` 스킬을 로드해 확인된 사실, 필수 가이드 조건, 이미지 목록과 배치 힌트만 근거와 함께 간결하게 정리하세요. 확인되지 않은 정보는 추측하지 말고 누락 사항을 명시하세요."
             );
             let write_prompt = format!(
-                "[작업: {title} — 2/3 초안 작성]\n{prompt}\n\n\
-                 필요 시 `mcp__pao__skill_load`로 `blog-writer` 스킬을 로드한 뒤, \
-                 앞 단계(`collect-context`)에서 확인된 사실과 사용자 지침만 근거로 완성도 높은 블로그 초안(제목·본문·사진 배치 안내·태그)을 작성하세요. \
-                 모든 사실 주장은 확인된 근거에 연결하고, 출처 없는 추측이나 과장은 금지합니다."
+                "[Layer 3 · 작업: {title} — 2/3 초안 작성]\n{prompt}\n\n\
+                 필요 시 `blog-writer` 스킬을 로드해 앞 단계(`collect-context`)에서 확인된 사실과 팀 지침만 근거로 초안(제목·본문·사진 배치·태그)을 작성하세요."
             );
             let save_prompt = format!(
-                "[작업: {title} — 3/3 임시저장 및 검수 요약]\n{prompt}\n\n\
-                 필요 시 `mcp__pao__skill_load`로 `{channel_skill}` 스킬을 로드한 뒤, \
-                 앞 단계(`write-draft`) 초안을 `mcp__pao__blog_draft_save`로 임시저장하고 `mcp__pao__blog_draft_read`로 재조회 검증하세요.\n\
-                 [안전 규칙] 초안 임시저장 및 검증까지만 진행하세요. \
-                 최종 외부 발행(mcp__pao__blog_publish)은 절대 자동 실행하지 말고, \
-                 사용자 검수 대기 상태로 결과와 확인 포인트를 요약 보고하세요."
+                "[Layer 3 · 작업: {title} — 3/3 임시저장 및 검수 요약]\n{prompt}\n\n\
+                 필요 시 `{channel_skill}` 스킬을 로드해 앞 단계(`write-draft`) 초안을 임시저장하고 재조회 검증한 뒤, 검수 대기 상태로 결과와 확인 포인트를 요약 보고하세요."
             );
             return vec![
                 make_step(
@@ -193,9 +192,8 @@ impl Engine {
 
         if matches!(rep, Some("browser-operator")) || (rep.is_none() && matches!(room, "browser-room" | "browser")) {
             let browser_prompt = format!(
-                "[작업: {title}]\n{prompt}\n\n\
-                 필요 시 `mcp__pao__skill_load`로 `browser-operator` 스킬을 로드한 뒤 요청된 브라우저 확인·작업을 수행하세요. \
-                 [안전 규칙] 외부 최종 발행(mcp__pao__blog_publish)은 자동 실행하지 말고 사용자 확인이 필요하면 중단 후 원인과 선택지를 보고하세요."
+                "[Layer 3 · 작업: {title}]\n{prompt}\n\n\
+                 필요 시 `browser-operator` 스킬을 로드해 요청된 브라우저 확인·작업을 수행하고 결과를 간결히 보고하세요."
             );
             return vec![make_step(
                 "browser-task",
@@ -209,10 +207,8 @@ impl Engine {
         let role_id = self.resolve_runtime_role_id(rep, room);
         let (_, tier) = workflow::workflow_step_role_meta(&role_id);
         let step_prompt = format!(
-            "[작업: {title}]\n{prompt}\n\n\
-             [안전 규칙] 초안 작성 및 임시저장까지만 준비하세요. \
-             최종 외부 발행(mcp__pao__blog_publish)은 절대 실행하지 말고, \
-             사용자 검수 대기 상태로 요약 보고하세요."
+            "[Layer 3 · 작업: {title}]\n{prompt}\n\n\
+             초안 작성 및 임시저장까지만 준비한 뒤 검수 대기 상태로 요약 보고하세요."
         );
         vec![make_step("prepare-draft", step_prompt, Vec::new(), role_id, tier)]
     }
@@ -545,9 +541,16 @@ impl Engine {
                         .is_some_and(|run| run.schedule_id == sched.id && run.awaiting_user_input)
                         && self.has_access(scope, *sid)
                 }) {
-                    let reply = cleaned_extra.unwrap_or_else(|| "이전 대화 내용을 참고해 이어서 진행해 주세요.".into());
+                    let raw_reply = cleaned_extra.unwrap_or_else(|| "이전 대화 내용을 참고해 이어서 진행해 주세요.".into());
+                    let ws = self.sessions[&paused_sid].workspace.clone();
+                    let staged = attachments::stage_attachments_in_prompt(&raw_reply, &ws, &self.cfg.data_dir);
                     let task_id = Uuid::now_v7();
-                    return self.resume_employee_run_with_user_reply(paused_sid, task_id, reply);
+                    return self.resume_employee_run_with_user_reply(
+                        paused_sid,
+                        task_id,
+                        staged.prompt,
+                        staged.staged_paths,
+                    );
                 }
                 if self.is_schedule_running(&sched.id) {
                     return Err(err(
@@ -555,15 +558,23 @@ impl Engine {
                         format!("office schedule `{}` is already running", sched.id),
                     ));
                 }
-                // Remote Manage devices are capped to 1 active scheduled workflow at a time to prevent cost fan-out.
-                if matches!(scope, OwnershipScope::Device { .. })
-                    && (self.workflows.values().any(|run| !run.finished && run.scheduled_by.is_some())
-                        || !self.employee_runs.is_empty())
-                {
-                    return Err(err(
-                        ErrorCode::InvalidState,
-                        "another scheduled AI Office workflow is already running",
-                    ));
+                // Remote Manage devices can run multiple distinct employees concurrently,
+                // capped to `MAX_REMOTE_CONCURRENT_OFFICE_RUNS` actively executing runs
+                // (paused / awaiting-user-input employees do not block new runs).
+                if matches!(scope, OwnershipScope::Device { .. }) {
+                    const MAX_REMOTE_CONCURRENT_OFFICE_RUNS: usize = 4;
+                    let active_workflows =
+                        self.workflows.values().filter(|run| !run.finished && run.scheduled_by.is_some()).count();
+                    let active_employees =
+                        self.employee_runs.values().filter(|run| !run.awaiting_user_input).count();
+                    if active_workflows + active_employees >= MAX_REMOTE_CONCURRENT_OFFICE_RUNS {
+                        return Err(err(
+                            ErrorCode::InvalidState,
+                            format!(
+                                "too many active AI Office workflows running concurrently (limit: {MAX_REMOTE_CONCURRENT_OFFICE_RUNS})"
+                            ),
+                        ));
+                    }
                 }
                 let feed_msg = match cleaned_extra.as_deref() {
                     Some(extra) => format!("직원/정기 작업 즉시 실행: {} — {}", sched.name, truncate_bubble(extra)),
@@ -665,7 +676,10 @@ impl Engine {
         let room_name =
             self.store.get_office_room(&schedule.room_id).ok().flatten().map(|r| r.name).unwrap_or_default();
         let base_prompt = match extra_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(extra) => format!("{}\n\n[사용자 추가 지시사항]\n{extra}", schedule.prompt),
+            Some(extra) => {
+                let staged = attachments::stage_attachments_in_prompt(extra, &workspace, &self.cfg.data_dir);
+                format!("{}\n\n[사용자 추가 지시사항]\n{}", schedule.prompt, staged.prompt)
+            }
             None => schedule.prompt.clone(),
         };
         let effective_prompt = enrich_prompt_with_team_guideline(&self.cfg.data_dir, &room_name, &base_prompt);
@@ -914,7 +928,10 @@ mod tests {
         std::fs::create_dir_all(&dev_dir).unwrap();
         std::fs::write(dev_dir.join("readme.md"), "AI회사에 개발 직무를 담당한다.\n").unwrap();
 
-        assert_eq!(load_team_guideline_from_base(&tmp, "개발").as_deref(), Some("AI회사에 개발 직무를 담당한다."));
+        assert_eq!(
+            load_team_guideline_from_base(&tmp, "개발").map(|(body, _)| body).as_deref(),
+            Some("AI회사에 개발 직무를 담당한다.")
+        );
         assert_eq!(load_team_guideline_from_base(&tmp, "../개발"), None);
         assert_eq!(load_team_guideline_from_base(&tmp, "개발/sub"), None);
         assert_eq!(load_team_guideline_from_base(&tmp, "없는팀"), None);

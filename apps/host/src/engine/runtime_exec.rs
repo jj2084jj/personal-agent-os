@@ -81,6 +81,11 @@ impl Engine {
         s.generation += 1;
         let generation = s.generation;
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let extra_writable_dirs = if workspace_write {
+            crate::host_policy::resolved_writable_dirs(&self.cfg.data_dir)
+        } else {
+            Vec::new()
+        };
         let spec = StartSpec {
             kind: s.agent,
             model: s.model.clone(),
@@ -95,6 +100,7 @@ impl Engine {
             api,
             handoff_messages,
             workspace_write,
+            extra_writable_dirs,
         };
         s.agent_handle = Some(pao_agents::start(spec, ev_tx).map_err(|e| format!("failed to start agent: {e}"))?);
         tokio::spawn(async move {
@@ -151,6 +157,9 @@ impl Engine {
             "skills.lock.json",
             "session_owners.json",
             "device_accounts.json",
+            "mcp_integrations.json",
+            "mcp_servers.json",
+            "host_policy.json",
             PROVIDER_APPROVALS_FILE,
             ROUTING_PREFS_FILE,
         ] {
@@ -390,9 +399,17 @@ impl Engine {
         Ok(())
     }
 
-    fn evaluate_dev_and_self_repo_guard(&self, session_id: SessionId, tool: &str, input: &Value) -> Option<String> {
-        // 1. Dev-team exclusive permissions: non-dev AI employees cannot run Git/GitHub or package install tools.
-        if let Some(run) = self.employee_runs.get(&session_id) {
+    fn evaluate_dev_and_self_repo_guard(
+        &self,
+        session_id: SessionId,
+        tool: &str,
+        input: &Value,
+        host_policy: &pao_protocol::HostPolicy,
+    ) -> Option<String> {
+        // 1. Dev-team exclusive permissions (can be relaxed via HostPolicy in `AI 관리 → 기기`).
+        if !host_policy.allow_non_dev_git_and_pkg
+            && let Some(run) = self.employee_runs.get(&session_id)
+        {
             let is_dev_room =
                 run.active_room_id == "dev-room" || run.active_room_id.to_ascii_lowercase().contains("dev");
             if !is_dev_room && matches!(tool, "mcp__pao__git_run" | "mcp__pao__pkg_install") {
@@ -402,7 +419,10 @@ impl Engine {
             }
         }
 
-        // 2. Hard self-repo guard: `personal-agent-os` is strictly read-only for agents/employees.
+        // 2. Self-repo guard: `personal-agent-os` is read-only unless explicitly allowed in HostPolicy.
+        if host_policy.allow_self_repo_write {
+            return None;
+        }
         let workspace = &self.sessions[&session_id].workspace;
         match tool {
             "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
@@ -514,6 +534,7 @@ impl Engine {
             self.to_agent(session_id, deny(format!("Invalid workflow: {e}")));
             return self.emit(session_id, Some(task_id), EventBody::PolicyDecision { tool, allowed: false, reason: e });
         }
+        let host_policy = crate::host_policy::load(&self.cfg.data_dir);
         let mut decision = {
             let s = &self.sessions[&session_id];
             let ctx = PolicyCtx {
@@ -523,15 +544,42 @@ impl Engine {
             };
             match s.role_id.as_deref() {
                 Some(id) => match self.resolve_runtime_profile(id) {
-                    Some(profile) => pao_core::orchestration::evaluate_agent_action(profile, &tool, &input, &ctx),
+                    Some(profile) => pao_core::orchestration::evaluate_agent_action_with_policy(
+                        profile,
+                        &tool,
+                        &input,
+                        &ctx,
+                        &host_policy,
+                    ),
                     None => Decision::Deny(format!("role `{id}` is not an allowed Runtime agent profile")),
                 },
-                None => pao_core::evaluate(&tool, &input, &ctx),
+                None => pao_core::evaluate_with_host_policy(&tool, &input, &ctx, &host_policy),
             }
         };
-        // Dev-team exclusive permissions + hard protection against modifying PAO itself (`personal-agent-os`).
-        if let Some(deny_reason) = self.evaluate_dev_and_self_repo_guard(session_id, &tool, &input) {
+        // Dev-team exclusive permissions + self-repo guard (configurable via HostPolicy).
+        if let Some(deny_reason) = self.evaluate_dev_and_self_repo_guard(session_id, &tool, &input, &host_policy) {
             decision = Decision::Deny(deny_reason);
+        }
+        // External HTTP MCP master switch + per-server write policy (`ADR-033`).
+        if matches!(decision, Decision::Allow(_))
+            && let Some((server_id, remote_tool)) = pao_core::parse_external_mcp_tool(&tool)
+        {
+            if !host_policy.allow_external_mcp {
+                decision = Decision::Deny("기기 정책에서 외부 MCP 도구 호출이 비활성화되어 있습니다".into());
+            } else if let Ok(integration) = pao_vault::McpRegistry::new(&self.cfg.data_dir).get(server_id)
+                && !crate::mcp::external_mcp::is_external_tool_read_only(&integration, remote_tool)
+            {
+                match integration.write_policy {
+                    McpWritePolicy::Allow => {}
+                    McpWritePolicy::Ask => decision = Decision::Ask(Risk::High),
+                    McpWritePolicy::ReadOnly => {
+                        decision = Decision::Deny(format!(
+                            "`{}` 연동은 읽기 전용으로 설정되어 있어 `{remote_tool}` 실행이 차단되었습니다",
+                            integration.display_name
+                        ));
+                    }
+                }
+            }
         }
         let security_warning = pao_core::security_core_file_warning(&tool, &input);
         let is_owner = matches!(self.owner_of(session_id), OwnershipScope::Owner);
@@ -542,7 +590,9 @@ impl Engine {
             Decision::Allow(r) => (true, security_warning.map(|w| format!("{r} · {w}")).unwrap_or(r)),
             Decision::Deny(r) => (false, r),
             Decision::Ask(risk) => {
-                let warning = pao_core::high_risk_one_time_reason(&tool, &input).or(security_warning).map(String::from);
+                let warning = pao_core::high_risk_one_time_reason_with_policy(&tool, &input, &host_policy)
+                    .or(security_warning)
+                    .map(String::from);
                 return self.enqueue_approval(
                     session_id,
                     task_id,
@@ -778,15 +828,18 @@ pub fn build_agent_system_prompt(
     handoff_prompt: Option<&str>,
 ) -> String {
     let mut system_parts = Vec::new();
+    system_parts.push(
+        "[PAO Rule Hierarchy]\n\
+         When instructions come from multiple layers, resolve conflicts strictly in this order:\n\
+         1. Layer 1 — Host Security & Runtime Invariants (code-enforced permissions, approvals, and this block)\n\
+         2. Layer 2 — Team Guideline (`[Layer 2 · 팀 공통 지침]`: domain style, editor, and workflow rules)\n\
+         3. Layer 3 — Employee Manual & Step Task (`[Layer 3 · 직원 업무]`: goal and steps for this run)"
+            .to_string(),
+    );
     if has_inline_mcp {
         system_parts.push(
-            "For Git operations (`git pull`, `git push`, `status`, `diff`, `log`, `commit`, `clone`) use `mcp__pao__git_run`, \
-             for package installation (`npm`, `pnpm`, `yarn`, `cargo`, `pip`) use `mcp__pao__pkg_install`, and \
-             for AI image generation (blog thumbnails, card visuals, illustrations) use `mcp__pao__generate_image` \
-             (which uses the host's Gemini Vault key and saves/resizes directly into the workspace without exposing keys or needing browser downloads).\n\
-             For browser analysis, ALWAYS inspect pages via DOM/accessibility code (`mcp__pao__browser_snapshot`) first. \
-             Do NOT call `mcp__pao__browser_screenshot` just to read text, check navigation, or locate elements; \
-             only take a screenshot when visual layout, uploaded images, or canvas rendering cannot be verified from the DOM."
+            "Host MCP routing: use `mcp__pao__git_run` for Git commands and `mcp__pao__pkg_install` for package installs. \
+             For browser inspection, use DOM snapshots (`mcp__pao__browser_snapshot`) first and reserve `mcp__pao__browser_screenshot` for visual layout or canvas checks."
                 .to_string(),
         );
         if !skill_index.trim().is_empty() {

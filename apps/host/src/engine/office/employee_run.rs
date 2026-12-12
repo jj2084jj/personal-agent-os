@@ -53,11 +53,6 @@ impl Engine {
         target_session_id: Option<SessionId>,
         scope: OwnershipScope,
     ) -> Res {
-        if let Some(extra) = extra_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && let Some(first) = schedule.subtasks.first_mut()
-        {
-            first.prompt = format!("{}\n\n[사용자 추가 지시사항]\n{extra}", first.prompt);
-        }
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
 
         // Reuse the user's current chat session when provided and eligible (no live/active task),
@@ -67,6 +62,7 @@ impl Engine {
         let reuse_sid = target_session_id.filter(|&sid| {
             self.sessions.get(&sid).is_some_and(|s| !s.closed)
                 && self.live_task(sid).is_none()
+                && !self.employee_runs.contains_key(&sid)
                 && self.has_access(&scope, sid)
         });
         let emp_sid = if let Some(sid) = reuse_sid {
@@ -119,6 +115,16 @@ impl Engine {
             sid
         };
 
+        let emp_workspace = self.sessions[&emp_sid].workspace.clone();
+        let mut attached_files = Vec::new();
+        if let Some(extra) = extra_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let staged = attachments::stage_attachments_in_prompt(extra, &emp_workspace, &self.cfg.data_dir);
+            attached_files = staged.staged_paths;
+            if let Some(first) = schedule.subtasks.first_mut() {
+                first.prompt = format!("{}\n\n[사용자 추가 지시사항]\n{}", first.prompt, staged.prompt);
+            }
+        }
+
         let total = schedule.subtasks.len();
         let office_task = self
             .store
@@ -163,6 +169,7 @@ impl Engine {
                 steps: schedule.subtasks.clone(),
                 current_step: 0,
                 awaiting_user_input: false,
+                attached_files,
             },
         );
 
@@ -196,7 +203,7 @@ impl Engine {
 
     pub(in crate::engine) fn start_employee_step_turn(&mut self, session_id: SessionId, step_idx: usize) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
-        let Some((base_schedule_id, emp_name, emp_manual, room_id, step, total, prev_context)) =
+        let Some((base_schedule_id, emp_name, emp_manual, room_id, step, total, prev_context, attached_files)) =
             self.employee_runs.get(&session_id).and_then(|run| {
                 let step = run.steps.get(step_idx)?.clone();
                 let prev_task = self.sessions.get(&session_id).and_then(|s| s.current_task);
@@ -209,6 +216,7 @@ impl Engine {
                     step,
                     run.steps.len(),
                     prev,
+                    run.attached_files.clone(),
                 ))
             })
         else {
@@ -258,10 +266,13 @@ impl Engine {
 
         let room_name =
             self.store.get_office_room(&active_room_id).ok().flatten().map(|r| r.name).unwrap_or_default();
-        let step_with_manual = if active_manual.is_empty() {
-            step.prompt.clone()
+        let step_with_manual = if active_manual.is_empty() || step.prompt.contains(&active_manual) {
+            format!("[Layer 3 · 직원 업무 ({active_name}) — 이번 단계 지침]\n{}", step.prompt)
         } else {
-            format!("[직원 업무 매뉴얼 ({active_name})]\n{active_manual}\n\n[이번 단계 지침]\n{}", step.prompt)
+            format!(
+                "[Layer 3 · 직원 업무 매뉴얼 ({active_name})]\n{active_manual}\n\n[Layer 3 · 이번 단계 지침]\n{}",
+                step.prompt
+            )
         };
         let body = enrich_prompt_with_team_guideline(&self.cfg.data_dir, &room_name, &step_with_manual);
         let header_title = match &handoff_banner {
@@ -270,16 +281,21 @@ impl Engine {
         };
         let mut wire_prompt = format!(
             "[AI 직원 순차 업무: {header_title}]\n{body}\n\n\
-             [실행 규칙]\n\
+             [단계 진행 규칙]\n\
              - 이번 단계({}/{total})만 완료하고 결과를 간결히 보고하세요.\n\
-             - 진행을 위해 소유자의 답변·선택·결정이 꼭 필요하면 임의로 추측하지 말고 질문과 선택지를 작성한 뒤 응답 마지막 줄에 `[PAO_NEED_USER_INPUT]` 표식을 남기세요.\n\
-             - 최종 외부 발행(mcp__pao__blog_publish)은 절대 자동 실행하지 마세요.",
+             - 소유자의 결정이 꼭 필요하면 질문과 선택지를 작성한 뒤 응답 마지막 줄에 `[PAO_NEED_USER_INPUT]`을 남기세요.",
             step_idx + 1,
         );
         if let Some(check) = step.verification_check.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             wire_prompt.push_str(&format!(
                 "\n\n[완료 검증 기준 (DoD)]\n{check}\n반드시 위 검증 기준을 통과했는지 확인한 뒤 완료 보고하세요."
             ));
+        }
+        if step_idx > 0
+            && let Some(attach_block) = attachments::format_staged_attachments_section(&attached_files)
+        {
+            wire_prompt.push_str("\n\n");
+            wire_prompt.push_str(&attach_block);
         }
         if step_idx > 0
             && let Some(prev) = prev_context.filter(|p| !p.trim().is_empty())
@@ -302,25 +318,41 @@ impl Engine {
         session_id: SessionId,
         task_id: TaskId,
         text: String,
+        new_staged_attachments: Vec<String>,
     ) -> Res {
         let db = |e: pao_store::Error| err(ErrorCode::Internal, e.to_string());
-        let Some((schedule_id, employee_name, room_id, office_task_id, step_idx, total, step_title, step_prompt)) =
-            self.employee_runs.get_mut(&session_id).map(|run| {
-                run.awaiting_user_input = false;
-                let step_title =
-                    run.steps.get(run.current_step).map(|s| s.title.clone()).unwrap_or_else(|| "단계 실행".into());
-                let step_prompt = run.steps.get(run.current_step).map(|s| s.prompt.clone()).unwrap_or_default();
-                (
-                    run.schedule_id.clone(),
-                    run.employee_name.clone(),
-                    run.room_id.clone(),
-                    run.office_task_id.clone(),
-                    run.current_step,
-                    run.steps.len(),
-                    step_title,
-                    step_prompt,
-                )
-            })
+        let Some((
+            schedule_id,
+            employee_name,
+            room_id,
+            office_task_id,
+            step_idx,
+            total,
+            step_title,
+            step_prompt,
+            all_attached_files,
+        )) = self.employee_runs.get_mut(&session_id).map(|run| {
+            run.awaiting_user_input = false;
+            for path in new_staged_attachments {
+                if !run.attached_files.iter().any(|existing| existing == &path) {
+                    run.attached_files.push(path);
+                }
+            }
+            let step_title =
+                run.steps.get(run.current_step).map(|s| s.title.clone()).unwrap_or_else(|| "단계 실행".into());
+            let step_prompt = run.steps.get(run.current_step).map(|s| s.prompt.clone()).unwrap_or_default();
+            (
+                run.schedule_id.clone(),
+                run.employee_name.clone(),
+                run.room_id.clone(),
+                run.office_task_id.clone(),
+                run.current_step,
+                run.steps.len(),
+                step_title,
+                step_prompt,
+                run.attached_files.clone(),
+            )
+        })
         else {
             return Err(err(ErrorCode::NotFound, "employee run not found"));
         };
@@ -333,12 +365,16 @@ impl Engine {
         );
         let _ = self.emit_office_state();
         self.emit(session_id, Some(task_id), EventBody::TaskCreated { text: text.clone() }).map_err(db)?;
-        let prompt = format!(
+        let mut prompt = format!(
             "[소유자 수정·추가 지시 — {employee_name} {}/{total}: {step_title}]\n{text}\n\n\
              [현재 단계 기본 지침]\n{step_prompt}\n\n\
              위 사용자의 업데이트된 지시를 우선 반영해 이번 단계({step_title})를 마저 완료하거나, 추가 확인이 여전히 필요하면 마지막 줄에 `[PAO_NEED_USER_INPUT]`을 남겨 주세요.",
             step_idx + 1,
         );
+        if let Some(attach_block) = attachments::format_staged_attachments_section(&all_attached_files) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&attach_block);
+        }
         self.dispatch_existing_task_turn(session_id, task_id, prompt, None, false)
     }
 
@@ -619,6 +655,7 @@ pub(in crate::engine) struct EmployeeRun {
     pub(in crate::engine) steps: Vec<EmployeeSubtaskWire>,
     pub(in crate::engine) current_step: usize,
     pub(in crate::engine) awaiting_user_input: bool,
+    pub(in crate::engine) attached_files: Vec<String>,
 }
 
 fn summarize_alert_text(text: &str) -> String {
