@@ -21,9 +21,21 @@ env: PAO_HOME (~/.pao), PAO_ADDR (127.0.0.1:7878), PAO_CLAUDE_BIN (claude), PAO_
      PAO_TASK_BUDGET_USD (stop a task whose agent cost exceeds this)";
 
 fn ego_bin() -> PathBuf {
-    std::env::var_os("PAO_EGO_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/bin/ego-browser"))
+    if let Some(env_bin) = std::env::var_os("PAO_EGO_BIN") {
+        return PathBuf::from(env_bin);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let bridge = dir.join("browser-bridge.mjs");
+        if bridge.is_file() {
+            return bridge;
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .unwrap_or_default();
+    PathBuf::from(home).join(".local/bin/ego-browser")
 }
 
 /// `--key value` lookup (repeatable keys return all values).

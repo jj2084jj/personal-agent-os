@@ -65,7 +65,7 @@ pub(crate) fn spawn(
         // No user/project/local settings: their `permissions.allow` rules would
         // auto-approve tools without asking the host. Same for hooks and MCP servers.
         .args(["--setting-sources", "", "--strict-mcp-config"])
-        .args(["--settings", &sandbox_settings(&spec.deny_read, spec.workspace_write).to_string()]);
+        .args(["--settings", &sandbox_settings_with_extra(&spec.deny_read, spec.workspace_write, &spec.extra_writable_dirs).to_string()]);
     let mcp_guard = spec.mcp.as_ref().map(write_mcp_config_file).transpose()?;
     if let Some(guard) = &mcp_guard {
         cmd.arg("--mcp-config").arg(&guard.0);
@@ -170,12 +170,28 @@ fn clipflow_upload_write_paths() -> Vec<String> {
     paths
 }
 
+#[cfg(test)]
 fn sandbox_settings(deny_read: &[std::path::PathBuf], allow_clipflow_write: bool) -> Value {
+    sandbox_settings_with_extra(deny_read, allow_clipflow_write, &[])
+}
+
+fn sandbox_settings_with_extra(
+    deny_read: &[std::path::PathBuf],
+    allow_clipflow_write: bool,
+    extra_writable_dirs: &[std::path::PathBuf],
+) -> Value {
     let mut deny = crate::default_sandbox_deny_read();
     deny.extend(deny_read.iter().map(|p| p.display().to_string()));
     let mut filesystem = json!({ "denyRead": deny });
     if allow_clipflow_write {
-        filesystem["allowWrite"] = json!(clipflow_upload_write_paths());
+        let mut write_paths = clipflow_upload_write_paths();
+        for p in extra_writable_dirs {
+            let s = p.display().to_string();
+            if !s.is_empty() && !write_paths.contains(&s) {
+                write_paths.push(s);
+            }
+        }
+        filesystem["allowWrite"] = json!(write_paths);
     }
     json!({
         "sandbox": {

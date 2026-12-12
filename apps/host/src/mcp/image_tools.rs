@@ -125,7 +125,7 @@ impl Server {
     }
 }
 
-fn resolve_gemini_api_key(data_dir: &Path) -> Option<String> {
+pub(super) fn resolve_gemini_api_key(data_dir: &Path) -> Option<String> {
     if let Ok(secret) = pao_vault::get_secret(data_dir, "google-api-key") {
         let trimmed = secret.trim();
         if !trimmed.is_empty() && !trimmed.contains('\r') && !trimmed.contains('\n') {
@@ -143,7 +143,7 @@ fn resolve_gemini_api_key(data_dir: &Path) -> Option<String> {
     None
 }
 
-fn validate_model_name(model: &str) -> Result<(), String> {
+pub(super) fn validate_model_name(model: &str) -> Result<(), String> {
     if model.len() > 128
         || !model.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
     {
@@ -190,6 +190,15 @@ fn infer_aspect_ratio(width: Option<u32>, height: Option<u32>) -> &'static str {
 }
 
 fn resolve_safe_output_path(workspace: &Path, data_dir: &Path, raw: &str) -> Result<PathBuf, String> {
+    resolve_safe_path_with_exts(workspace, data_dir, raw, &["png", "jpg", "jpeg", "webp"])
+}
+
+pub(super) fn resolve_safe_path_with_exts(
+    workspace: &Path,
+    data_dir: &Path,
+    raw: &str,
+    allowed_exts: &[&str],
+) -> Result<PathBuf, String> {
     let candidate = PathBuf::from(raw);
     if candidate.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("output_path must not contain `..` path traversal".into());
@@ -200,8 +209,11 @@ fn resolve_safe_output_path(workspace: &Path, data_dir: &Path, raw: &str) -> Res
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
-        return Err("output_path must end with .png, .jpg, .jpeg, or .webp".into());
+    if !allowed_exts.iter().any(|allowed| ext == *allowed) {
+        return Err(format!(
+            "output_path must end with one of: {}",
+            allowed_exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ")
+        ));
     }
 
     let abs = if candidate.is_absolute() { candidate } else { workspace.join(&candidate) };
@@ -258,12 +270,21 @@ async fn call_gemini_generate_image(
             }
         }
     });
+    post_gemini_json(api_key, &url, &payload, REQUEST_TIMEOUT_SECS, MAX_DOWNLOAD_BYTES).await
+}
 
-    let req_path = std::env::temp_dir().join(format!("pao-img-req-{}.json", uuid::Uuid::new_v4()));
-    let payload_bytes = serde_json::to_vec(&payload).map_err(|e| format!("failed to serialize request: {e}"))?;
+pub(super) async fn post_gemini_json(
+    api_key: &str,
+    url: &str,
+    payload: &Value,
+    timeout_secs: &str,
+    max_bytes: &str,
+) -> Result<(u16, String), String> {
+    let req_path = std::env::temp_dir().join(format!("pao-gemini-req-{}.json", uuid::Uuid::new_v4()));
+    let payload_bytes = serde_json::to_vec(payload).map_err(|e| format!("failed to serialize request: {e}"))?;
     std::fs::write(&req_path, &payload_bytes).map_err(|e| format!("failed to stage request payload: {e}"))?;
 
-    let mut cfg = format!("url = \"{}\"\n", escape_curl_config_value(&url));
+    let mut cfg = format!("url = \"{}\"\n", escape_curl_config_value(url));
     cfg.push_str("request = \"POST\"\n");
     cfg.push_str(&format!("header = \"x-goog-api-key: {}\"\n", escape_curl_config_value(api_key)));
     cfg.push_str("header = \"Content-Type: application/json\"\n");
@@ -274,9 +295,9 @@ async fn call_gemini_generate_image(
             "--silent",
             "--show-error",
             "--max-time",
-            REQUEST_TIMEOUT_SECS,
+            timeout_secs,
             "--max-filesize",
-            MAX_DOWNLOAD_BYTES,
+            max_bytes,
             "--write-out",
             "\n%{http_code}",
             "-K",
@@ -308,13 +329,59 @@ async fn call_gemini_generate_image(
     let out = out.map_err(|e| format!("curl execution failed: {e}"))?;
     if !out.status.success() {
         let stderr = redact_secret(&String::from_utf8_lossy(&out.stderr), api_key);
-        return Err(format!("Gemini image request failed: {}", stderr.trim()));
+        return Err(format!("Gemini API request failed: {}", stderr.trim()));
     }
 
     let full = String::from_utf8_lossy(&out.stdout);
     let (body, code_str) = full.rsplit_once('\n').unwrap_or(("", full.as_ref()));
     let status = code_str.trim().parse::<u16>().unwrap_or(0);
     Ok((status, redact_secret(body, api_key)))
+}
+
+pub(super) async fn download_gemini_file(
+    api_key: &str,
+    url: &str,
+    output_path: &Path,
+    timeout_secs: &str,
+    max_bytes: &str,
+) -> Result<u16, String> {
+    if !url.starts_with("https://generativelanguage.googleapis.com/") {
+        return Err("refusing to download media from non-Gemini origin".into());
+    }
+    let mut cfg = format!("url = \"{}\"\n", escape_curl_config_value(url));
+    cfg.push_str(&format!("header = \"x-goog-api-key: {}\"\n", escape_curl_config_value(api_key)));
+    cfg.push_str(&format!("output = \"{}\"\n", escape_curl_config_value(&output_path.to_string_lossy())));
+
+    let mut child = Command::new("/usr/bin/curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--location",
+            "--max-time",
+            timeout_secs,
+            "--max-filesize",
+            max_bytes,
+            "--write-out",
+            "%{http_code}",
+            "-K",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn curl: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(cfg.as_bytes()).await.map_err(|e| format!("failed to write curl config: {e}"))?;
+    }
+    let out = child.wait_with_output().await.map_err(|e| format!("curl download failed: {e}"))?;
+    if !out.status.success() {
+        let stderr = redact_secret(&String::from_utf8_lossy(&out.stderr), api_key);
+        return Err(format!("Gemini media download failed: {}", stderr.trim()));
+    }
+    let code = String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().unwrap_or(0);
+    Ok(code)
 }
 
 fn extract_generated_image(body: &str) -> Result<(String, Vec<u8>), String> {
@@ -423,14 +490,14 @@ fn escape_curl_config_value(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn redact_secret(text: &str, secret: &str) -> String {
+pub(super) fn redact_secret(text: &str, secret: &str) -> String {
     if secret.is_empty() {
         return text.to_string();
     }
     text.replace(secret, "[REDACTED]")
 }
 
-fn truncate_error(s: &str, max_chars: usize) -> String {
+pub(super) fn truncate_error(s: &str, max_chars: usize) -> String {
     let mut iter = s.chars();
     let collected: String = iter.by_ref().take(max_chars).collect();
     if iter.next().is_some() { format!("{collected}...") } else { collected }

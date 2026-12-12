@@ -1,7 +1,7 @@
 //! Tool execution policy evaluation, hard-deny guards, and high-risk 1-time approval rules.
 
 use crate::path_guard::{normalize_text_for_security_scan, touches_host_data_dir};
-use pao_protocol::Risk;
+use pao_protocol::{HostPolicy, Risk};
 use serde_json::Value;
 use std::path::Path;
 
@@ -276,12 +276,20 @@ fn is_non_official_pkg_spec(spec: &str) -> bool {
         || lower.starts_with("ssh://")
 }
 
-/// Classifies operations that MUST trigger an explicit 1-time confirmation (`ORCH-20`).
-pub fn high_risk_one_time_reason(tool: &str, input: &Value) -> Option<&'static str> {
-    if is_always_ask(tool) || looks_like_publish_action(tool, input) {
+/// Classifies operations that trigger an explicit 1-time confirmation (`ORCH-20`),
+/// respecting user-configured `HostPolicy` toggles.
+pub fn high_risk_one_time_reason_with_policy(
+    tool: &str,
+    input: &Value,
+    policy: &HostPolicy,
+) -> Option<&'static str> {
+    if !policy.allow_external_publish && (is_always_ask(tool) || looks_like_publish_action(tool, input)) {
         return Some("외부 공개 발행은 매번 1회 확인이 필요합니다.");
     }
     if tool == "mcp__pao__git_run" {
+        if policy.allow_git_destructive {
+            return None;
+        }
         let action = input.get("action").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
         let args: Vec<&str> = input
             .get("args")
@@ -313,6 +321,9 @@ pub fn high_risk_one_time_reason(tool: &str, input: &Value) -> Option<&'static s
         return None;
     }
     if tool == "mcp__pao__pkg_install" {
+        if policy.allow_pkg_install_and_scripts {
+            return None;
+        }
         if input.get("allow_scripts").and_then(Value::as_bool).unwrap_or(false) {
             return Some("npm/패키지 install 스크립트 실행 허용은 1회 확인이 필요합니다.");
         }
@@ -334,10 +345,10 @@ pub fn high_risk_one_time_reason(tool: &str, input: &Value) -> Option<&'static s
     {
         let tokens = split_shell_tokens(cmd);
         let lower_cmd = cmd.to_ascii_lowercase();
-        if tokens.iter().any(|t| token_basename(t).eq_ignore_ascii_case("sudo")) {
+        if !policy.allow_sudo && tokens.iter().any(|t| token_basename(t).eq_ignore_ascii_case("sudo")) {
             return Some("sudo 관리자 권한 명령은 1회 확인이 필요합니다.");
         }
-        if contains_rm_recursive_force(&tokens) {
+        if !policy.allow_rm_rf && contains_rm_recursive_force(&tokens) {
             return Some("대량 강제 삭제(rm -rf)는 1회 확인이 필요합니다.");
         }
         if (lower_cmd.contains("pao-host") || lower_cmd.contains("pao-relay"))
@@ -345,58 +356,67 @@ pub fn high_risk_one_time_reason(tool: &str, input: &Value) -> Option<&'static s
         {
             return Some("실행 중인 pao-host/pao-relay 중지 또는 재시작은 1회 확인이 필요합니다.");
         }
-        if tokens
-            .windows(2)
-            .any(|w| token_basename(w[0]).eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("push"))
-            && (contains_git_force_flag(&tokens) || tokens.iter().any(|t| t.contains("://")))
-        {
-            return Some("git force push 또는 새 URL 푸시는 1회 확인이 필요합니다.");
+        if !policy.allow_git_destructive {
+            if tokens
+                .windows(2)
+                .any(|w| token_basename(w[0]).eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("push"))
+                && (contains_git_force_flag(&tokens) || tokens.iter().any(|t| t.contains("://")))
+            {
+                return Some("git force push 또는 새 URL 푸시는 1회 확인이 필요합니다.");
+            }
+            if tokens
+                .windows(2)
+                .any(|w| token_basename(w[0]).eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("reset"))
+                && tokens.contains(&"--hard")
+            {
+                return Some("git reset --hard 는 1회 확인이 필요합니다.");
+            }
+            if tokens
+                .windows(2)
+                .any(|w| token_basename(w[0]).eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("clean"))
+                && tokens.iter().any(|t| {
+                    let l = t.to_ascii_lowercase();
+                    l.starts_with('-') && l.contains('f') && l.contains('d')
+                })
+            {
+                return Some("git clean -fd 는 1회 확인이 필요합니다.");
+            }
+            if tokens
+                .windows(2)
+                .any(|w| token_basename(w[0]).eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("remote"))
+                && tokens.iter().any(|t| matches!(t.to_ascii_lowercase().as_str(), "set-url" | "add"))
+            {
+                return Some("git remote 추가/URL 변경은 1회 확인이 필요합니다.");
+            }
         }
-        if tokens
-            .windows(2)
-            .any(|w| token_basename(w[0]).eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("reset"))
-            && tokens.contains(&"--hard")
-        {
-            return Some("git reset --hard 는 1회 확인이 필요합니다.");
-        }
-        if tokens
-            .windows(2)
-            .any(|w| token_basename(w[0]).eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("clean"))
-            && tokens.iter().any(|t| {
-                let l = t.to_ascii_lowercase();
-                l.starts_with('-') && l.contains('f') && l.contains('d')
-            })
-        {
-            return Some("git clean -fd 는 1회 확인이 필요합니다.");
-        }
-        if tokens
-            .windows(2)
-            .any(|w| token_basename(w[0]).eq_ignore_ascii_case("git") && w[1].eq_ignore_ascii_case("remote"))
-            && tokens.iter().any(|t| matches!(t.to_ascii_lowercase().as_str(), "set-url" | "add"))
-        {
-            return Some("git remote 추가/URL 변경은 1회 확인이 필요합니다.");
-        }
-        if tokens.windows(2).any(|w| {
-            token_basename(w[0]).eq_ignore_ascii_case("brew")
-                && matches!(w[1].to_ascii_lowercase().as_str(), "install" | "upgrade" | "uninstall" | "reinstall")
-        }) {
-            return Some("brew 전역 패키지 설치/변경은 1회 확인이 필요합니다.");
-        }
-        if tokens.iter().any(|t| is_non_official_pkg_spec(t))
-            && ["npm", "pnpm", "yarn", "pip", "pip3", "cargo"]
-                .iter()
-                .any(|mgr| tokens.iter().any(|t| token_basename(t).eq_ignore_ascii_case(mgr)))
-        {
-            return Some("임의 URL·git+·file: 패키지 설치는 1회 확인이 필요합니다.");
-        }
-        if ["npm", "pnpm", "yarn"].iter().any(|mgr| tokens.iter().any(|t| token_basename(t).eq_ignore_ascii_case(mgr)))
-            && (tokens.iter().any(|t| t.eq_ignore_ascii_case("run") || t.eq_ignore_ascii_case("postinstall"))
-                || lower_cmd.contains("--ignore-scripts=false"))
-        {
-            return Some("npm/pnpm/yarn 스크립트 실행은 1회 확인이 필요합니다.");
+        if !policy.allow_pkg_install_and_scripts {
+            if tokens.windows(2).any(|w| {
+                token_basename(w[0]).eq_ignore_ascii_case("brew")
+                    && matches!(w[1].to_ascii_lowercase().as_str(), "install" | "upgrade" | "uninstall" | "reinstall")
+            }) {
+                return Some("brew 전역 패키지 설치/변경은 1회 확인이 필요합니다.");
+            }
+            if tokens.iter().any(|t| is_non_official_pkg_spec(t))
+                && ["npm", "pnpm", "yarn", "pip", "pip3", "cargo"]
+                    .iter()
+                    .any(|mgr| tokens.iter().any(|t| token_basename(t).eq_ignore_ascii_case(mgr)))
+            {
+                return Some("임의 URL·git+·file: 패키지 설치는 1회 확인이 필요합니다.");
+            }
+            if ["npm", "pnpm", "yarn"].iter().any(|mgr| tokens.iter().any(|t| token_basename(t).eq_ignore_ascii_case(mgr)))
+                && (tokens.iter().any(|t| t.eq_ignore_ascii_case("run") || t.eq_ignore_ascii_case("postinstall"))
+                    || lower_cmd.contains("--ignore-scripts=false"))
+            {
+                return Some("npm/pnpm/yarn 스크립트 실행은 1회 확인이 필요합니다.");
+            }
         }
     }
     None
+}
+
+/// Classifies operations that MUST trigger an explicit 1-time confirmation (`ORCH-20`) under default policy.
+pub fn high_risk_one_time_reason(tool: &str, input: &Value) -> Option<&'static str> {
+    high_risk_one_time_reason_with_policy(tool, input, &HostPolicy::default())
 }
 
 /// Never covered by "approve for session": each use needs its own one-time approval.
@@ -412,7 +432,51 @@ pub fn requires_one_time_approval(tool: &str, input: &Value) -> bool {
     is_always_ask(tool) || high_risk_one_time_reason(tool, input).is_some()
 }
 
+/// Policy-aware variant of [`requires_one_time_approval`].
+pub fn requires_one_time_approval_with_policy(tool: &str, input: &Value, policy: &HostPolicy) -> bool {
+    (!policy.allow_external_publish && is_always_ask(tool))
+        || high_risk_one_time_reason_with_policy(tool, input, policy).is_some()
+}
+
+/// Prefix for external HTTP MCP tools proxied through `pao-host mcp` (`ADR-033`).
+pub const EXTERNAL_MCP_PREFIX: &str = "mcp__pao__ext__";
+
+/// Parses an external MCP tool name (`mcp__pao__ext__<server_id>__<tool_name>` or `ext__<server_id>__<tool_name>`).
+pub fn parse_external_mcp_tool(tool: &str) -> Option<(&str, &str)> {
+    let rest = tool.strip_prefix(EXTERNAL_MCP_PREFIX).or_else(|| tool.strip_prefix("ext__"))?;
+    let (server_id, remote_tool) = rest.split_once("__")?;
+    if server_id.is_empty() || remote_tool.is_empty() {
+        return None;
+    }
+    Some((server_id, remote_tool))
+}
+
+/// Heuristic for whether an external MCP tool name is read-only when `readOnlyHint` is absent.
+pub fn is_external_mcp_read_only_name(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    const READ_PREFIXES: &[&str] = &[
+        "get_",
+        "list_",
+        "search_",
+        "read_",
+        "fetch_",
+        "describe_",
+        "find_",
+        "show_",
+        "view_",
+        "query_",
+        "inspect_",
+        "check_",
+        "whoami",
+    ];
+    READ_PREFIXES.iter().any(|p| lower.starts_with(p)) || matches!(lower.as_str(), "me" | "status" | "ping")
+}
+
 pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
+    evaluate_with_host_policy(tool, input, ctx, &HostPolicy::default())
+}
+
+pub fn evaluate_with_host_policy(tool: &str, input: &Value, ctx: &PolicyCtx, policy: &HostPolicy) -> Decision {
     let raw = input.to_string();
     let norm_scan = normalize_text_for_security_scan(&raw);
     if touches_host_data_dir(&raw, ctx.host_data_dir, ctx.workspace) {
@@ -430,13 +494,12 @@ pub fn evaluate(tool: &str, input: &Value, ctx: &PolicyCtx) -> Decision {
     if let Some(allowed) = ctx.skill_tools
         && !tool.starts_with("mcp__pao__skill_")
         && tool != "mcp__pao__generate_image"
+        && !tool.starts_with(EXTERNAL_MCP_PREFIX)
         && !tool_matches(allowed, tool)
     {
         return Decision::Deny(format!("{tool} is outside the active skill's allowed_tools"));
     }
-    // D-030 + D-040 (`ORCH-20`): owner trust mode still stops hard denies above and
-    // enforces explicit 1-time confirmation on external publish & high-risk CLI actions.
-    if requires_one_time_approval(tool, input) {
+    if requires_one_time_approval_with_policy(tool, input, policy) {
         return Decision::Ask(Risk::High);
     }
     Decision::Allow("auto-approved".into())

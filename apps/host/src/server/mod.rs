@@ -1,8 +1,10 @@
 //! WebSocket gateway: auth + version handshake, backlog replay, live stream, commands.
 
+mod attachments;
 mod auth;
 mod media_grant;
 mod query;
+mod village;
 
 pub use auth::{DeviceIdentity, DeviceSessions};
 use auth::{Role, ct_eq, device_local_cli_control, device_office_access, lookup_device_session};
@@ -11,10 +13,13 @@ use query::query_result;
 use crate::engine::{
     EngineHandle, OwnershipScope, device_id_from_workspace, resolve_device_workspace, resolve_local_cli_workspace,
 };
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::response::Response;
-use axum::{Router, routing::get};
+use axum::{
+    Router,
+    routing::{get, post},
+};
 use pao_protocol::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -63,12 +68,23 @@ pub async fn serve_with_sessions(
     device_sessions: DeviceSessions,
 ) -> std::io::Result<()> {
     let (kicked_devices, _) = tokio::sync::broadcast::channel(64);
-    let app = Router::new().route("/ws", get(upgrade)).with_state(Arc::new(Ctx {
-        gateway,
-        device_sessions,
-        kicked_devices,
-        quota_cache: std::sync::Mutex::new(HashMap::new()),
-    }));
+    let app = Router::new()
+        .route("/ws", get(upgrade))
+        .route("/village", get(village::redirect_to_slash))
+        .route("/village/", get(village::serve_index))
+        .route("/village/{*path}", get(village::serve_asset))
+        .route(
+            "/api/attachments",
+            post(attachments::upload_attachment)
+                .options(attachments::preflight)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .with_state(Arc::new(Ctx {
+            gateway,
+            device_sessions,
+            kicked_devices,
+            quota_cache: std::sync::Mutex::new(HashMap::new()),
+        }));
     axum::serve(listener, app).await
 }
 
@@ -124,11 +140,12 @@ async fn connection(mut socket: WebSocket, ctx: Arc<Ctx>) {
     }
     let scope = role.scope();
     let mut kicked = ctx.kicked_devices.subscribe();
-    let Some(mut sub) = ctx.gateway.engine.subscribe(resume_from.unwrap_or(0)).await else { return };
-    let mut backlog: std::collections::VecDeque<Event> =
+    let resume_seq = resume_from.unwrap_or(0);
+    let Some(mut sub) = ctx.gateway.engine.subscribe(resume_seq).await else { return };
+    let visible: Vec<Event> =
         sub.backlog.into_iter().filter(|ev| ctx.gateway.engine.can_access(&scope, ev.session_id)).collect();
-    let visible_latest_seq =
-        backlog.back().map(|e| e.seq).unwrap_or_else(|| resume_from.unwrap_or(0).min(sub.latest_seq));
+    let mut backlog = compact_backlog_for_client(visible, resume_seq);
+    let visible_latest_seq = backlog.back().map(|e| e.seq).unwrap_or_else(|| resume_seq.min(sub.latest_seq));
     if !send(
         &mut socket,
         &HostMsg::Welcome {
@@ -346,4 +363,107 @@ async fn dispatch_command(
         (OwnershipScope::Device { .. }, other) => other,
     };
     gateway.engine.command_scoped(cmd_id, cmd, scope.clone()).await
+}
+
+/// Drops closed-session churn from the initial/resumed backlog so deleted sessions
+/// never flash across the client sidebar and cold sync completes immediately:
+/// - Cold start (`resume_from == 0`): omit all events belonging to any session that has
+///   `EventBody::SessionClosed` in the backlog (preserving global `Uuid::nil()` events).
+/// - Warm resume (`resume_from > 0`): omit sessions that were BOTH started and closed within
+///   the delta; for sessions created before `resume_from` and closed during the delta, keep
+///   only `EventBody::SessionClosed` so the client cleanly removes its cached copy without
+///   flashing intermediate messages.
+fn compact_backlog_for_client(backlog: Vec<Event>, resume_from: u64) -> std::collections::VecDeque<Event> {
+    use std::collections::HashSet;
+
+    let mut closed_sessions: HashSet<SessionId> = HashSet::new();
+    let mut started_in_delta: HashSet<SessionId> = HashSet::new();
+    for ev in &backlog {
+        if ev.session_id == Uuid::nil() {
+            continue;
+        }
+        if ev.body == EventBody::SessionClosed {
+            closed_sessions.insert(ev.session_id);
+        } else if matches!(ev.body, EventBody::SessionCreated { .. }) {
+            started_in_delta.insert(ev.session_id);
+        }
+    }
+    if closed_sessions.is_empty() {
+        return backlog.into();
+    }
+    backlog
+        .into_iter()
+        .filter(|ev| {
+            if ev.session_id == Uuid::nil() || !closed_sessions.contains(&ev.session_id) {
+                return true;
+            }
+            if resume_from == 0 || started_in_delta.contains(&ev.session_id) {
+                return false;
+            }
+            ev.body == EventBody::SessionClosed
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod backlog_compaction_tests {
+    use super::compact_backlog_for_client;
+    use pao_protocol::{AgentKind, Event, EventBody, SessionId, Uuid};
+    use std::path::PathBuf;
+
+    fn ev(seq: u64, session_id: SessionId, body: EventBody) -> Event {
+        Event { seq, id: Uuid::now_v7(), at: seq as i64 * 1000, session_id, task_id: None, body }
+    }
+
+    fn started() -> EventBody {
+        EventBody::SessionCreated {
+            agent: AgentKind::Mock,
+            model: None,
+            workspace: PathBuf::from("/tmp"),
+            parent_session_id: None,
+            hidden_from_sidebar: false,
+            office_room_id: None,
+        }
+    }
+
+    #[test]
+    fn cold_start_drops_all_closed_sessions_and_keeps_active_and_global_events() {
+        let closed = Uuid::now_v7();
+        let active = Uuid::now_v7();
+        let backlog = vec![
+            ev(1, closed, started()),
+            ev(2, closed, EventBody::TaskCreated { text: "old".into() }),
+            ev(3, active, started()),
+            ev(4, closed, EventBody::SessionClosed),
+            ev(5, Uuid::nil(), EventBody::DeviceLocalCliControlChanged { device_id: "d1".into(), enabled: true }),
+            ev(6, active, EventBody::TaskCreated { text: "hi".into() }),
+        ];
+        let compacted = compact_backlog_for_client(backlog, 0);
+        let seqs: Vec<u64> = compacted.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![3, 5, 6]);
+    }
+
+    #[test]
+    fn warm_resume_keeps_session_closed_for_previously_cached_session_only() {
+        let cached_then_closed = Uuid::now_v7();
+        let ephemeral = Uuid::now_v7();
+        let active = Uuid::now_v7();
+        let backlog = vec![
+            ev(11, cached_then_closed, EventBody::TaskCreated { text: "msg while offline".into() }),
+            ev(12, cached_then_closed, EventBody::SessionClosed),
+            ev(13, ephemeral, started()),
+            ev(14, ephemeral, EventBody::SessionClosed),
+            ev(15, active, EventBody::TaskCreated { text: "still open".into() }),
+        ];
+        let compacted = compact_backlog_for_client(backlog, 10);
+        let seqs: Vec<u64> = compacted.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![12, 15]);
+    }
+
+    #[test]
+    fn all_closed_cold_start_produces_empty_backlog() {
+        let s = Uuid::now_v7();
+        let backlog = vec![ev(1, s, started()), ev(2, s, EventBody::SessionClosed)];
+        assert!(compact_backlog_for_client(backlog, 0).is_empty());
+    }
 }

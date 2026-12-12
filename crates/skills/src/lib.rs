@@ -126,16 +126,15 @@ pub fn read_lock(data_dir: &Path) -> Result<Lock, String> {
 
 fn write_lock(data_dir: &Path, lock: &Lock) -> Result<(), String> {
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     let target = lock_path(data_dir);
     let tmp = target.with_extension("tmp");
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
     f.write_all(serde_json::to_string_pretty(lock).expect("serializable").as_bytes()).map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())?;
     std::fs::rename(tmp, target).map_err(|e| e.to_string())
@@ -377,8 +376,17 @@ mod tests {
     #[test]
     fn builtins_load_and_resolve() {
         let r = Registry::load(&tmp()).unwrap();
-        assert!(r.skills.is_empty(), "{:?}", r.warnings);
-        assert_eq!(r.index(), "");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        for id in ["video-producer", "video-writer", "video-designer", "video-editor"] {
+            assert!(r.skills.contains_key(id), "missing built-in skill `{id}`");
+            assert!(!r.resolve(id).unwrap().is_empty());
+        }
+        let producer = &r.skills["video-producer"].manifest;
+        assert!(producer.representative);
+        assert_eq!(r.default_room_for("video-producer"), "marketing");
+        let chain_ids: Vec<&str> = r.companion_chain("video-producer").into_iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(chain_ids, vec!["video-producer", "video-writer", "video-designer", "video-editor"]);
+        assert!(r.index().contains("video-producer"));
     }
 
     /// The former built-ins, installed the way a user would install them.

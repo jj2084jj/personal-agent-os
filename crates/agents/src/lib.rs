@@ -102,6 +102,9 @@ pub struct StartSpec {
     pub handoff_messages: Vec<ChatMessage>,
     /// Allow sandboxed writes inside the session workspace (Owner desktop sessions with write-capable roles).
     pub workspace_write: bool,
+    /// Extra host directories outside the workspace where sandboxed writes/cleanup are permitted
+    /// (configured by the user in `AI 관리 → 기기` HostPolicy).
+    pub extra_writable_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone)]

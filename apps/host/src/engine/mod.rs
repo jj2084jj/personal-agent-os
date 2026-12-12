@@ -21,6 +21,7 @@ use std::time::Duration;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+mod attachments;
 mod compaction;
 mod office;
 mod ownership;
@@ -1260,8 +1261,11 @@ impl Engine {
             )
         };
 
+        let staged = attachments::stage_attachments_in_prompt(&text, &workspace, &self.cfg.data_dir);
+        let text = staged.prompt;
+
         if self.employee_runs.contains_key(&session_id) {
-            return self.resume_employee_run_with_user_reply(session_id, task_id, text);
+            return self.resume_employee_run_with_user_reply(session_id, task_id, text, staged.staged_paths);
         }
 
         if let Some(plan_body) = parse_explicit_plan_command(&text) {

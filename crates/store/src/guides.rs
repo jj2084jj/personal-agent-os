@@ -226,15 +226,35 @@ impl GuideStore {
     /// Reads `team:<team_name>` from SQLite first; if missing and `legacy_body` is provided,
     /// seeds it once into SQLite without touching the legacy file on disk.
     pub fn load_or_seed_team_guideline(&self, team_name: &str, legacy_body: Option<&str>) -> Result<Option<String>> {
+        self.load_or_sync_team_guideline(team_name, legacy_body, None)
+    }
+
+    /// Reads `team:<team_name>` from SQLite, seeding from `legacy_body` when absent and
+    /// refreshing SQLite when the disk `readme.md` has a strictly newer modification timestamp
+    /// (`legacy_mtime_ms > updated_at_ms`) and different content.
+    pub fn load_or_sync_team_guideline(
+        &self,
+        team_name: &str,
+        legacy_body: Option<&str>,
+        legacy_mtime_ms: Option<i64>,
+    ) -> Result<Option<String>> {
         let clean_team = team_name.trim();
         if clean_team.is_empty() || clean_team.contains('/') || clean_team.contains('\\') || clean_team.contains("..") {
             return Ok(None);
         }
         let key = format!("team:{clean_team}");
+        let trimmed_legacy = legacy_body.map(str::trim).filter(|s| !s.is_empty());
         if let Some(rec) = self.get(&key)? {
+            if let Some(disk_body) = trimmed_legacy
+                && disk_body != rec.body
+                && legacy_mtime_ms.is_some_and(|mt| mt > rec.updated_at_ms)
+            {
+                let updated = self.save(&key, "team", &rec.title, disk_body, "sync:readme")?;
+                return Ok(Some(updated.body));
+            }
             return Ok(Some(rec.body));
         }
-        let Some(body) = legacy_body.map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(body) = trimmed_legacy else {
             return Ok(None);
         };
         let saved = self.save(&key, "team", &format!("{clean_team} 팀 지침"), body, "seed:legacy")?;
@@ -260,6 +280,21 @@ mod tests {
         assert_eq!(v2.version, 2);
         let reloaded = store.load_or_seed_team_guideline("마케팅", Some("기존 마케팅 팀 지침 v1")).unwrap();
         assert_eq!(reloaded.as_deref(), Some("아이폰에서 수정한 새 지침 v2"));
+
+        // Older disk mtime does not overwrite newer DB edits.
+        let kept = store
+            .load_or_sync_team_guideline("마케팅", Some("오래된 디스크 파일"), Some(v2.updated_at_ms - 1_000))
+            .unwrap();
+        assert_eq!(kept.as_deref(), Some("아이폰에서 수정한 새 지침 v2"));
+
+        // Strictly newer disk mtime syncs updated readme.md into SQLite.
+        let synced = store
+            .load_or_sync_team_guideline("마케팅", Some("새로 수정한 readme.md v3"), Some(v2.updated_at_ms + 1_000))
+            .unwrap();
+        assert_eq!(synced.as_deref(), Some("새로 수정한 readme.md v3"));
+        let rec3 = store.get("team:마케팅").unwrap().unwrap();
+        assert_eq!(rec3.version, 3);
+        assert_eq!(rec3.updated_by, "sync:readme");
 
         // List & delete work cleanly.
         assert_eq!(store.list(Some("team")).unwrap().len(), 1);

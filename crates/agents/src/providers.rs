@@ -440,7 +440,7 @@ impl ConnectionProfile {
 
         if self.provider == ProviderKind::Anthropic || matches!(self.id.as_str(), "claude-cli" | "anthropic-direct") {
             let families: &[&str] = match tier {
-                ModelTier::Reasoning => &["opus", "sonnet", "haiku"],
+                ModelTier::Reasoning => &["opus", "fable", "sonnet", "haiku"],
                 ModelTier::Coding | ModelTier::Balanced | ModelTier::Vision => &["sonnet", "opus", "haiku"],
                 ModelTier::Fast => &["haiku", "sonnet"],
                 ModelTier::Local => return None,
@@ -1008,8 +1008,11 @@ fn default_connection_profiles() -> Vec<ConnectionProfile> {
                 ModelCatalogEntry::verified("gemini-4-carbon-high"),
                 ModelCatalogEntry::verified("gemini-4-carbon-medium"),
                 ModelCatalogEntry::verified("gemini-4-carbon-low"),
+                ModelCatalogEntry::verified("gemini-4-hydrogen-medium"),
                 ModelCatalogEntry::verified("claude-opus-5-5-high"),
+                ModelCatalogEntry::verified("claude-opus-5-5-medium"),
                 ModelCatalogEntry::verified("claude-sonnet-5-5-high"),
+                ModelCatalogEntry::verified("claude-sonnet-5-5-medium"),
             ],
             billing_mode: BillingMode::SubscriptionUnknownCli,
             data_egress: DataEgressPolicy::ApprovedCloud,
@@ -1121,11 +1124,12 @@ fn default_connection_profiles() -> Vec<ConnectionProfile> {
             display_name: "Anthropic Direct API".into(),
             provider: ProviderKind::Anthropic,
             runtime: RuntimeKind::DirectApi,
-            default_model: "claude-sonnet-4-5".into(),
+            default_model: "claude-sonnet-5-5".into(),
             models: vec![
-                ModelCatalogEntry::candidate("claude-sonnet-4-5"),
-                ModelCatalogEntry::candidate("claude-opus-4-1"),
-                ModelCatalogEntry::candidate("claude-haiku-3-5"),
+                ModelCatalogEntry::candidate("claude-sonnet-5-5"),
+                ModelCatalogEntry::candidate("claude-opus-5-5"),
+                ModelCatalogEntry::candidate("claude-haiku-5-5"),
+                ModelCatalogEntry::candidate("claude-fable-5-2"),
             ],
             billing_mode: BillingMode::MeteredUsd,
             data_egress: DataEgressPolicy::ApprovedCloud,
@@ -1590,9 +1594,9 @@ mod tests {
         assert_eq!(claude.model_for_tier(ModelTier::Fast).as_deref(), Some("haiku"));
 
         let anth = reg.get("anthropic-direct").expect("anthropic-direct");
-        assert_eq!(anth.model_for_tier(ModelTier::Reasoning).as_deref(), Some("claude-opus-4-1"));
-        assert_eq!(anth.model_for_tier(ModelTier::Coding).as_deref(), Some("claude-sonnet-4-5"));
-        assert_eq!(anth.model_for_tier(ModelTier::Fast).as_deref(), Some("claude-haiku-3-5"));
+        assert_eq!(anth.model_for_tier(ModelTier::Reasoning).as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(anth.model_for_tier(ModelTier::Coding).as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(anth.model_for_tier(ModelTier::Fast).as_deref(), Some("claude-haiku-5-5"));
 
         let agy = reg.get("agy-cli").expect("agy-cli");
         assert_eq!(agy.model_for_tier(ModelTier::Reasoning).as_deref(), Some("gemini-4-neon-high"));

@@ -140,6 +140,29 @@ pub enum Query {
     },
     /// Lists recorded capability frontier (`IMPOSSIBLE.md`) entries.
     ListImpossibleEntries,
+    /// Lists registered external HTTP MCP integrations (metadata + cached tools, never secrets).
+    McpIntegrations,
+    /// Owner only. Creates or updates an external HTTP MCP integration.
+    /// `secret: None` keeps any stored secret; `Some("")` clears it.
+    SaveMcpIntegration {
+        integration: McpIntegrationInfo,
+        #[serde(default)]
+        secret: Option<String>,
+    },
+    /// Owner only. Deletes an external HTTP MCP integration and its Vault secret.
+    DeleteMcpIntegration {
+        id: String,
+    },
+    /// Owner only. Probes an external HTTP MCP integration (`initialize` + `tools/list`) and updates cached status.
+    TestMcpIntegration {
+        id: String,
+    },
+    /// Reads the Mac host execution policy (user-adjustable permissions & writable dirs).
+    HostPolicy,
+    /// Owner only. Saves the Mac host execution policy.
+    SaveHostPolicy {
+        policy: HostPolicy,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +233,15 @@ pub enum QueryResult {
     },
     ImpossibleEntries {
         entries: Vec<ImpossibleEntryWire>,
+    },
+    McpIntegrations {
+        integrations: Vec<McpIntegrationInfo>,
+    },
+    McpTestResult {
+        integration: McpIntegrationInfo,
+    },
+    HostPolicy {
+        policy: HostPolicy,
     },
     Error {
         message: String,
@@ -663,6 +695,57 @@ pub struct DeviceInfo {
     pub account_access: bool,
 }
 
+/// User-configurable Mac Host execution policy (configured in `AI 관리 → 기기`).
+/// Hard security boundaries (`~/.pao`, Keychain, `~/.ssh`, `~/.aws`, browser sessions) remain
+/// protected regardless of these switches.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HostPolicy {
+    /// Extra directories outside the session workspace where sandboxed agents/employees may write or clean
+    /// (e.g. `~/Downloads`, `~/Desktop`, `~/Documents`, `~/Library/Caches`, `~/.Trash`).
+    #[serde(default)]
+    pub extra_writable_dirs: Vec<String>,
+    /// Auto-allow `rm -rf` without per-action 1-time confirmation.
+    #[serde(default)]
+    pub allow_rm_rf: bool,
+    /// Allow non-dev AI Office rooms (ops/marketing/cleaners) to run `git_run` and `pkg_install`.
+    #[serde(default)]
+    pub allow_non_dev_git_and_pkg: bool,
+    /// Auto-allow destructive git commands (`git clean -fd`, `git reset --hard`, `git push --force`, `git remote`).
+    #[serde(default)]
+    pub allow_git_destructive: bool,
+    /// Auto-allow package installs & scripts (`brew`, `npm/pnpm/yarn run`, `allow_scripts`).
+    #[serde(default)]
+    pub allow_pkg_install_and_scripts: bool,
+    /// Auto-allow `sudo` commands without 1-time confirmation.
+    #[serde(default)]
+    pub allow_sudo: bool,
+    /// Auto-allow external publish actions (`blog_publish`, web publish buttons) without 1-time confirmation.
+    #[serde(default)]
+    pub allow_external_publish: bool,
+    /// Allow agents/employees to edit/write inside the `personal-agent-os` self-repository.
+    #[serde(default)]
+    pub allow_self_repo_write: bool,
+    /// Global master switch for external HTTP MCP tool calls (`ADR-033`).
+    #[serde(default = "default_true")]
+    pub allow_external_mcp: bool,
+}
+
+impl Default for HostPolicy {
+    fn default() -> Self {
+        Self {
+            extra_writable_dirs: Vec::new(),
+            allow_rm_rf: false,
+            allow_non_dev_git_and_pkg: false,
+            allow_git_destructive: false,
+            allow_pkg_install_and_scripts: false,
+            allow_sudo: false,
+            allow_external_publish: false,
+            allow_self_repo_write: false,
+            allow_external_mcp: true,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SkillInfo {
     pub id: String,
@@ -685,6 +768,69 @@ pub struct AccountInfo {
     pub alias: String,
     pub purpose: String,
     pub allowed_origins: Vec<String>,
+}
+
+/// Write/mutation policy for an external HTTP MCP integration (`ADR-033`).
+/// Defaults to `Allow` so user-configured integrations work smoothly across all runtimes.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpWritePolicy {
+    #[default]
+    Allow,
+    Ask,
+    ReadOnly,
+}
+
+/// Authentication header mode for an external HTTP MCP server (`ADR-033`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAuthKind {
+    #[default]
+    Bearer,
+    None,
+    Header,
+}
+
+/// Cached tool summary discovered via `tools/list` on an external MCP server (`ADR-033`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpToolInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+}
+
+/// External HTTP MCP integration metadata shared between Host and Clients (`ADR-033`).
+/// Secrets are NEVER included; `has_secret` reports whether Vault holds a credential.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpIntegrationInfo {
+    pub id: String,
+    /// Preset key: `"github"`, `"figma"`, `"figma-local"`, `"clipflow"`, or `"custom"`.
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default)]
+    pub display_name: String,
+    pub url: String,
+    #[serde(default)]
+    pub auth_kind: McpAuthKind,
+    /// Custom header name when `auth_kind == McpAuthKind::Header` (e.g. `"X-API-Key"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub write_policy: McpWritePolicy,
+    #[serde(default)]
+    pub has_secret: bool,
+    #[serde(default)]
+    pub cached_tools: Vec<McpToolInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]

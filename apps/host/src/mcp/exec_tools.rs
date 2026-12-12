@@ -404,6 +404,10 @@ pub(super) fn validate_upload_paths(
     }
     let canon_ws = std::fs::canonicalize(workspace).ok();
     let canon_uploads = std::fs::canonicalize("/tmp/clipflow-uploads").ok();
+    let canon_movies_uploads = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Movies/clipflow-uploads"))
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    let extra_dirs = crate::host_policy::resolved_writable_dirs(data_dir);
     let canon_data = std::fs::canonicalize(data_dir).ok();
 
     let mut out = Vec::with_capacity(raw_paths.len());
@@ -436,9 +440,11 @@ pub(super) fn validate_upload_paths(
 
         let in_ws = canon_ws.as_ref().is_some_and(|w| canon.starts_with(w));
         let in_clipflow = canon_uploads.as_ref().is_some_and(|u| canon.starts_with(u));
-        if !(in_ws || in_clipflow) {
+        let in_movies_clipflow = canon_movies_uploads.as_ref().is_some_and(|m| canon.starts_with(m));
+        let in_extra = extra_dirs.iter().any(|d| canon.starts_with(d));
+        if !(in_ws || in_clipflow || in_movies_clipflow || in_extra) {
             return Err(format!(
-                "upload file `{trimmed}` must reside inside the session workspace or /tmp/clipflow-uploads"
+                "upload file `{trimmed}` must reside inside the session workspace, /tmp/clipflow-uploads, ~/Movies/clipflow-uploads, or an allowed host directory"
             ));
         }
         if canon_data.as_ref().is_some_and(|d| canon.starts_with(d)) && !in_ws {

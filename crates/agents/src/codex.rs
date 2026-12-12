@@ -29,11 +29,12 @@ pub(crate) fn spawn(
                 AgentControl::Respond { .. } => continue,
             };
 
-            let args = build_exec_args(
+            let args = build_exec_args_with_writable_dirs(
                 resume_token.as_deref(),
                 spec.model.as_deref(),
                 spec.mcp.as_ref(),
                 spec.workspace_write,
+                &spec.extra_writable_dirs,
                 &prompt,
             );
             let mut cmd = Command::new(&spec.codex_bin);
@@ -144,6 +145,7 @@ fn apply_pending_prefix(pending_prefix: &mut Option<String>, text: String) -> St
 /// `--yolo`, `--full-auto`, or `danger-full-access`. Enforces `--sandbox read-only`
 /// by default (or `workspace-write` when `workspace_write` is enabled), escapes all
 /// TOML string literals, and drops invalid environment variable keys.
+#[cfg(test)]
 pub(crate) fn build_exec_args(
     thread_id: Option<&str>,
     model: Option<&str>,
@@ -151,9 +153,25 @@ pub(crate) fn build_exec_args(
     workspace_write: bool,
     prompt: &str,
 ) -> Vec<String> {
+    build_exec_args_with_writable_dirs(thread_id, model, mcp, workspace_write, &[], prompt)
+}
+
+pub(crate) fn build_exec_args_with_writable_dirs(
+    thread_id: Option<&str>,
+    model: Option<&str>,
+    mcp: Option<&McpServer>,
+    workspace_write: bool,
+    extra_writable_dirs: &[std::path::PathBuf],
+    prompt: &str,
+) -> Vec<String> {
     let valid_thread_id = thread_id.filter(|tid| is_valid_thread_id(tid));
     let sandbox_mode = if workspace_write { "workspace-write" } else { "read-only" };
     let mut args = vec!["exec".into(), "--skip-git-repo-check".into()];
+    if workspace_write && !extra_writable_dirs.is_empty() {
+        let roots: Vec<String> = extra_writable_dirs.iter().map(|p| p.display().to_string()).collect();
+        args.push("-c".into());
+        args.push(format!("sandbox_workspace_write.writable_roots={}", toml_string_array(&roots)));
+    }
     if let Some(mcp) = mcp {
         args.push("-c".into());
         args.push(format!("mcp_servers.pao.command={}", toml_string_literal(&mcp.command.to_string_lossy())));

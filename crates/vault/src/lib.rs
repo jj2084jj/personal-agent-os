@@ -1,9 +1,17 @@
 //! Account registry (metadata only, `accounts.json`) + secrets in the macOS Keychain.
 //! The AI sees `AccountView`s; secrets only flow Keychain → browser template.
 
+pub mod mcp;
+
+pub use mcp::{
+    McpIntegration, McpRegistry, delete_mcp_secret, get_mcp_secret, mcp_secret_key, set_mcp_secret,
+    validate_mcp_header_name, validate_mcp_id, validate_mcp_url,
+};
+
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
@@ -63,11 +71,13 @@ impl From<&Account> for AccountView {
 
 pub use pao_core::check_https_origin as check_origin;
 
-/// Resolves `$PAO_HOME`, falling back to `$HOME/.pao`. Returns `None` if neither is set.
+/// Resolves `$PAO_HOME`, falling back to `$HOME/.pao` (or `%USERPROFILE%\.pao` on Windows).
 pub fn pao_home() -> Option<PathBuf> {
     match std::env::var_os("PAO_HOME") {
         Some(d) => Some(PathBuf::from(d)),
-        None => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pao")),
+        None => std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|h| PathBuf::from(h).join(".pao")),
     }
 }
 
@@ -79,7 +89,11 @@ pub fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), St
     tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp);
 
-    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
     let write_res = (|| -> Result<(), String> {
         #[cfg(unix)]
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
@@ -171,6 +185,7 @@ impl Registry {
 /// `AccessibleAfterFirstUnlockThisDeviceOnly` via `SecAccessControl` so encrypted device backups
 /// cannot migrate paired keys to another device; if an existing entry already exists without that
 /// attribute, `set_generic_password` updates its value in place to preserve upgrade compatibility.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn keychain_set(service: &str, account: &str, secret: &str) -> Result<(), String> {
     use security_framework::passwords::{PasswordOptions, set_generic_password_options};
     let mut options = PasswordOptions::new_generic_password(service, account);
@@ -194,12 +209,28 @@ pub fn keychain_set(service: &str, account: &str, secret: &str) -> Result<(), St
     set_generic_password_options(secret.as_bytes(), options).map_err(|e| e.to_string())
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn fallback_keystore_path() -> Result<PathBuf, String> {
+    let dir = pao_home().ok_or_else(|| "cannot resolve PAO_HOME / USERPROFILE for keystore".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("keystore.json"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn keychain_set(service: &str, account: &str, secret: &str) -> Result<(), String> {
+    let path = fallback_keystore_path()?;
+    let mut map: std::collections::BTreeMap<String, String> = read_json_or_default(&path)?;
+    map.insert(format!("{service}::{account}"), secret.to_string());
+    write_json_atomic(&path, &map)
+}
+
 /// `Ok(None)` only when the item does not exist. Any other failure (the user
 /// denied access, keychain locked) is an error, so callers never mistake it for
 /// "no key yet" and overwrite a key they could not read.
 ///
 /// Queries without `kSecAttrSynchronizable` restriction (`default = false` on Apple Keychain)
 /// so keys stored by earlier versions remain readable without migration prompts.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn keychain_get(service: &str, account: &str) -> Result<Option<String>, String> {
     match security_framework::passwords::get_generic_password(service, account) {
         Ok(mut b) => match String::from_utf8(b) {
@@ -213,6 +244,13 @@ pub fn keychain_get(service: &str, account: &str) -> Result<Option<String>, Stri
         Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
         Err(e) => Err(format!("keychain access to {service}/{account} failed ({e}); allow access when macOS asks")),
     }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn keychain_get(service: &str, account: &str) -> Result<Option<String>, String> {
+    let path = fallback_keystore_path()?;
+    let map: std::collections::BTreeMap<String, String> = read_json_or_default(&path)?;
+    Ok(map.get(&format!("{service}::{account}")).cloned())
 }
 
 /// Platform-agnostic secure key storage port (Apple Keychain on macOS/iOS,
@@ -452,11 +490,23 @@ pub fn get_secret(data_dir: &std::path::Path, id: &str) -> Result<String, String
 
 pub fn delete_secret(data_dir: &std::path::Path, id: &str) -> Result<(), String> {
     Vault::open(data_dir)?.remove(id)?;
-    match security_framework::passwords::delete_generic_password(LEGACY_SERVICE, id) {
-        Ok(()) => Ok(()),
-        Err(e) if e.code() == -25300 => Ok(()), // errSecItemNotFound
-        Err(e) => Err(e.to_string()),
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        match security_framework::passwords::delete_generic_password(LEGACY_SERVICE, id) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == -25300 => Ok(()), // errSecItemNotFound
+            Err(e) => Err(e.to_string()),
+        }
     }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (LEGACY_SERVICE, id);
+        Ok(())
+    }
+}
+
+pub(crate) fn vault_store_exists(data_dir: &std::path::Path) -> bool {
+    data_dir.join(concat!("vault", ".enc")).exists()
 }
 
 // ---------------------------------------------------------------- import
@@ -604,8 +654,11 @@ mod tests {
         assert_eq!(r.get("gh").unwrap(), a);
         assert!(r.upsert(Account { allowed_origins: vec!["https://x.com/path".into()], ..a.clone() }).is_err());
         assert!(r.upsert(Account { id: "../x".into(), ..a }).is_err());
-        let mode = std::fs::metadata(dir.join("accounts.json")).unwrap().permissions();
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(dir.join("accounts.json")).unwrap().permissions();
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -670,8 +723,11 @@ mod tests {
             }
         });
 
-        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -712,6 +768,7 @@ mod tests {
         Registry::new(&dir).remove("naver-com").unwrap();
         assert!(get_secret(&dir, "naver-com").is_err());
         std::fs::remove_dir_all(dir).unwrap();
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         let _ = security_framework::passwords::delete_generic_password(&key_service(), "key");
     }
 }

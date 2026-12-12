@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*"]
+exclude = ["apps/village-web"]
 
 [workspace.package]
 edition = "2024"

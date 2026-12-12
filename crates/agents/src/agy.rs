@@ -182,6 +182,19 @@ fn build_args(spec: &StartSpec, mcp_plugin_dir: Option<&Path>, extra_mcp_names: 
         args.push("--settings".into());
         args.push(mcp_permissions_settings_json(extra_mcp_names));
     }
+    if spec.workspace_write {
+        for dir in &spec.extra_writable_dirs {
+            if dir.is_dir() {
+                args.push("--add-dir".into());
+                args.push(dir.to_string_lossy().into_owned());
+            }
+        }
+        let clipflow_tmp = Path::new("/tmp/clipflow-uploads");
+        if clipflow_tmp.is_dir() {
+            args.push("--add-dir".into());
+            args.push(clipflow_tmp.to_string_lossy().into_owned());
+        }
+    }
     if let Some(m) = &spec.model
         && !m.trim().is_empty()
         && !pao_protocol::is_auto_model(m)
@@ -361,6 +374,7 @@ mod tests {
             api: None,
             handoff_messages: vec![],
             workspace_write: false,
+            extra_writable_dirs: vec![],
         }
     }
 

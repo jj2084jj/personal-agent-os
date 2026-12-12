@@ -20,9 +20,12 @@ pub use path_guard::{
     normalize_mac_path_str, normalize_path_for_security_compare, resolves_inside_dir,
 };
 pub use policy::{
-    ALWAYS_ASK, Decision, PolicyCtx, contains_blocked_shell_command, evaluate, high_risk_one_time_reason,
-    intersect_tool_patterns, is_always_ask, is_publish_text, looks_like_publish_action, requires_one_time_approval,
-    security_core_file_warning, tool_matches, touches_forbidden_shell_or_autostart_write,
+    ALWAYS_ASK, Decision, EXTERNAL_MCP_PREFIX, PolicyCtx, contains_blocked_shell_command, evaluate,
+    evaluate_with_host_policy, high_risk_one_time_reason, high_risk_one_time_reason_with_policy,
+    intersect_tool_patterns, is_always_ask, is_external_mcp_read_only_name, is_publish_text,
+    looks_like_publish_action, parse_external_mcp_tool, requires_one_time_approval,
+    requires_one_time_approval_with_policy, security_core_file_warning, tool_matches,
+    touches_forbidden_shell_or_autostart_write,
 };
 pub use workflow_dag::{MAX_STEPS, is_valid_model_name, is_valid_slug, validate_workflow};
 

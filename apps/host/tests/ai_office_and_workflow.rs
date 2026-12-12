@@ -2913,3 +2913,218 @@ done
     assert!(captured.contains("위 내용 반영해줘"), "TC-03: extra prompt must be delivered: {captured}");
     let _ = std::fs::remove_dir_all(&log_dir);
 }
+
+#[tokio::test]
+async fn remote_device_can_run_multiple_distinct_employees_and_keeps_paused_session_isolated() {
+    let script = r#"#!/bin/sh
+printf '{"type":"system","subtype":"init","session_id":"remote-multi-emp"}\n'
+while IFS= read -r line; do
+  if echo "$line" | grep -q "EMP_ONE_ASK"; then
+    printf '{"type":"assistant","message":{"content":[{"type":"text","text":"어떻게 진행할까요? [PAO_NEED_USER_INPUT]"}]}}\n'
+  else
+    printf '{"type":"assistant","message":{"content":[{"type":"text","text":"직원 작업 완료."}]}}\n'
+  fi
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":10}}\n'
+done
+"#;
+    let srv = OfficeAccessTestServer::start_with_claude("pao-remote-multi-emp", Some(script)).await;
+    let mut owner = srv.connect_owner().await;
+    let mut dev_a = srv.connect_dev_a().await;
+
+    assert_eq!(
+        owner.query(Query::SetDeviceOfficeAccess { id: srv.dev_a_id.clone(), access: OfficeAccessLevel::Manage }).await,
+        QueryResult::Done
+    );
+    dev_a
+        .recv_matching_event(Duration::from_secs(3), |ev| {
+            matches!(ev.body, EventBody::DeviceOfficeAccessChanged { access: OfficeAccessLevel::Manage, .. })
+        })
+        .await;
+
+    for (id, name, prompt) in [
+        ("emp-remote-1", "직원1", "EMP_ONE_ASK 작업을 확인해 주세요"),
+        ("emp-remote-2", "직원2", "EMP_TWO_DONE 작업을 바로 완료하세요"),
+    ] {
+        let save_out = dev_a
+            .cmd(Command::SaveOfficeSchedule {
+                schedule_id: Some(id.into()),
+                room_id: "marketing-room".into(),
+                name: name.into(),
+                prompt: "".into(),
+                representative_skill: None,
+                cron_expr: "0 9 * * *".into(),
+                enabled: false,
+                avatar_key: Some("emp-writer".into()),
+                subtasks: vec![EmployeeSubtaskWire {
+                    id: "step-1".into(),
+                    title: format!("{name}-1단계"),
+                    prompt: prompt.into(),
+                    ..Default::default()
+                }],
+                favorite: Some(false),
+            })
+            .await;
+        assert!(matches!(save_out, Outcome::Ok { .. }), "save {id} failed: {save_out:?}");
+    }
+
+    // 1. Create a chat session on dev_a and launch emp-remote-1 inside it; it pauses with NeedsInput.
+    let Outcome::Ok { session_id: Some(chat_sid), .. } = dev_a
+        .cmd(Command::CreateSession { agent: AgentKind::Claude, model: None, workspace: PathBuf::from(".") })
+        .await
+    else {
+        panic!("dev_a CreateSession must succeed");
+    };
+    let Outcome::Ok { session_id: Some(emp1_sid), .. } = dev_a
+        .cmd(Command::RunOfficeScheduleNow {
+            schedule_id: "emp-remote-1".into(),
+            extra_prompt: None,
+            session_id: Some(chat_sid),
+        })
+        .await
+    else {
+        panic!("emp-remote-1 run must succeed");
+    };
+    assert_eq!(emp1_sid, chat_sid);
+
+    dev_a
+        .recv_matching_event(Duration::from_secs(10), |ev| {
+            ev.session_id == chat_sid
+                && matches!(
+                    ev.body,
+                    EventBody::SessionAlert { kind: SessionAlertKind::NeedsInput, ref employee_id, .. }
+                    if employee_id.as_deref() == Some("emp-remote-1")
+                )
+        })
+        .await;
+
+    // 2. While emp-remote-1 is paused in chat_sid, dev_a starts emp-remote-2 even with session_id=Some(chat_sid).
+    //    Must succeed AND spawn a separate session so emp-remote-1 is not clobbered.
+    let run2 = dev_a
+        .cmd(Command::RunOfficeScheduleNow {
+            schedule_id: "emp-remote-2".into(),
+            extra_prompt: None,
+            session_id: Some(chat_sid),
+        })
+        .await;
+    let Outcome::Ok { session_id: Some(emp2_sid), .. } = run2 else {
+        panic!("remote device must be able to run a second distinct employee concurrently: {run2:?}");
+    };
+    assert_ne!(
+        emp2_sid, chat_sid,
+        "starting a different employee must not overwrite a paused employee's chat session"
+    );
+
+    dev_a
+        .recv_matching_event(Duration::from_secs(10), |ev| {
+            ev.session_id == emp2_sid
+                && matches!(
+                    ev.body,
+                    EventBody::SessionAlert { kind: SessionAlertKind::Completed, ref employee_id, .. }
+                    if employee_id.as_deref() == Some("emp-remote-2")
+                )
+        })
+        .await;
+
+    // 3. emp-remote-1 is still paused in chat_sid (not silently dropped).
+    let QueryResult::OfficeState { snapshot } = dev_a.query(Query::OfficeState).await else {
+        panic!("expected OfficeState");
+    };
+    let emp1 = snapshot.schedules.iter().find(|s| s.id == "emp-remote-1").unwrap();
+    assert!(emp1.is_running, "paused emp-remote-1 must remain tracked after emp-remote-2 completes");
+    assert_eq!(emp1.active_session_id, Some(chat_sid));
+}
+
+#[tokio::test]
+async fn employee_stages_attachments_into_workspace_and_carries_them_to_step_two() {
+    let log_dir = std::env::temp_dir().join(format!("pao-attach-emp-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_file = log_dir.join("prompts.log");
+    let external_dir = log_dir.join("external_uploads");
+    std::fs::create_dir_all(&external_dir).unwrap();
+    let photo1 = external_dir.join("upl_0123456789abcdef0123456789abcdef_IMG_7832.jpg");
+    let photo2 = external_dir.join("IMG_7838.jpg");
+    std::fs::write(&photo1, b"fake-jpeg-7832").unwrap();
+    std::fs::write(&photo2, b"fake-jpeg-7838").unwrap();
+
+    let script = format!(
+        r#"#!/bin/sh
+printf '{{"type":"system","subtype":"init","session_id":"attach-emp-cli"}}\n'
+TURN=0
+while IFS= read -r line; do
+  TURN=$((TURN + 1))
+  printf 'TURN_%s:%s\n' "$TURN" "$line" >> "{log}"
+  printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"단계 완료"}}]}}}}\n'
+  printf '{{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.001,"usage":{{"input_tokens":10,"output_tokens":10}}}}\n'
+done
+"#,
+        log = log_file.display(),
+    );
+    let srv = TestServer::start("pao-attach-emp", Some(&script)).await;
+    let mut owner = srv.connect_owner().await;
+
+    let save_out = owner
+        .cmd(Command::SaveOfficeSchedule {
+            schedule_id: Some("emp-attach".into()),
+            room_id: "blog-room".into(),
+            name: "블로그 사진 직원".into(),
+            prompt: "".into(),
+            representative_skill: None,
+            cron_expr: "0 9 * * *".into(),
+            enabled: false,
+            avatar_key: Some("emp-writer".into()),
+            subtasks: vec![
+                EmployeeSubtaskWire {
+                    id: "step-1".into(),
+                    title: "원고 작성".into(),
+                    prompt: "첨부 사진으로 초안을 작성하세요".into(),
+                    ..Default::default()
+                },
+                EmployeeSubtaskWire {
+                    id: "step-2".into(),
+                    title: "에디터 사진 업로드".into(),
+                    prompt: "초안의 사진 마커를 실제 이미지로 업로드하세요".into(),
+                    ..Default::default()
+                },
+            ],
+            favorite: Some(false),
+        })
+        .await;
+    assert!(matches!(save_out, Outcome::Ok { .. }));
+
+    let extra = format!("[첨부 파일]\n- {}\n- {}\n\n코지하우스 후기 작성해줘", photo1.display(), photo2.display());
+    let Outcome::Ok { session_id: Some(emp_sid), .. } = owner
+        .cmd(Command::RunOfficeScheduleNow {
+            schedule_id: "emp-attach".into(),
+            extra_prompt: Some(extra),
+            session_id: None,
+        })
+        .await
+    else {
+        panic!("RunOfficeScheduleNow must succeed");
+    };
+
+    owner
+        .recv_matching_event(Duration::from_secs(10), |ev| {
+            ev.session_id == emp_sid
+                && matches!(
+                    ev.body,
+                    EventBody::SessionAlert { kind: SessionAlertKind::Completed, ref employee_id, .. }
+                    if employee_id.as_deref() == Some("emp-attach")
+                )
+        })
+        .await;
+
+    let captured = std::fs::read_to_string(&log_file).expect("read captured prompts");
+    let turn1 = captured.lines().find(|l| l.starts_with("TURN_1:")).expect("turn 1 prompt");
+    let turn2 = captured.lines().find(|l| l.starts_with("TURN_2:")).expect("turn 2 prompt");
+
+    // Step 1 receives staged workspace paths with stripped ClipFlow prefix.
+    assert!(turn1.contains("/attachments/IMG_7832.jpg"), "step 1 must receive staged IMG_7832.jpg: {turn1}");
+    assert!(turn1.contains("/attachments/IMG_7838.jpg"), "step 1 must receive staged IMG_7838.jpg: {turn1}");
+
+    // Step 2 ALSO receives the staged workspace paths (never dropped after step 1).
+    assert!(turn2.contains("/attachments/IMG_7832.jpg"), "step 2 must retain staged IMG_7832.jpg: {turn2}");
+    assert!(turn2.contains("/attachments/IMG_7838.jpg"), "step 2 must retain staged IMG_7838.jpg: {turn2}");
+
+    let _ = std::fs::remove_dir_all(&log_dir);
+}

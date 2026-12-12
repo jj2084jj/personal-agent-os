@@ -104,7 +104,10 @@ pub(crate) fn resolve_device_workspace(
 }
 
 pub(super) fn host_home_dir() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 pub(crate) fn expand_tilde_path(requested: &Path, home: &Path) -> PathBuf {

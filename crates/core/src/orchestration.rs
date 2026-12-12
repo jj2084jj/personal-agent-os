@@ -115,6 +115,10 @@ impl CapabilityScope {
         if tool_matches(&self.denied_tools, tool) {
             return Err(format!("tool `{tool}` is explicitly denied for this agent"));
         }
+        // User-enabled external HTTP MCP tools (`ADR-033`) pass through unless explicitly denied.
+        if tool.starts_with(crate::EXTERNAL_MCP_PREFIX) {
+            return Ok(());
+        }
         if !tool_matches(&self.allowed_tools, tool) {
             return Err(format!("tool `{tool}` is outside this agent's allowed_tools"));
         }
@@ -356,6 +360,7 @@ fn requires_origin_check(tool: &str) -> bool {
         "mcp__pao__browser_goto"
             | "mcp__pao__browser_click"
             | "mcp__pao__browser_fill"
+            | "mcp__pao__browser_paste_text"
             | "mcp__pao__browser_press"
             | "mcp__pao__browser_upload_file"
             | "mcp__pao__browser_login"
@@ -367,6 +372,16 @@ fn requires_origin_check(tool: &str) -> bool {
 /// ceiling first (so dynamically loading another skill can never widen a role) and
 /// then delegates to the host's canonical policy engine without duplicating rules.
 pub fn evaluate_agent_action(profile: &AgentProfile, tool: &str, input: &Value, ctx: &PolicyCtx<'_>) -> Decision {
+    evaluate_agent_action_with_policy(profile, tool, input, ctx, &pao_protocol::HostPolicy::default())
+}
+
+pub fn evaluate_agent_action_with_policy(
+    profile: &AgentProfile,
+    tool: &str,
+    input: &Value,
+    ctx: &PolicyCtx<'_>,
+    policy: &pao_protocol::HostPolicy,
+) -> Decision {
     if let Err(reason) = profile.capabilities.permits_tool(tool) {
         return Decision::Deny(reason);
     }
@@ -391,9 +406,7 @@ pub fn evaluate_agent_action(profile: &AgentProfile, tool: &str, input: &Value, 
         }
     }
 
-    // D-030: `requires_owner_approval_for_side_effects` no longer escalates allowed tools;
-    // role ceilings above still deny, and the host policy still asks before publish.
-    crate::evaluate(tool, input, ctx)
+    crate::evaluate_with_host_policy(tool, input, ctx, policy)
 }
 
 fn strings(items: &[&str]) -> Vec<String> {

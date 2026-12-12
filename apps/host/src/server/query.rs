@@ -100,6 +100,10 @@ pub(super) async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScop
         | Query::SaveProviderApiKey { .. }
         | Query::InstallSkill { .. }
         | Query::SetSkillEnabled { .. }
+        | Query::SaveMcpIntegration { .. }
+        | Query::DeleteMcpIntegration { .. }
+        | Query::TestMcpIntegration { .. }
+        | Query::SaveHostPolicy { .. }
             if *role != Role::Owner =>
         {
             err("this action can only be done on the Mac itself".into())
@@ -149,7 +153,7 @@ pub(super) async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScop
                 Ok(()) => QueryResult::Done,
                 Err(e) => err(e),
             }
-        },
+        }
         Query::CreateInvite => {
             let Some(relay) = ctx.relay_url.clone() else {
                 return err("no relay configured (start the host with PAO_RELAY_URL)".into());
@@ -395,6 +399,65 @@ pub(super) async fn query_result(state: &Ctx, role: &Role, scope: &OwnershipScop
                 }
             }
         }
+        Query::McpIntegrations => match pao_vault::McpRegistry::new(&ctx.data_dir).list_wire() {
+            Ok(integrations) => QueryResult::McpIntegrations { integrations },
+            Err(e) => err(e),
+        },
+        Query::SaveMcpIntegration { integration, secret } => {
+            let reg = pao_vault::McpRegistry::new(&ctx.data_dir);
+            let rec = pao_vault::McpIntegration {
+                id: integration.id.clone(),
+                preset: integration.preset,
+                display_name: integration.display_name,
+                url: integration.url,
+                auth_kind: integration.auth_kind,
+                auth_header: integration.auth_header,
+                enabled: integration.enabled,
+                write_policy: integration.write_policy,
+                cached_tools: integration.cached_tools,
+                last_checked_at: integration.last_checked_at,
+                last_error: integration.last_error,
+            };
+            let saved = reg.upsert(rec);
+            let stored = saved.and_then(|saved_item| match secret {
+                Some(ref s) if s.trim().is_empty() => pao_vault::delete_mcp_secret(&ctx.data_dir, &saved_item.id),
+                Some(ref s) => pao_vault::set_mcp_secret(&ctx.data_dir, &saved_item.id, s.trim()),
+                None => Ok(()),
+            });
+            match stored {
+                Ok(()) => QueryResult::Done,
+                Err(e) => err(e),
+            }
+        }
+        Query::DeleteMcpIntegration { id } => match pao_vault::McpRegistry::new(&ctx.data_dir).remove(id.trim()) {
+            Ok(()) => QueryResult::Done,
+            Err(e) => err(e),
+        },
+        Query::TestMcpIntegration { id } => {
+            let reg = pao_vault::McpRegistry::new(&ctx.data_dir);
+            let integration = match reg.get(id.trim()) {
+                Ok(item) => item,
+                Err(e) => return err(e),
+            };
+            let now = Utc::now();
+            let probe = crate::mcp::external_mcp::probe_integration(&ctx.data_dir, &integration).await;
+            let (tools_opt, err_opt) = match probe {
+                Ok(tools) => (Some(tools), None),
+                Err(e) => (None, Some(e)),
+            };
+            match reg.update_probe_result(&integration.id, tools_opt, err_opt, now) {
+                Ok(updated) => {
+                    let has_secret = pao_vault::get_mcp_secret(&ctx.data_dir, &updated.id).ok().flatten().is_some();
+                    QueryResult::McpTestResult { integration: updated.into_wire(has_secret) }
+                }
+                Err(e) => err(e),
+            }
+        }
+        Query::HostPolicy => QueryResult::HostPolicy { policy: crate::host_policy::load(&ctx.data_dir) },
+        Query::SaveHostPolicy { policy } => match crate::host_policy::save(&ctx.data_dir, policy) {
+            Ok(saved) => QueryResult::HostPolicy { policy: saved },
+            Err(e) => err(e),
+        },
     }
 }
 

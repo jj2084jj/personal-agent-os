@@ -35,6 +35,13 @@ pub enum Action {
         target: String,
         text: String,
     },
+    /// Inserts single- or multi-line text into rich-text / custom canvas editors
+    /// (e.g., Naver SmartEditor ONE, TinyMCE) via clipboard paste event with
+    /// keyboard.insertText fallback. Optionally clicks `target` first.
+    PasteText {
+        target: Option<String>,
+        text: String,
+    },
     Press {
         key: String,
     },
@@ -46,6 +53,12 @@ pub enum Action {
         target: String,
         paths: Vec<PathBuf>,
         mode: UploadMode,
+    },
+    /// Clicks `target` and captures the triggered browser download directly to `output_path`.
+    Download {
+        target: String,
+        output_path: PathBuf,
+        timeout_secs: u64,
     },
     /// Fills a credential only if the page origin is exactly one of `origins`.
     /// Built by the credential broker, never from AI input directly.
@@ -298,8 +311,13 @@ impl Browser {
             Action::FillSecret { secret, .. } => Some(secret.clone()),
             _ => None,
         };
-        let script = self.script(&action);
-        let out = self.exec(&script).await;
+        let out = if self.is_node_bridge() {
+            let payload = self.bridge_payload(&action);
+            self.exec_bridge(&payload).await
+        } else {
+            let script = self.script(&action);
+            self.exec(&script).await
+        };
         // Defense in depth: a secret must never come back, even inside an error.
         let scrub = |s: String| match &secret {
             Some(sec) if !sec.is_empty() => s.replace(sec.as_str(), "***"),
@@ -343,6 +361,76 @@ impl Browser {
             (_, None) if ok => Ok("done".into()),
             (_, None) => Err(scrub(format!("ego-browser failed: {}", tail(&format!("{stdout}\n{stderr}"))))),
         }
+    }
+
+    fn is_node_bridge(&self) -> bool {
+        self.bin
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mjs" | "js" | "cjs"))
+    }
+
+    fn bridge_payload(&self, action: &Action) -> String {
+        let act = match action {
+            Action::Goto { url } => json!({ "type": "goto", "url": url }),
+            Action::Snapshot { full_page } => json!({ "type": "snapshot", "full_page": full_page }),
+            Action::Click { target } => json!({ "type": "click", "target": target }),
+            Action::Fill { target, text } => json!({ "type": "fill", "target": target, "text": text }),
+            Action::PasteText { target, text } => json!({ "type": "paste_text", "target": target, "text": text }),
+            Action::Press { key } => json!({ "type": "press", "key": normalize_key_for_platform(key) }),
+            Action::Screenshot { path } => json!({ "type": "screenshot", "path": path.display().to_string() }),
+            Action::UploadFiles { target, paths, mode } => {
+                let mode_str = match mode {
+                    UploadMode::Auto => "auto",
+                    UploadMode::Input => "input",
+                    UploadMode::Chooser => "chooser",
+                };
+                let path_strs: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                json!({ "type": "upload_files", "target": target, "paths": path_strs, "mode": mode_str })
+            }
+            Action::Download { target, output_path, timeout_secs } => json!({
+                "type": "download",
+                "target": target,
+                "output_path": output_path.display().to_string(),
+                "timeout_secs": timeout_secs,
+            }),
+            Action::FillSecret { target, origins, secret } => json!({
+                "type": "fill_secret",
+                "target": target,
+                "origins": origins,
+                "secret": secret,
+            }),
+            Action::DialogMessage => json!({ "type": "dialog_message" }),
+            Action::Dialog { accept } => json!({ "type": "dialog", "accept": accept }),
+            Action::HandOff => json!({ "type": "handoff" }),
+            Action::Resume => json!({ "type": "resume" }),
+            Action::Finish => json!({ "type": "finish" }),
+        };
+        json!({ "session": self.name, "action": act }).to_string()
+    }
+
+    async fn exec_bridge(&self, payload: &str) -> Result<(String, bool, String), String> {
+        let node_bin = std::env::var_os("PAO_NODE_BIN").unwrap_or_else(|| "node".into());
+        let mut child = Command::new(&node_bin)
+            .arg(&self.bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("cannot start browser bridge ({}): {e}", self.bin.display()))?;
+        let mut stdin = child.stdin.take().expect("piped");
+        stdin.write_all(payload.as_bytes()).await.map_err(|e| e.to_string())?;
+        drop(stdin);
+        let out = tokio::time::timeout(TIMEOUT, child.wait_with_output())
+            .await
+            .map_err(|_| "browser action timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok((
+            String::from_utf8_lossy(&out.stdout).into(),
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into(),
+        ))
     }
 
     async fn exec(&self, script: &str) -> Result<(String, bool, String), String> {
@@ -408,9 +496,56 @@ const out = (v) => console.log("@@OUT " + JSON.stringify(v));
             Action::Fill { target, text } => {
                 format!("await page.fill({}, {});\nout(\"filled\");", j(json!(target)), j(json!(text)))
             }
+            Action::PasteText { target, text } => {
+                let t_js = j(target.as_deref().map(|t| json!(t)).unwrap_or(Value::Null));
+                let text_js = j(json!(text));
+                format!(
+                    r#"const TARGET = {t_js};
+const TEXT = {text_js};
+if (TARGET !== null) {{
+  await page.click(TARGET);
+  await new Promise((r) => setTimeout(r, 120));
+}}
+const handled = await page.evaluate((payload) => {{
+  let el = document.activeElement;
+  while (el && el.tagName === "IFRAME") {{
+    try {{
+      const inner = el.contentDocument && el.contentDocument.activeElement;
+      if (!inner || inner === el) break;
+      el = inner;
+    }} catch (_e) {{
+      break;
+    }}
+  }}
+  if (!el) return false;
+  try {{
+    const dt = new DataTransfer();
+    dt.setData("text/plain", payload);
+    const ev = new ClipboardEvent("paste", {{
+      clipboardData: dt,
+      bubbles: true,
+      cancelable: true,
+    }});
+    el.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  }} catch (_e) {{
+    return false;
+  }}
+}}, TEXT).catch(() => false);
+if (!handled) {{
+  const lines = TEXT.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {{
+    if (lines[i].length > 0) await page.keyboard.insertText(lines[i]);
+    if (i + 1 < lines.length) await page.keyboard.press("Enter");
+  }}
+}}
+await new Promise((r) => setTimeout(r, 250));
+out({{ method: handled ? "paste_event" : "insert_text", chars: TEXT.length, snapshot: await page.snapshot() }});"#
+                )
+            }
             Action::Press { key } => format!(
                 "await page.keyboard.press({});\nawait page.waitForLoadState().catch(() => {{}});\nout(await page.snapshot());",
-                j(json!(key))
+                j(json!(normalize_key_for_platform(key)))
             ),
             Action::Screenshot { path } => {
                 format!("out(await page.screenshot({{ path: {} }}));", j(json!(path.display().to_string())))
@@ -457,6 +592,20 @@ out({{ uploaded: PATHS, dialog: uploadRes?.dialog ?? null, snapshot: await page.
                     ),
                 }
             }
+            Action::Download { target, output_path, timeout_secs } => {
+                let t_js = j(json!(target));
+                let p_js = j(json!(output_path.display().to_string()));
+                let timeout_ms = (*timeout_secs).clamp(5, 300) * 1000;
+                format!(
+                    r#"const TARGET = {t_js};
+const OUTPUT_PATH = {p_js};
+const downloadPromise = page.waitForEvent("download", {{ timeout: {timeout_ms} }});
+await page.click(TARGET);
+const download = await downloadPromise;
+await download.saveAs(OUTPUT_PATH);
+out({{ saved_path: OUTPUT_PATH, suggested_filename: download.suggestedFilename(), url: download.url() }});"#
+                )
+            }
             Action::FillSecret { target, origins, secret } => format!(
                 r#"const origin = await page.evaluate(() => location.origin);
 if (!{origins}.includes(origin)) out({{ error: "origin mismatch: page is " + origin }});
@@ -475,6 +624,30 @@ else {{ await page.fill({target}, {secret}); out("filled"); }}"#,
             Action::Finish => "await task.finish({ keep: [] });\nout(\"finished\");".into(),
         };
         format!("{prelude}{body}\n")
+    }
+}
+
+/// Maps macOS `Meta+...` shortcuts to Windows/Linux `Control+...` (and `Meta+ArrowLeft`/`ArrowRight` to `Home`/`End`).
+fn normalize_key_for_platform(key: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if key.eq_ignore_ascii_case("Meta+ArrowLeft") {
+            return "Home".into();
+        }
+        if key.eq_ignore_ascii_case("Meta+ArrowRight") {
+            return "End".into();
+        }
+        if key.eq_ignore_ascii_case("Shift+Meta+ArrowLeft") {
+            return "Shift+Home".into();
+        }
+        if key.eq_ignore_ascii_case("Shift+Meta+ArrowRight") {
+            return "Shift+End".into();
+        }
+        return key.replace("Meta+", "Control+");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        key.to_string()
     }
 }
 
@@ -522,6 +695,22 @@ mod tests {
         assert!(s.contains(&json!(evil).to_string()));
         assert!(s.contains(r#""x`${process.env}`""#));
         assert!(!s.contains(r#"fill(""); require"#));
+    }
+
+    #[test]
+    fn paste_text_script_escapes_args_and_handles_optional_target() {
+        let evil = r#""); process.exit(1); ("#;
+        let with_target = b().script(&Action::PasteText {
+            target: Some(evil.into()),
+            text: "첫째 줄\n둘째 줄 `${process.env}`".into(),
+        });
+        assert!(with_target.contains(&json!(evil).to_string()));
+        assert!(!with_target.contains(r#"TARGET = ""); process"#));
+        assert!(with_target.contains("ClipboardEvent(\"paste\""));
+        assert!(with_target.contains("page.keyboard.insertText"));
+
+        let without_target = b().script(&Action::PasteText { target: None, text: "본문".into() });
+        assert!(without_target.contains("const TARGET = null;"));
     }
 
     #[test]

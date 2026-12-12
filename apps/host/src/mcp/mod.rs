@@ -5,8 +5,10 @@ mod api_tools;
 mod auth;
 mod blog_tools;
 mod exec_tools;
+pub mod external_mcp;
 mod guide_tools;
 mod image_tools;
+mod video_tools;
 
 #[cfg(test)]
 use auth::resolve_author_id_from;
@@ -47,6 +49,8 @@ fn tools(block_always_ask: bool, has_skills: bool) -> Value {
           "inputSchema": s(json!({ "target": { "type": "string" } }), &["target"]) },
         { "name": "browser_fill", "description": "Type text into a field. Never use this for passwords; use browser_login.",
           "inputSchema": s(json!({ "target": { "type": "string" }, "text": { "type": "string" } }), &["target", "text"]) },
+        { "name": "browser_paste_text", "description": "Insert single-line or multi-line text directly into the focused rich-text or custom canvas editor (e.g., Naver SmartEditor ONE, Tistory TinyMCE, contenteditable) without needing an <input>/<textarea>. Optionally clicks `target` first, then pastes text preserving newlines. Never use for passwords.",
+          "inputSchema": s(json!({ "text": { "type": "string" }, "target": { "type": "string" } }), &["text"]) },
         { "name": "browser_press", "description": "Press a key or chord (Enter, Tab, ControlOrMeta+A). Returns a new snapshot.",
           "inputSchema": s(json!({ "key": { "type": "string" } }), &["key"]) },
         { "name": "browser_screenshot", "description": "Save a PNG of the page into the workspace ONLY when visual layout, image, or canvas verification is strictly necessary (high token/disk cost). ALWAYS prefer browser_snapshot (DOM/accessibility tree) for reading text, checking state, finding buttons/inputs, and verifying edits.",
@@ -58,6 +62,12 @@ fn tools(block_always_ask: bool, has_skills: bool) -> Value {
               "paths": { "type": "array", "items": { "type": "string" } },
               "mode": { "type": "string", "enum": ["auto", "chooser", "input"] }
           }), &["target"]) },
+        { "name": "browser_download", "description": "Click a download button/link on the current web page (e.g., Gemini or Flow generated video download) and save the downloaded media file directly into a validated workspace or /tmp/clipflow-uploads path.",
+          "inputSchema": s(json!({
+              "target": { "type": "string" },
+              "output_path": { "type": "string" },
+              "timeout_secs": { "type": "integer" }
+          }), &["target", "output_path"]) },
         { "name": "browser_accounts", "description": "List the user's registered accounts (id, service, alias, purpose, allowed origins). No secrets.",
           "inputSchema": s(json!({}), &[]) },
         { "name": "browser_login", "description": "Fill a registered account's username or password into a field. The secret is typed by the host only if the page origin is allowed; you never see it.",
@@ -134,6 +144,16 @@ fn tools(block_always_ask: bool, has_skills: bool) -> Value {
               "height": { "type": "integer" },
               "model": { "type": "string" }
           }), &["prompt", "output_path"]) },
+        { "name": "generate_video", "description": "Generate a 3-15 second MP4 video clip (with native audio) via Google Gemini Omni API using the owner's stored Vault key (`google-direct`) and save it directly to a workspace (or /tmp/clipflow-uploads) path. Supports up to 6 local reference_images for character/scene consistency and previous_interaction_id for seamless scene continuation. Never exposes the API key.",
+          "inputSchema": s(json!({
+              "prompt": { "type": "string" },
+              "output_path": { "type": "string" },
+              "reference_images": { "type": "array", "items": { "type": "string" } },
+              "duration_secs": { "type": "integer" },
+              "aspect_ratio": { "type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4"] },
+              "previous_interaction_id": { "type": "string" },
+              "model": { "type": "string" }
+          }), &["prompt", "output_path"]) },
     ]);
     if !block_always_ask && has_skills {
         return all;
@@ -198,7 +218,37 @@ impl Server {
         device_id.is_some_and(|id| crate::devices::account_access(&self.cfg.data_dir, id))
     }
 
+    pub(super) fn caller_can_use_external_mcp(&self) -> bool {
+        if !crate::host_policy::load(&self.cfg.data_dir).allow_external_mcp {
+            return false;
+        }
+        let Some(author) = self.cfg.author_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if author == "owner" {
+            return true;
+        }
+        let Some(device_id) = self.resolve_device_id() else {
+            return false;
+        };
+        crate::devices::office_access(&self.cfg.data_dir, &device_id).can_manage()
+            || crate::devices::local_cli_control(&self.cfg.data_dir, &device_id)
+            || crate::devices::account_access(&self.cfg.data_dir, &device_id)
+    }
+
     async fn call(&mut self, name: &str, args: &Value) -> Result<String, String> {
+        if let Some((server_id, remote_tool)) = pao_core::parse_external_mcp_tool(name) {
+            let allowed = self.caller_can_use_external_mcp();
+            return external_mcp::call_external_tool(
+                &self.cfg.data_dir,
+                server_id,
+                remote_tool,
+                args,
+                self.cfg.block_always_ask,
+                allowed,
+            )
+            .await;
+        }
         if self.cfg.block_always_ask
             && (is_always_ask_mcp_tool(name)
                 || pao_core::requires_one_time_approval(&format!("mcp__pao__{name}"), args))
@@ -222,6 +272,11 @@ impl Server {
                 return self.browser.run(Action::Press { key: arg("key")? }).await.map(|s| untrusted(&s));
             }
             "browser_fill" => Action::Fill { target: arg("target")?, text: arg("text")? },
+            "browser_paste_text" => {
+                let target = args.get("target").and_then(Value::as_str).map(str::to_string);
+                let text = arg("text")?;
+                return self.browser.run(Action::PasteText { target, text }).await.map(|s| untrusted(&s));
+            }
             "browser_screenshot" => {
                 self.shots += 1;
                 let dir = self.cfg.workspace.join(".pao-shots");
@@ -251,6 +306,25 @@ impl Server {
                 };
                 let paths = validate_upload_paths(&self.cfg.workspace, &self.cfg.data_dir, &raw_paths)?;
                 return self.browser.run(Action::UploadFiles { target, paths, mode }).await.map(|s| untrusted(&s));
+            }
+            "browser_download" => {
+                let target = arg("target")?;
+                let raw_output = arg("output_path")?;
+                let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(120).clamp(5, 300);
+                let output_path = video_tools::resolve_safe_media_output_path(
+                    &self.cfg.workspace,
+                    &self.cfg.data_dir,
+                    &raw_output,
+                    &["mp4", "mov", "webm", "png", "jpg", "jpeg", "webp", "wav", "mp3", "srt"],
+                )?;
+                if let Some(parent) = output_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("failed to create download dir: {e}"))?;
+                }
+                return self
+                    .browser
+                    .run(Action::Download { target, output_path, timeout_secs })
+                    .await
+                    .map(|s| untrusted(&s));
             }
             "browser_accounts" => {
                 let Some(author) = self.cfg.author_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -313,6 +387,7 @@ impl Server {
             "git_run" => return self.call_git_run(args).await,
             "pkg_install" => return self.call_pkg_install(args).await,
             "generate_image" => return self.call_generate_image(args).await,
+            "generate_video" => return self.call_generate_video(args).await,
             "browser_dialog" => {
                 let accept = args.get("accept").and_then(Value::as_bool).ok_or("missing argument: accept")?;
                 // Accepting a "publish?" confirm would publish without the owner's approval (D-030).
@@ -354,7 +429,18 @@ pub async fn run(cfg: McpConfig) -> anyhow::Result<()> {
             }),
             "tools/list" => {
                 let has_skills = pao_skills::Registry::load(&server.cfg.data_dir).is_ok_and(|r| !r.skills.is_empty());
-                json!({ "tools": tools_list_for(server.cfg.block_always_ask, has_skills) })
+                let mut listed = tools_list_for(server.cfg.block_always_ask, has_skills)
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let ext_tools = external_mcp::list_enabled_external_tools(
+                    &server.cfg.data_dir,
+                    server.cfg.block_always_ask,
+                    server.caller_can_use_external_mcp(),
+                )
+                .await;
+                listed.extend(ext_tools);
+                json!({ "tools": listed })
             }
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default().to_string();
@@ -575,6 +661,9 @@ mod blog_tool_tests {
         assert!(names.contains(&"browser_snapshot"));
         assert!(names.contains(&"browser_dialog"));
         assert!(names.contains(&"browser_upload_file"));
+        assert!(names.contains(&"browser_download"));
+        assert!(names.contains(&"generate_image"));
+        assert!(names.contains(&"generate_video"));
         assert!(names.contains(&"blog_draft_save"));
 
         let listed_with_skills = tools(false, true);
@@ -597,10 +686,11 @@ mod blog_tool_tests {
             .expect_err("ALWAYS_ASK tool must be rejected when block_always_ask=true");
         assert!(err.contains("PAO_MCP_BLOCK_ALWAYS_ASK"), "unexpected err: {err}");
 
-        let list_res = blocked_srv.call("skill_list", &json!({})).await.expect("skill_list when empty");
-        assert!(list_res.contains("Proceed directly"));
-        let load_res = blocked_srv.call("skill_load", &json!({ "id": "any" })).await.expect("skill_load when empty");
-        assert!(load_res.contains("Proceed directly"));
+        let list_res = blocked_srv.call("skill_list", &json!({})).await.expect("skill_list with builtins");
+        assert!(list_res.contains("video-producer"), "expected built-in video-producer in skill_list: {list_res}");
+        let load_res =
+            blocked_srv.call("skill_load", &json!({ "id": "video-producer" })).await.expect("skill_load video-producer");
+        assert!(load_res.contains("video-producer"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

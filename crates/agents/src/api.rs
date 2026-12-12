@@ -248,6 +248,7 @@ async fn execute_builtin_tool(
     input: &Value,
     workspace: &Path,
     workspace_write: bool,
+    extra_writable_dirs: &[PathBuf],
     deny_read: &[PathBuf],
 ) -> (bool, String) {
     match name {
@@ -308,8 +309,17 @@ async fn execute_builtin_tool(
             let resolved_ancestor = ancestor.canonicalize().unwrap_or(ancestor);
             let in_ws = resolved_ancestor.starts_with(&canonical_ws);
             let in_tmp = path.starts_with("/tmp/clipflow-uploads") || path.starts_with("/private/tmp/clipflow-uploads");
-            if !in_ws && !in_tmp {
-                return (false, format!("Write path `{}` must stay inside workspace or /tmp/clipflow-uploads", path.display()));
+            let in_movies = std::env::var_os("HOME").is_some_and(|h| {
+                let base = PathBuf::from(h).join("Movies/clipflow-uploads");
+                let canon = base.canonicalize().unwrap_or(base);
+                resolved_ancestor.starts_with(&canon)
+            });
+            let in_extra = extra_writable_dirs.iter().any(|dir| {
+                let canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                resolved_ancestor.starts_with(&canon)
+            });
+            if !in_ws && !in_tmp && !in_movies && !in_extra {
+                return (false, format!("Write path `{}` must stay inside workspace or allowed upload directories", path.display()));
             }
             if let Some(parent) = path.parent()
                 && let Err(e) = std::fs::create_dir_all(parent)
@@ -371,11 +381,12 @@ pub(crate) fn spawn(
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty() && !pao_protocol::is_auto_model(m))
-        .map(str::to_string)
+        .map(|m| normalize_direct_api_model(api.provider, m).to_string())
         .unwrap_or_else(|| default_model_for(api.provider, &api.endpoint).to_string());
     let system_prompt = spec.append_system_prompt;
     let workspace = spec.workspace;
     let workspace_write = spec.workspace_write;
+    let extra_writable_dirs = spec.extra_writable_dirs;
     let deny_read = spec.deny_read;
     let mcp_spec = spec.mcp;
     let mut history: Vec<ChatMessage> = spec.handoff_messages;
@@ -411,7 +422,8 @@ pub(crate) fn spawn(
                      When a step asks to open a web page, control the browser, upload images, or generate images, \
                      DO NOT claim browser or image tools are unavailable (even if earlier messages in history said so). \
                      Immediately invoke `mcp__pao__browser_goto`, `mcp__pao__browser_snapshot`, `mcp__pao__browser_click`, \
-                     `mcp__pao__browser_fill`, `mcp__pao__browser_upload_file`, `mcp__pao__generate_image`, etc.",
+                     `mcp__pao__browser_fill`, `mcp__pao__browser_upload_file`, `mcp__pao__browser_download`, \
+                     `mcp__pao__generate_image`, `mcp__pao__generate_video`, etc.",
                     names.join(", ")
                 ));
             } else if let Some(err) = mcp_start_err.as_deref() {
@@ -506,7 +518,15 @@ pub(crate) fn spawn(
                             (false, "host MCP server is not connected".into())
                         }
                     } else {
-                        execute_builtin_tool(&call.name, &approved_input, &workspace, workspace_write, &deny_read).await
+                        execute_builtin_tool(
+                            &call.name,
+                            &approved_input,
+                            &workspace,
+                            workspace_write,
+                            &extra_writable_dirs,
+                            &deny_read,
+                        )
+                        .await
                     };
 
                     let _ = events.send(AgentEvent::ToolFinished {
@@ -558,10 +578,42 @@ fn default_model_for(provider: ProviderKind, endpoint: &str) -> &'static str {
         return "raon-1-mini";
     }
     match provider {
-        ProviderKind::Anthropic => "claude-sonnet-4-5",
+        ProviderKind::Anthropic => "claude-sonnet-5-5",
         ProviderKind::OpenAI => "gpt-4.1",
         ProviderKind::Google => "gemini-3.5-flash-lite",
         ProviderKind::Local => "qwen2.5-coder:14b",
+    }
+}
+
+/// Upgrades retired/legacy Anthropic model IDs (e.g. `claude-opus-4-1`, `claude-sonnet-4-5`,
+/// `claude-haiku-3-5`) and short CLI aliases to live Anthropic Direct API model IDs so saved
+/// sessions and preferences do not fail with `404 not_found_error`.
+fn normalize_direct_api_model(provider: ProviderKind, model: &str) -> &str {
+    let trimmed = model.trim();
+    if provider != ProviderKind::Anthropic {
+        return trimmed;
+    }
+    match trimmed {
+        "opus"
+        | "claude-opus-4"
+        | "claude-opus-4-20250514"
+        | "claude-opus-4-1"
+        | "claude-opus-4-1-20250805"
+        | "claude-opus-4-5"
+        | "claude-opus-4-5-20251101" => "claude-opus-5-5",
+        "sonnet"
+        | "claude-3-7-sonnet-20250219"
+        | "claude-sonnet-4"
+        | "claude-sonnet-4-20250514"
+        | "claude-sonnet-4-5"
+        | "claude-sonnet-4-5-20250929" => "claude-sonnet-5-5",
+        "haiku"
+        | "claude-3-haiku-20240307"
+        | "claude-3-5-haiku-20241022"
+        | "claude-haiku-3-5"
+        | "claude-haiku-4-5"
+        | "claude-haiku-4-5-20251001" => "claude-haiku-5-5",
+        other => other,
     }
 }
 
