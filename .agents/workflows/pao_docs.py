@@ -41,8 +41,8 @@ STRICT_WRITE_GUARD = bool(args.get("strict_write_guard", True))
 EXTERNAL_SPECS = args.get(
     "external_specs",
     [
-        "/Users/joeun/Downloads/PAO-architecture-v2.1-migration.md",
-        "/Users/joeun/Downloads/블로그 자동화 설계자료/블로그 자동화 플랫폼 설계서.html",
+        "~/Downloads/PAO-architecture-v2.1-migration.md",
+        "~/Downloads/블로그 자동화 설계자료/블로그 자동화 플랫폼 설계서.html",
     ],
 )
 

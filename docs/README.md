@@ -19,6 +19,8 @@
 | 기획·명세 | 의도 (단일 부모 세션 /plan 모드) | `docs/intent/single-session-plan-mode.md` | 일반 채팅 복합 요청을 하위 세션 없이 부모 세션 하나의 /plan 흐름으로 계획·질의응답·실행하는 의도 | 있음 |
 | 기획·명세 | 의도 (AI 직원 하위작업 · 캐릭터 · 알림) | `docs/intent/ai-employee-subtasks-and-notifications.md` | 대화 압축 기반 순차 하위작업 직원 고용·SVG 캐릭터·즐겨찾기 백그라운드 실행 게이지바·질문/완료 알림 및 협력 확장 스키마 의도 | 있음 |
 | 기획·명세 | 의도 (모바일 원격 Mac CLI 제어) | `docs/intent/mobile-remote-cli-control.md` | 허용된 본인 아이폰으로 Mac 하위 프로젝트 폴더를 열어 신규 프로젝트 생성·개발·Host 중계 Git/패키지 설치를 OS 샌드박스 및 이중 보안 방어 하에 제어하는 의도 | 있음 |
+| 기획·명세 | 의도 (3D 마을 UI 및 작업단위 스킬) | `docs/intent/village-game-ui.md` | 비개발자용 Three.js 3D 잔디밭 마을 UI(`apps/village-web`), `crates/skills` 작업단위 스킬 4종 및 `pao-host` 실연동 의도 | 있음 |
+| 기획·명세 | 3D 마을 UI 기획·설계서 | `docs/GAME_VILLAGE_UI_PLAN.md` | 매트 클레이 캐릭터 4종, 상태 머신, 비개발자 HUD 및 아키텍처 상세 설계 | 있음 |
 | 기획·명세 | 영역별 정책 | `docs/policy/` | 지금 따르는 제품 규칙(`ORCH`, `UX`). 틀은 `docs/policy/README.md` | 있음 |
 | 기획·명세 | 기획 결정 기록 | `docs/decisions.tsv` | 언제, 무엇을, 왜 정했는가. 행을 지우지 않고 새 행이 대체한다 | 있음 |
 | 기획·명세 | 열린 질문 | `docs/open-questions.md` | 아직 답이 없는 기획 질문 | 비어 있음 |

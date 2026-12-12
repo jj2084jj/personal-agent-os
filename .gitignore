@@ -1,5 +1,7 @@
 target/
 dist/
+node_modules/
+*.tsbuildinfo
 **/xcuserdata/
 *.xcworkspace/xcuserdata/
 .DS_Store
@@ -9,9 +11,18 @@ dist/
 .mcp.json
 .claude/settings.local.json
 
+# Windows installer staging & build outputs
+packaging/windows/stage/
+packaging/windows/out/
+
 # Personal agent settings, team/blog writing guides, and local seed scripts
 ai-company/*
 !ai-company/README.example.md
 scripts/seed-*-team.py
 TODO.md
 outputs/
+
+# Local-only experimental 3D village client
+apps/village-web/
+docs/GAME_VILLAGE_UI_PLAN.md
+docs/intent/village-game-ui.md

@@ -242,3 +242,18 @@
   5. 관전 끄기·화면 이탈·연결 종료 시 `Watch`가 drop되어 작업이 abort되고 자식 프로세스는 `kill_on_drop`으로 죽으며, 스크립트는 소켓이 닫히면 루프를 끝낸다.
   6. 클라이언트는 `AppFacade`의 `SelectSection` 전이에서만 관전을 켜고 끄며 재연결 시 다시 요청한다. UI는 프레임마다 한 번 디코딩한 `RenderImage`를 표시하고, 다음 프레임이 오면 이전 것을 `drop_image`로 GPU 아틀라스에서 지운다.
 - 결과: 새 crate·외부 서버 없이 기존 Noise IK 통로와 relay로 중계한다. 실측 첫 프레임 0.25초, 초당 4.0장, 닫은 뒤 1초 안에 캡처 정지. 남은 한계: 인증된 기기가 연결을 여러 개 열면 연결마다 캡처 프로세스가 하나씩 생긴다(상한 없음). 스크립트 인자에 그 연결이 볼 수 있는 세션 이름을 모두 넣으므로, 세션이 수만 개 쌓이면 인자 길이 한도에 닿을 수 있다. WebRTC 영상 트랙·TURN(`ADR-026` 1단계)은 이 결정으로 대체한다.
+
+## ADR-033 서비스 내 외부 MCP 연동(GitHub·Figma·ClipFlow·Custom) 및 Host-Mediated 프록시
+- 상태: Accepted (2026-12-10, 사용자 승인)
+- 맥락: 사용자가 GitHub·Figma·ClipFlow 같은 외부 HTTP MCP 서버를 평문 설정 파일(`~/.pao/mcp_servers.json`) 수동 편집 없이 앱 안에서 바로 등록·테스트·관리하고, Claude·Codex·agy·Direct API·iPhone 어디서나 동일하게 호출하기를 원한다.
+- 결정:
+  1. **메타데이터·시크릿 분리 (`crates/vault`):** `$PAO_HOME/mcp_integrations.json`(0600 atomic write)에 서버 메타데이터와 캐시된 도구 목록을 저장하고, 인증 토큰은 기존 `vault.enc`(XChaCha20-Poly1305 + Keychain)에 `mcp:<id>` 키로 암호화 저장한다. 조회 API(`Query::McpIntegrations`)는 시크릿 원문을 내려주지 않고 `has_secret: bool`만 반환한다.
+  2. **단일 호스트 프록시 (`apps/host/src/mcp/external_mcp.rs`):** `pao-host mcp`가 활성화된 외부 HTTP(Streamable HTTP / SSE) MCP 서버의 `tools/list`와 `tools/call`을 `ext__<server_id>__<tool_name>` 네임스페이스로 중계한다. 토큰은 `pao-host` 내부에서만 `/usr/bin/curl -K -` stdin 헤더로 주입하고 에이전트 프로세스 환경변수·로그에는 노출하지 않는다.
+  3. **실사용 우선 완화 정책 (`crates/core`, `apps/host`):**
+     - 사용자가 직접 토큰을 등록해 켠 외부 MCP의 `write_policy` 기본값은 `Allow`(자동 허용)로 두고, 서버별로 `Ask`(쓰기만 승인) 또는 `ReadOnly`(읽기 전용)로 잠글 수 있다.
+     - `write_policy == Allow`인 서버는 비훅 CLI(`Codex`/`agy`, `PAO_MCP_BLOCK_ALWAYS_ASK=1`)에서도 숨기지 않고 호출을 허용한다.
+     - `mcp__pao__ext__*` 도구는 역할(`AgentProfile`)·스킬(`skill_tools`)에서 `denied_tools`로 명시 금지되지 않는 한 기본 통과한다.
+     - 엔드포인트 URL은 `https://`와 로컬(`localhost`/`127.0.0.1`), Tailscale(`100.x.x.x`, `*.ts.net`), 사설 IP(`192.168.x.x`, `10.x.x.x`)의 `http://`를 허용한다.
+  4. **프리셋 & 관리 UI (`crates/protocol`, `crates/client`, `crates/ui`):** `AI 관리 → 연동(MCP)` 탭에서 GitHub, Figma(원격/로컬 앱), ClipFlow, Custom 프리셋을 원클릭으로 채우고 토큰 입력·연결 테스트(`initialize` + `tools/list`)·활성화·쓰기 정책 변경·삭제를 수행한다.
+- 결과: 별도 외부 크레이트 추가 없이 모든 에이전트 백엔드와 모바일 클라이언트에서 동일한 외부 MCP 도구를 안전하고 마찰 없이 사용할 수 있다.
+

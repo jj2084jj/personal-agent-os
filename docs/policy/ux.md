@@ -136,3 +136,13 @@
 - 보이는 곳: `crates/protocol/src/lib.rs`, `crates/client/src/facade.rs`, `crates/ui/src/lib.rs`, `apps/host/src/server.rs`, `docs/UI_SPEC.md`
 - 바뀐 기록:
   - 개정 1 (2026-12-06, D-041): 처음 정한 뜻
+
+### UX-14 비개발자용 3D 마을 웹 UI, 작업단위 내장 스킬 및 호스트 실연동
+- 상태: 확정 · 개정 1
+- 무엇: 비개발자도 게임처럼 직관적으로 AI 직원에게 지시하고 진행 상황을 파악할 수 있도록 Three.js 풀스크린 잔디밭 3D 마을 웹 UI(`apps/village-web`)와 PAO 내장 작업단위 스킬 4종(`village-orchestrator`, `village-ui-feature`, `pao-protocol-bridge`, `safe-disk-cleanup`)을 제공한다. 마을 UI는 저작권 안전 오리지널 매트 클레이 캐릭터 4종과 UI 이모지 금지(벡터 SVG 아이콘 전용) 원칙을 지키며, `pao-host` WebSocket(`resume_from` 이전 대화 복원, `harmes-agent` 오케스트레이션, 승인 응답, `ReadArtifact` 미리보기) 및 토큰 인증 첨부 업로드(`POST /api/attachments`)와 실시간 연동한다.
+- 왜: 소유자가 개발자 중심 UI가 비개발자에게 어렵다는 피드백을 바탕으로 게임형 3D 마을 UI와 재사용 가능한 PAO 내부 작업단위 스킬을 구축하도록 정했다.
+- 예시: 사용자가 마을에서 노란 `?` 배지가 뜬 캐릭터를 탭하면 72% 슬라이드업 채팅 시트가 열려 이전 대화와 첨부 미리보기를 보여 주고, 캐릭터를 고르지 않고 하단 채팅바에 입력하면 `harmes-agent`가 작업을 배정해 캐릭터가 작업대로 이동하며 3D 땀방울과 진행률 링을 표시한다. 반대로 UI에 이모지가 들어가거나 미등록 유휴 시간에 임의 LLM 호출을 하거나 토큰을 로그·URL에 노출하면 규칙 위반이다.
+- 근거: D-042
+- 보이는 곳: `apps/village-web/`, `crates/skills/src/builtin.rs`, `apps/host/src/server/mod.rs`, `docs/intent/village-game-ui.md`, `docs/GAME_VILLAGE_UI_PLAN.md`
+- 바뀐 기록:
+  - 개정 1 (2026-12-11, D-042): 처음 정한 뜻

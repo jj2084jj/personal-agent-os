@@ -18,8 +18,8 @@ description: >-
 ## 2. 필수 사전 확인
 - `docs/ORCHESTRATION.md`, `docs/DECISIONS.md` (ADR-024~026), `docs/ROADMAP.md`, `docs/ARCHITECTURE.md`
 - `.agents/orchestration/registry.json`
-- `/Users/joeun/Downloads/PAO-architecture-v2.1-migration.md`
-- `/Users/joeun/Downloads/블로그 자동화 설계자료/블로그 자동화 플랫폼 설계서.html`
+- `~/Downloads/PAO-architecture-v2.1-migration.md`
+- `~/Downloads/블로그 자동화 설계자료/블로그 자동화 플랫폼 설계서.html`
 
 ## 3. 필수 섹션 및 품질 기준
 1. **제품 비전과 범위 (In-Scope / Out-of-Scope):**
