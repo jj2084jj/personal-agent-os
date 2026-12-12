@@ -90,7 +90,10 @@ fn main() {
         // inside is spent; a paired device needs none).
         // `save_invite_with` strips the one-time pair code before it touches the Keychain.
         pao_client::save_invite_with(&store, INVITE_SERVICE, "default", cleaned)?;
-        Ok(pao_client::Connection::spawn_target(rt.handle(), target))
+        let initial_last_seq = pao_client::cache::load_default(&pao_client::cache::target_cache_key(&target))
+            .map(|c| c.last_seq)
+            .unwrap_or(0);
+        Ok(pao_client::Connection::spawn_target_from(rt.handle(), target, initial_last_seq))
     };
 
     let initial = match store.get(INVITE_SERVICE, "default") {
@@ -155,7 +158,7 @@ mod tests {
     fn default_device_workspace_avoids_forbidden_absolute_paths() {
         assert_eq!(default_device_workspace(None), "");
         assert_eq!(default_device_workspace(Some("/")), "");
-        assert_eq!(default_device_workspace(Some("/Users/joeun/Desktop/work")), "");
+        assert_eq!(default_device_workspace(Some("/Users/example/Desktop/work")), "");
         assert_eq!(default_device_workspace(Some("  ")), "");
         assert_eq!(default_device_workspace(Some("work")), "work");
         assert_eq!(default_device_workspace(Some(" blog/drafts ")), "blog/drafts");

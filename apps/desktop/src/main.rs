@@ -2,7 +2,9 @@
 //! opens the shared chat UI.
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use std::net::TcpStream;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 fn default_workspace(home: &std::path::Path, configured: Option<String>, is_remote_invite: bool) -> String {
     if let Some(ws) = configured {
@@ -11,13 +13,63 @@ fn default_workspace(home: &std::path::Path, configured: Option<String>, is_remo
             return trimmed.to_string();
         }
     }
-    if is_remote_invite { String::new() } else { home.join("Desktop/work").display().to_string() }
+    if is_remote_invite { String::new() } else { home.join("Desktop").join("work").display().to_string() }
+}
+
+/// Ensures the local `pao-host` daemon is running when launched via desktop icon.
+/// Spawns a sibling `pao-host(.exe)` silently in the background if `addr` is not yet reachable.
+fn ensure_local_host_running(addr: &str, pao_home: &std::path::Path) {
+    let token_path = pao_home.join("token");
+    if token_path.is_file() && TcpStream::connect(addr).is_ok() {
+        return;
+    }
+    let host_name = if cfg!(windows) { "pao-host.exe" } else { "pao-host" };
+    let host_bin = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(host_name)))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(host_name));
+
+    let mut cmd = std::process::Command::new(&host_bin);
+    cmd.arg("serve")
+        .env("PAO_ADDR", addr)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(dir) = host_bin.parent()
+        && dir.is_dir()
+    {
+        cmd.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if cmd.spawn().is_err() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if token_path.is_file() && TcpStream::connect(addr).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
 }
 
 fn main() {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let pao_home = pao_client::pao_home().unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let pao_home = pao_client::pao_home().unwrap_or_else(|| home.join(".pao"));
     let invite = std::env::var("PAO_INVITE").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let addr = std::env::var("PAO_ADDR").unwrap_or_else(|_| "127.0.0.1:7878".into());
+    if invite.is_none() {
+        ensure_local_host_running(&addr, &pao_home);
+    }
     let mut token = match std::fs::read_to_string(pao_home.join("token")) {
         Ok(t) => t.trim().to_string(),
         Err(_) if invite.is_some() => String::new(),
@@ -26,7 +78,6 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let addr = std::env::var("PAO_ADDR").unwrap_or_else(|_| "127.0.0.1:7878".into());
     let default_ws = default_workspace(&home, std::env::var("PAO_WORKSPACE").ok(), invite.is_some());
 
     // The network runs on Tokio; GPUI has its own executor. Channels bridge them.
@@ -47,7 +98,10 @@ fn main() {
         }
         None => pao_client::Target::Direct { url: format!("ws://{addr}/ws"), token },
     };
-    let (conn, events) = pao_client::Connection::spawn_target(rt.handle(), target);
+    let initial_last_seq = pao_client::cache::load_default(&pao_client::cache::target_cache_key(&target))
+        .map(|c| c.last_seq)
+        .unwrap_or(0);
+    let (conn, events) = pao_client::Connection::spawn_target_from(rt.handle(), target, initial_last_seq);
 
     gpui_platform::application().run(move |cx: &mut App| {
         // PAO_WINDOW_SIZE=WxH (e.g. 390x1800) — check phone-width layout on the Mac.

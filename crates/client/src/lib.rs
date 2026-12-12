@@ -2,6 +2,7 @@
 //! state derived from host messages. Shared by the desktop (GPUI) and mobile apps,
 //! and kept free of UI types so a SwiftUI fallback could reuse it (ADR-007).
 
+pub mod cache;
 pub mod facade;
 pub mod media_upload;
 
@@ -49,6 +50,7 @@ pub enum Target {
 pub struct Connection {
     tx: UnboundedSender<Outgoing>,
     rt: tokio::runtime::Handle,
+    cache_key: String,
 }
 
 enum Outgoing {
@@ -63,10 +65,25 @@ impl Connection {
     }
 
     pub fn spawn_target(rt: &tokio::runtime::Handle, target: Target) -> (Self, UnboundedReceiver<ClientEvent>) {
+        Self::spawn_target_from(rt, target, 0)
+    }
+
+    /// Spawns a connection starting from a persisted `initial_last_seq` so reconnects
+    /// after app restart request only incremental deltas (`resume_from: Some(initial_last_seq)`).
+    pub fn spawn_target_from(
+        rt: &tokio::runtime::Handle,
+        target: Target,
+        initial_last_seq: u64,
+    ) -> (Self, UnboundedReceiver<ClientEvent>) {
+        let cache_key = cache::target_cache_key(&target);
         let (tx, cmd_rx) = unbounded_channel();
         let (ev_tx, ev_rx) = unbounded_channel();
-        rt.spawn(run(target, cmd_rx, ev_tx));
-        (Self { tx, rt: rt.clone() }, ev_rx)
+        rt.spawn(run(target, cmd_rx, ev_tx, initial_last_seq));
+        (Self { tx, rt: rt.clone(), cache_key }, ev_rx)
+    }
+
+    pub fn cache_key(&self) -> &str {
+        &self.cache_key
     }
 
     pub fn runtime_handle(&self) -> tokio::runtime::Handle {
@@ -241,8 +258,13 @@ async fn connect(target: &mut Target) -> Result<(LinkTx, LinkRx, String), String
     }
 }
 
-async fn run(mut target: Target, mut cmds: UnboundedReceiver<Outgoing>, events: UnboundedSender<ClientEvent>) {
-    let mut last_seq = 0u64;
+async fn run(
+    mut target: Target,
+    mut cmds: UnboundedReceiver<Outgoing>,
+    events: UnboundedSender<ClientEvent>,
+    initial_last_seq: u64,
+) {
+    let mut last_seq = initial_last_seq;
     let mut inflight: Vec<(CommandId, Command)> = vec![];
     let mut backoff = Duration::from_millis(500);
     loop {
@@ -289,15 +311,27 @@ async fn run(mut target: Target, mut cmds: UnboundedReceiver<Outgoing>, events: 
                         t = rx.recv() => {
                             let Some(t) = t else { break };
                             let Ok(msg) = serde_json::from_str::<HostMsg>(&t) else { continue };
+                            let mut reset_and_resync = false;
                             match &msg {
                                 HostMsg::Event(e) if e.seq > 0 && e.seq <= last_seq => continue,
                                 HostMsg::Event(e) if e.seq > 0 => last_seq = e.seq,
                                 HostMsg::CommandResult { cmd_id, .. } => inflight.retain(|(id, _)| id != cmd_id),
-                                HostMsg::Welcome { .. } => { let _ = events.send(ClientEvent::Connected); }
+                                HostMsg::Welcome { latest_seq, .. } => {
+                                    if *latest_seq < last_seq {
+                                        // Host DB was reset/recreated; clear stale seq and resync from 0.
+                                        last_seq = 0;
+                                        reset_and_resync = true;
+                                    }
+                                    let _ = events.send(ClientEvent::Connected);
+                                }
                                 HostMsg::Error { message, .. } => reason = message.clone(),
                                 _ => {}
                             }
                             if events.send(ClientEvent::Host(msg)).is_err() { return }
+                            if reset_and_resync {
+                                reason = "host history reset; resyncing".into();
+                                break;
+                            }
                         }
                         _ = ping.tick() => if tx.send(&ClientMsg::Ping).await.is_err() { break },
                     }
@@ -316,14 +350,14 @@ async fn run(mut target: Target, mut cmds: UnboundedReceiver<Outgoing>, events: 
 // ---------------------------------------------------------------- view state
 
 /// Per-turn latency and token usage attributed to an `Item::Assistant` message.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TurnMetrics {
     pub elapsed_ms: Option<u64>,
     pub input_tokens: u64,
     pub output_tokens: u64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Item {
     User(String),
     Assistant(String),
@@ -349,7 +383,7 @@ pub enum Item {
     Notice(String),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Session {
     pub id: SessionId,
     pub profile_id: Option<String>,
@@ -405,7 +439,7 @@ impl Session {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowStepMeta {
     pub role_id: Option<String>,
     pub step_title: Option<String>,
@@ -413,7 +447,7 @@ pub struct WorkflowStepMeta {
     pub artifact_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowView {
     pub id: WorkflowId,
     pub name: String,
@@ -436,6 +470,8 @@ pub struct Admin {
     pub devices: Option<Vec<DeviceInfo>>,
     pub skills: Option<Vec<SkillInfo>>,
     pub accounts: Option<Vec<AccountInfo>>,
+    pub mcp_integrations: Option<Vec<McpIntegrationInfo>>,
+    pub host_policy: Option<HostPolicy>,
     pub stats: Option<StatsInfo>,
     pub invite: Option<String>,
     pub artifact: Option<ArtifactContent>,
@@ -512,7 +548,14 @@ impl State {
                 self.status = format!("reconnecting… ({why})");
                 self.providers_loading = false;
             }
-            ClientEvent::Host(HostMsg::Welcome { is_owner, office_access, local_cli_control, .. }) => {
+            ClientEvent::Host(HostMsg::Welcome { latest_seq, is_owner, office_access, local_cli_control, .. }) => {
+                if *latest_seq < self.last_seq {
+                    // Host event log was reset; drop stale cached state before replaying from 0.
+                    self.sessions.clear();
+                    self.workflows.clear();
+                    self.audit.clear();
+                    self.last_seq = 0;
+                }
                 self.is_owner = *is_owner;
                 self.office_access = if *is_owner { OfficeAccessLevel::Manage } else { *office_access };
                 self.local_cli_control = if *is_owner { true } else { *local_cli_control };
@@ -539,6 +582,21 @@ impl State {
                     QueryResult::Devices { devices } => self.admin.devices = Some(devices.clone()),
                     QueryResult::Skills { skills } => self.admin.skills = Some(skills.clone()),
                     QueryResult::Accounts { accounts } => self.admin.accounts = Some(accounts.clone()),
+                    QueryResult::McpIntegrations { integrations } => {
+                        self.admin.mcp_integrations = Some(integrations.clone());
+                    }
+                    QueryResult::McpTestResult { integration } => {
+                        let list = self.admin.mcp_integrations.get_or_insert_with(Vec::new);
+                        if let Some(slot) = list.iter_mut().find(|item| item.id == integration.id) {
+                            *slot = integration.clone();
+                        } else {
+                            list.push(integration.clone());
+                            list.sort_by(|a, b| a.id.cmp(&b.id));
+                        }
+                    }
+                    QueryResult::HostPolicy { policy } => {
+                        self.admin.host_policy = Some(policy.clone());
+                    }
                     QueryResult::Stats { stats } => self.admin.stats = Some(stats.clone()),
                     QueryResult::Invite { json } => self.admin.invite = Some(json.clone()),
                     QueryResult::Artifact { artifact } => self.admin.artifact = Some(artifact.clone()),

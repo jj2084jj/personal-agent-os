@@ -12,10 +12,12 @@ echo "Running PAO UI UX regression gate..."
 cargo test -p pao-ui --lib --quiet
 cargo check --target aarch64-apple-ios -p pao-mobile --quiet
 invite="$(./target/release/pao-host pair | grep '^{')"
+village_host="$(printf '%s' "$PAO_RELAY_URL" | sed -E 's#^[a-zA-Z]+://([^/:]+).*#\1#')"
+village_url="${PAO_VILLAGE_URL:-http://${village_host}:7878/village/}"
 out="target/ios-device"
-PAO_INVITE="$invite" PAO_WORKSPACE="${PAO_WORKSPACE:-}" \
+PAO_INVITE="$invite" PAO_WORKSPACE="${PAO_WORKSPACE:-}" PAO_VILLAGE_URL="$village_url" \
     xcodebuild -project ios/AgentOS.xcodeproj -target AgentOS -configuration Release -sdk iphoneos \
     -destination "id=$udid" -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
-    SYMROOT="$(pwd)/$out" build -quiet
+    SYMROOT="$(pwd)/$out" PAO_VILLAGE_URL="$village_url" build -quiet
 xcrun devicectl device install app --device "$udid" "$out/Release-iphoneos/AgentOS.app"
 xcrun devicectl device process launch --device "$udid" dev.pao.mobile

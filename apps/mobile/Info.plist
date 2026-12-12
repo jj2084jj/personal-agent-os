@@ -24,6 +24,13 @@
 	<string>16.0</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Mac에서 실행 중인 Agent OS에 연결합니다.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+	<key>PAOVillageURL</key>
+	<string>$(PAO_VILLAGE_URL)</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

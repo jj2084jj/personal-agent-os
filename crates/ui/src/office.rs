@@ -26,6 +26,7 @@ const CRON_PRESETS: &[(&str, &str)] =
 
 const REPRESENTATIVE_SKILL_OPTIONS: &[(&str, Option<&str>)] = &[
     ("없음", None),
+    ("video-producer", Some("video-producer")),
     ("naver-blog", Some("naver-blog")),
     ("tistory-blog", Some("tistory-blog")),
     ("browser-operator", Some("browser-operator")),
@@ -324,6 +325,7 @@ impl ChatApp {
     ) {
         self.office_ui.show_schedule_editor = true;
         self.office_ui.editing_schedule_id = None;
+        self.open_subtask_assignee_select = None;
         self.office_ui.schedule_room_id = default_room_id;
         self.office_ui.schedule_representative_skill = None;
         self.office_ui.schedule_enabled = false;
@@ -341,6 +343,7 @@ impl ChatApp {
     fn open_edit_schedule_editor(&mut self, sched: &OfficeScheduleWire, window: &mut Window, cx: &mut Context<Self>) {
         self.office_ui.show_schedule_editor = true;
         self.office_ui.editing_schedule_id = Some(sched.id.clone());
+        self.open_subtask_assignee_select = None;
         self.office_ui.schedule_room_id = Some(sched.room_id.clone());
         self.office_ui.schedule_representative_skill = sched.representative_skill.clone();
         self.office_ui.schedule_enabled = sched.enabled;
@@ -429,6 +432,7 @@ impl ChatApp {
         if self.dispatch_office_intent(intent, Some("직원(업무)을 저장했습니다"), cx) {
             self.office_ui.show_schedule_editor = false;
             self.office_ui.editing_schedule_id = None;
+            self.open_subtask_assignee_select = None;
             self.office_ui.schedule_subtasks.clear();
             self.office_ui.schedule_form_error = None;
             self.office_ui.schedule_name_input.update(cx, |inp, cx| inp.set_text("", window, cx));
@@ -2362,6 +2366,7 @@ impl ChatApp {
                                     this.office_ui.show_schedule_editor = false;
                                     this.office_ui.editing_schedule_id = None;
                                     this.office_ui.schedule_subtasks.clear();
+                                    this.open_subtask_assignee_select = None;
                                     cx.notify();
                                 }
                             },
@@ -2371,6 +2376,7 @@ impl ChatApp {
                         this.office_ui.show_schedule_editor = false;
                         this.office_ui.editing_schedule_id = None;
                         this.office_ui.schedule_form_error = None;
+                        this.open_subtask_assignee_select = None;
                         cx.notify();
                     })),
             );
@@ -2382,10 +2388,15 @@ impl ChatApp {
             .min_h_0()
             .overflow_y_scroll()
             .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(self.avatar_picker(
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(self.avatar_picker(
                 SubtaskEditorTarget::OfficeSchedule,
                 &self.office_ui.schedule_avatar_key,
                 "office-sched-avatar",
@@ -2530,7 +2541,8 @@ impl ChatApp {
                     this.office_ui.schedule_favorite = !this.office_ui.schedule_favorite;
                     cx.notify();
                 },
-            )));
+            )))
+            );
 
         let footer = div()
             .flex_none()
@@ -2555,6 +2567,7 @@ impl ChatApp {
                         this.office_ui.show_schedule_editor = false;
                         this.office_ui.editing_schedule_id = None;
                         this.office_ui.schedule_form_error = None;
+                        this.open_subtask_assignee_select = None;
                         cx.notify();
                     }))
                     .child(self.btn_primary(compact, "office-schedule-save", "저장", cx, |this, window, cx| {

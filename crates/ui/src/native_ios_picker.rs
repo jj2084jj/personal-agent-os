@@ -132,17 +132,24 @@ mod ios {
                             continue;
                         }
 
-                        let mut chosen_type: Option<Retained<NSString>> = None;
+                        let mut chosen_type: Option<(&'static str, Retained<NSString>)> = None;
                         for uti in candidates {
                             let ns_uti = NSString::from_str(uti);
                             let conforms: Bool =
                                 msg_send![provider, hasItemConformingToTypeIdentifier: &*ns_uti];
                             if conforms.as_bool() {
-                                chosen_type = Some(ns_uti);
+                                chosen_type = Some((uti, ns_uti));
                                 break;
                             }
                         }
-                        let type_id = chosen_type.unwrap_or_else(|| NSString::from_str("public.item"));
+                        let (uti_str, type_id) =
+                            chosen_type.unwrap_or_else(|| ("public.item", NSString::from_str("public.item")));
+                        let fallback_ext: &'static str = match uti_str {
+                            "public.movie" => "mov",
+                            "public.image" => "jpg",
+                            "public.audio" => "m4a",
+                            _ => "bin",
+                        };
 
                         let bg_guard = Mutex::new(Some(BgTaskGuard::begin()));
                         let block = RcBlock::new(move |url: *mut AnyObject, err: *mut AnyObject| {
@@ -162,7 +169,12 @@ mod ios {
                                     emit_picked(Err("번들/디렉터리 형식은 직접 업로드할 수 없습니다".into()));
                                     return;
                                 }
-                                let name = src.file_name().and_then(|s| s.to_str()).unwrap_or("media.bin");
+                                let raw_name = src.file_name().and_then(|s| s.to_str()).unwrap_or("media");
+                                let name = if PathBuf::from(raw_name).extension().is_some() {
+                                    raw_name.to_string()
+                                } else {
+                                    format!("{raw_name}.{fallback_ext}")
+                                };
                                 let dst_dir = std::env::temp_dir().join("pao-ios-uploads");
                                 if let Err(e) = std::fs::create_dir_all(&dst_dir) {
                                     emit_picked(Err(format!("임시 업로드 폴더 생성 실패: {e}")));
