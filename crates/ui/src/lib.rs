@@ -13,6 +13,7 @@ pub mod native_ios_input;
 pub mod native_ios_picker;
 pub mod native_notifications;
 mod office;
+mod plans;
 mod policy_ui;
 pub mod tokens;
 
@@ -45,6 +46,7 @@ mod employee_modal;
 mod helpers;
 mod settings_view;
 mod sidebar;
+mod skill_modal;
 mod views;
 mod widgets;
 
@@ -109,6 +111,7 @@ pub(crate) enum ConfirmAction {
     DeleteMcpIntegration(String),
     DeleteOfficeRoom(String),
     DeleteOfficeSchedule(String),
+    DeletePlan(String),
 }
 
 struct AccountForm {
@@ -293,6 +296,7 @@ pub struct ChatApp {
     /// Generic two-step confirmation for destructive actions (`UX-A05`).
     pending_confirm: Option<ConfirmAction>,
     account_form: Option<AccountForm>,
+    account_search_input: Entity<TextInput>,
     mcp_form: Option<McpForm>,
     mcp_testing_id: Option<String>,
     onboarding_error: Option<String>,
@@ -324,6 +328,10 @@ pub struct ChatApp {
     connection_gen: u64,
     /// Local editor/form inputs for `AI 사무실` (`crates/ui/src/office.rs`).
     office_ui: office::OfficeUiState,
+    /// Local editor/form inputs for `업무 계획` (`crates/ui/src/plans.rs`).
+    plans_ui: plans::PlansUiState,
+    /// In-app Skill viewer & editor modal state (`crates/ui/src/skill_modal.rs`).
+    skill_ui: skill_modal::SkillEditorUiState,
     /// "채팅에서 바로 직원 고용" 모달 상태
     show_hire_modal: bool,
     hire_name_input: Entity<TextInput>,
@@ -349,7 +357,7 @@ impl ChatApp {
             self.aside_open,
             self.open_select.is_some() || self.open_subtask_assignee_select.is_some(),
             self.show_favorites_tray,
-            self.show_hire_modal || self.office_ui.show_schedule_editor,
+            self.show_hire_modal || self.office_ui.show_schedule_editor || self.plans_ui.show_editor || self.skill_ui.show,
             self.renaming_session.is_some(),
             self.account_form.is_some() || self.mcp_form.is_some(),
             self.facade.has_transport(),
@@ -384,6 +392,8 @@ impl ChatApp {
         });
         let skill_path_input =
             cx.new(|cx| TextInput::new(cx, "스킬 폴더 경로 (예: /path/to/my-skill)", "").single_line());
+        let account_search_input =
+            cx.new(|cx| TextInput::new(cx, "도메인·서비스명 검색 (예: naver.com, github.com)", "").single_line());
         let policy_dir_input =
             cx.new(|cx| TextInput::new(cx, "직접 경로 입력 (예: ~/Downloads 또는 ~/Projects)", "").single_line());
         let hire_name_input = cx.new(|cx| TextInput::new(cx, "직원 이름 (예: 블로그 초안 작가)", "").single_line());
@@ -399,6 +409,8 @@ impl ChatApp {
             api_key_inputs.insert(profile_id, cx.new(|cx| TextInput::new(cx, placeholder, "").single_line().masked()));
         }
         let office_ui = office::OfficeUiState::new(window, cx);
+        let plans_ui = plans::PlansUiState::new(window, cx);
+        let skill_ui = skill_modal::SkillEditorUiState::new(cx);
 
         cx.subscribe_in(&composer, window, |this, _, _: &Submitted, window, cx| this.send_message(window, cx)).detach();
         cx.subscribe_in(&composer, window, |this, _, _: &EscapePressed, _, cx| this.handle_escape(cx)).detach();
@@ -443,6 +455,15 @@ impl ChatApp {
             let busy_only = this.facade.session_busy_only();
             let _ = this.facade.dispatch(AppIntent::SetSessionFilter { query, mode_filter, busy_only });
             cx.notify();
+        })
+        .detach();
+        let mut prev_account_search_query = String::new();
+        cx.observe(&account_search_input, move |_this, input, cx| {
+            let query = input.read(cx).text().to_string();
+            if query != prev_account_search_query {
+                prev_account_search_query = query;
+                cx.notify();
+            }
         })
         .detach();
         // Keep the composer caret in view only when text length changes (not on 530ms caret blink).
@@ -507,6 +528,7 @@ impl ChatApp {
             confirm_delete: None,
             pending_confirm: None,
             account_form: None,
+            account_search_input,
             mcp_form: None,
             mcp_testing_id: None,
             onboarding_error: None,
@@ -525,6 +547,8 @@ impl ChatApp {
             dismissing_alerts: HashSet::new(),
             connection_gen: 0,
             office_ui,
+            plans_ui,
+            skill_ui,
             show_hire_modal: false,
             hire_name_input,
             hire_manual_input,
@@ -650,6 +674,10 @@ impl ChatApp {
                     let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Devices));
                     let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::HostPolicy));
                     let _ = self.facade.dispatch(AppIntent::RefreshAdmin(AdminResource::Skills));
+                    if self.skill_ui.saving {
+                        self.close_skill_editor(cx);
+                        self.show_toast("스킬을 저장했습니다 (새 패치 버전 적용)", cx);
+                    }
                 }
                 if let QueryResult::McpTestResult { integration } = result {
                     if self.mcp_testing_id.as_deref() == Some(integration.id.as_str()) {
@@ -663,8 +691,12 @@ impl ChatApp {
                             cx,
                         );
                     }
-                } else if matches!(result, QueryResult::Error { .. }) {
+                } else if let QueryResult::Error { message } = result {
                     self.mcp_testing_id = None;
+                    if self.skill_ui.show {
+                        self.skill_ui.saving = false;
+                        self.skill_ui.error = Some(localize_error_message(message));
+                    }
                 }
             }
             _ => {}
@@ -1003,6 +1035,9 @@ impl ChatApp {
     }
 
     fn handle_escape(&mut self, cx: &mut Context<Self>) {
+        if self.skill_ui.show {
+            return self.close_skill_editor(cx);
+        }
         if self.open_subtask_assignee_select.take().is_some() {
             return cx.notify();
         }
@@ -1019,6 +1054,12 @@ impl ChatApp {
             self.office_ui.editing_schedule_id = None;
             self.office_ui.schedule_form_error = None;
             self.open_subtask_assignee_select = None;
+            return cx.notify();
+        }
+        if self.plans_ui.show_editor {
+            self.plans_ui.show_editor = false;
+            self.plans_ui.editing_plan_id = None;
+            self.plans_ui.form_error = None;
             return cx.notify();
         }
         if self.pending_confirm.take().is_some() {
@@ -1252,7 +1293,7 @@ impl ChatApp {
         {
             native_ios_input::blur();
             if !native_ios_picker::present_media_picker() {
-                self.show_toast("사진·동영상 선택창을 열지 못했습니다", cx);
+                self.show_toast("파일 선택창을 열지 못했습니다", cx);
             }
         }
         #[cfg(not(target_os = "ios"))]
@@ -1261,7 +1302,7 @@ impl ChatApp {
                 files: true,
                 directories: false,
                 multiple: true,
-                prompt: Some("첨부할 이미지·영상 선택".into()),
+                prompt: Some("첨부할 파일 선택 (이미지·영상·문서)".into()),
             });
             cx.spawn(async move |this, cx| {
                 if let Ok(Ok(Some(paths))) = rx.await {
@@ -1540,6 +1581,7 @@ impl Render for ChatApp {
         }
         let mut snap = self.facade.snapshot();
         self.sync_employee_draft_into_hire_modal(&snap, window, cx);
+        self.sync_skill_detail_into_editor(window, cx);
         // Sync auto_follow_bottom when user scrolls back to the bottom (`UX-A06`).
         if self.view == View::Chat && !self.auto_follow_bottom {
             let offset = self.scroll.offset();
@@ -1717,6 +1759,8 @@ impl Render for ChatApp {
         });
         let show_office_schedule_modal =
             self.office_ui.show_schedule_editor && (snap.is_owner || snap.office_access.can_manage());
+        let show_plan_editor_modal =
+            self.plans_ui.show_editor && (snap.is_owner || snap.office_access.can_manage());
         if !compact {
             root.when(self.aside_open, |d| d.child(self.aside_nav(false, inbox_badge, None, window, cx)))
                 .child(main)
@@ -1725,6 +1769,8 @@ impl Render for ChatApp {
                 .when(show_office_schedule_modal, |d| {
                     d.child(self.office_schedule_editor_modal(false, &snap, window, cx))
                 })
+                .when(show_plan_editor_modal, |d| d.child(self.plan_editor_modal(false, &snap, window, cx)))
+                .when(self.skill_ui.show, |d| d.child(self.skill_editor_modal(false, window, cx)))
         } else {
             let drawer_insets = Some((insets.safe_area.top, insets.safe_area.bottom, insets.safe_area.left));
             root.child(main)
@@ -1769,6 +1815,8 @@ impl Render for ChatApp {
                 .when(show_office_schedule_modal, |d| {
                     d.child(self.office_schedule_editor_modal(true, &snap, window, cx))
                 })
+                .when(show_plan_editor_modal, |d| d.child(self.plan_editor_modal(true, &snap, window, cx)))
+                .when(self.skill_ui.show, |d| d.child(self.skill_editor_modal(true, window, cx)))
         }
     }
 }

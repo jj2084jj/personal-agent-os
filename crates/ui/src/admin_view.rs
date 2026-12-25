@@ -929,6 +929,23 @@ impl ChatApp {
     pub(crate) fn accounts_view(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let a = self.facade.admin_panel();
+        let raw_query = self.account_search_input.read(cx).text().trim().to_string();
+        let query_lc = raw_query.to_lowercase();
+        let filtered_accounts: Vec<&AccountInfo> = a
+            .accounts
+            .iter()
+            .flatten()
+            .filter(|acc| {
+                if query_lc.is_empty() {
+                    return true;
+                }
+                acc.allowed_origins.iter().any(|o| o.to_lowercase().contains(&query_lc))
+                    || acc.service.to_lowercase().contains(&query_lc)
+                    || acc.alias.to_lowercase().contains(&query_lc)
+                    || acc.id.to_lowercase().contains(&query_lc)
+                    || acc.purpose.to_lowercase().contains(&query_lc)
+            })
+            .collect();
         div()
             .flex()
             .flex_col()
@@ -939,12 +956,39 @@ impl ChatApp {
                  허용된 사이트 주소에서만 Host가 직접 입력합니다. 추가·수정은 PC(Mac·Windows)에서만 됩니다.",
             ))
             .when(IS_REMOTE_IOS, |d| d.child(self.read_only_owner_hint()))
-            .when(!IS_REMOTE_IOS && self.account_form.is_none(), |d| {
-                d.child(self.btn_primary(compact, "acc-new", "+ 계정 추가", cx, |this, _, cx| {
-                    this.account_form = Some(AccountForm::new(None, cx));
-                    cx.notify();
-                }))
-            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.))
+                            .overflow_hidden()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(RADIUS_INPUT_MD))
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .bg(t.surface_canvas)
+                            .child(self.account_search_input.clone()),
+                    )
+                    .when(!raw_query.is_empty(), |d| {
+                        d.child(self.btn_secondary(compact, "acc-search-clear", "초기화", cx, |this, window, cx| {
+                            this.account_search_input.update(cx, |i, cx| i.set_text("", window, cx));
+                            cx.notify();
+                        }))
+                    })
+                    .when(!IS_REMOTE_IOS && self.account_form.is_none(), |d| {
+                        d.child(self.btn_primary(compact, "acc-new", "+ 계정 추가", cx, |this, _, cx| {
+                            this.account_form = Some(AccountForm::new(None, cx));
+                            cx.notify();
+                        }))
+                    }),
+            )
             .when(!IS_REMOTE_IOS, |d| {
                 d.when_some(self.account_form.as_ref(), |d, form| {
                     d.child(
@@ -984,7 +1028,16 @@ impl ChatApp {
                     )
                 })
             })
-            .children(a.accounts.iter().flatten().map(|acc| {
+            .when(!raw_query.is_empty() && filtered_accounts.is_empty(), |d| {
+                d.child(
+                    div()
+                        .py_3()
+                        .text_sm()
+                        .text_color(t.text_muted)
+                        .child(format!("'{raw_query}'에 해당하는 계정이 없습니다.")),
+                )
+            })
+            .children(filtered_accounts.into_iter().map(|acc| {
                 let (edit, del) = (acc.clone(), acc.id.clone());
                 div()
                     .flex()
