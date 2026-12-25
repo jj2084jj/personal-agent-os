@@ -209,14 +209,159 @@ pub fn keychain_set(service: &str, account: &str, secret: &str) -> Result<(), St
     set_generic_password_options(secret.as_bytes(), options).map_err(|e| e.to_string())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(target_os = "windows")]
+mod win_dpapi {
+    use core::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(plain.len()).map_err(|_| "keystore payload too large".to_string())?;
+        let in_blob = DataBlob { cb_data: len, pb_data: plain.as_ptr() as *mut u8 };
+        let mut out_blob = DataBlob { cb_data: 0, pb_data: ptr::null_mut() };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 {
+            return Err(format!("Windows DPAPI CryptProtectData failed: {}", std::io::Error::last_os_error()));
+        }
+        let result = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec() };
+        unsafe {
+            LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        Ok(result)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let len = u32::try_from(cipher.len()).map_err(|_| "keystore payload too large".to_string())?;
+        let in_blob = DataBlob { cb_data: len, pb_data: cipher.as_ptr() as *mut u8 };
+        let mut out_blob = DataBlob { cb_data: 0, pb_data: ptr::null_mut() };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 {
+            return Err(format!("Windows DPAPI CryptUnprotectData failed: {}", std::io::Error::last_os_error()));
+        }
+        let result = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec() };
+        unsafe {
+            crate::zeroize_bytes(std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize));
+            LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_keystore_paths() -> Result<(PathBuf, PathBuf), String> {
+    let dir = pao_home().ok_or_else(|| "cannot resolve PAO_HOME / USERPROFILE for keystore".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok((dir.join("keystore.dpapi"), dir.join("keystore.json")))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_load_keystore() -> Result<std::collections::BTreeMap<String, String>, String> {
+    let (dpapi_path, legacy_path) = windows_keystore_paths()?;
+    match std::fs::read(&dpapi_path) {
+        Ok(cipher) => {
+            let mut plain = win_dpapi::unprotect(&cipher)?;
+            let parsed = serde_json::from_slice(&plain).map_err(|e| format!("keystore.dpapi: {e}"));
+            zeroize_bytes(&mut plain);
+            parsed
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if legacy_path.is_file() {
+                let map: std::collections::BTreeMap<String, String> = read_json_or_default(&legacy_path)?;
+                windows_save_keystore(&map)?;
+                let _ = std::fs::remove_file(&legacy_path);
+                Ok(map)
+            } else {
+                Ok(std::collections::BTreeMap::new())
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_save_keystore(map: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    let (dpapi_path, legacy_path) = windows_keystore_paths()?;
+    let mut plain = serde_json::to_vec(map).expect("serializable");
+    let protected = win_dpapi::protect(&plain);
+    zeroize_bytes(&mut plain);
+    let cipher = protected?;
+    write_bytes_atomic(&dpapi_path, &cipher)?;
+    if legacy_path.is_file() {
+        let _ = std::fs::remove_file(&legacy_path);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn keychain_set(service: &str, account: &str, secret: &str) -> Result<(), String> {
+    let mut map = windows_load_keystore()?;
+    map.insert(format!("{service}::{account}"), secret.to_string());
+    windows_save_keystore(&map)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 fn fallback_keystore_path() -> Result<PathBuf, String> {
     let dir = pao_home().ok_or_else(|| "cannot resolve PAO_HOME / USERPROFILE for keystore".to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join("keystore.json"))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 pub fn keychain_set(service: &str, account: &str, secret: &str) -> Result<(), String> {
     let path = fallback_keystore_path()?;
     let mut map: std::collections::BTreeMap<String, String> = read_json_or_default(&path)?;
@@ -246,7 +391,13 @@ pub fn keychain_get(service: &str, account: &str) -> Result<Option<String>, Stri
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(target_os = "windows")]
+pub fn keychain_get(service: &str, account: &str) -> Result<Option<String>, String> {
+    let map = windows_load_keystore()?;
+    Ok(map.get(&format!("{service}::{account}")).cloned())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 pub fn keychain_get(service: &str, account: &str) -> Result<Option<String>, String> {
     let path = fallback_keystore_path()?;
     let map: std::collections::BTreeMap<String, String> = read_json_or_default(&path)?;

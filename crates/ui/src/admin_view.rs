@@ -78,6 +78,7 @@ impl ChatApp {
                 .child(div().font_weight(FontWeight::SEMIBOLD).mt_2().child("설치된 스킬"))
                 .children(a.skills.iter().flatten().map(|s| {
                     let sid = s.id.clone();
+                    let sid_edit = s.id.clone();
                     let is_fav = self.favorite_skills.contains(&s.id);
                     div()
                         .flex()
@@ -111,6 +112,15 @@ impl ChatApp {
                                             this.favorite_skills.insert(sid.clone());
                                         }
                                         cx.notify();
+                                    },
+                                ))
+                                .child(self.btn_secondary(
+                                    compact,
+                                    format!("edit-skill-{}", s.id),
+                                    if s.builtin || IS_REMOTE_IOS { "내용 보기" } else { "편집" },
+                                    cx,
+                                    move |this, window, cx| {
+                                        this.open_skill_editor(sid_edit.clone(), window, cx);
                                     },
                                 )),
                         )
@@ -925,8 +935,8 @@ impl ChatApp {
             .gap_3()
             .min_w_0()
             .child(div().text_sm().text_color(t.text_secondary).child(
-                "비밀번호는 암호화된 금고(vault.enc, 열쇠는 Keychain)에 저장됩니다. AI 에이전트는 비밀번호를 볼 수 없고, \
-                 허용된 사이트 주소에서만 Host가 직접 입력합니다. 추가·수정은 Mac에서만 됩니다.",
+                "비밀번호는 암호화된 금고(vault.enc, 열쇠는 OS 보안 저장소)에 저장됩니다. AI 에이전트는 비밀번호를 볼 수 없고, \
+                 허용된 사이트 주소에서만 Host가 직접 입력합니다. 추가·수정은 PC(Mac·Windows)에서만 됩니다.",
             ))
             .when(IS_REMOTE_IOS, |d| d.child(self.read_only_owner_hint()))
             .when(!IS_REMOTE_IOS && self.account_form.is_none(), |d| {
